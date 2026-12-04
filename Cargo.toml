@@ -6,7 +6,9 @@ members = [
     "crates/city-ingest",
     "crates/demand-gen",
     "crates/transit-model",
+    "crates/econ-model",
     "crates/sim-engine",
+    "crates/transit-opt",
     "tools/cli",
     "apps/desktop/src-tauri",
 ]
@@ -21,7 +23,9 @@ city-store = { path = "crates/city-store" }
 city-ingest = { path = "crates/city-ingest" }
 demand-gen = { path = "crates/demand-gen" }
 transit-model = { path = "crates/transit-model" }
+econ-model = { path = "crates/econ-model" }
 sim-engine = { path = "crates/sim-engine" }
+transit-opt = { path = "crates/transit-opt" }
 h3o = { version = "0.6", features = ["serde"] }
 csv = "1.3"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }

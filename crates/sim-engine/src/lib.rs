@@ -1,6 +1,7 @@
 pub mod binary_export;
 pub mod common;
 pub mod error;
+pub mod fast;
 pub mod isochrone;
 pub mod meso;
 pub mod raptor;
@@ -16,6 +17,7 @@ pub use common::{
     TravelMode, BIN_SECONDS, NUM_ROUTING_PERIODS, NUM_TIME_BINS, SECONDS_PER_DAY,
 };
 pub use error::SimError;
+pub use fast::{FastEvalContext, FastEvalMetrics};
 pub use isochrone::{compute_isochrone, IsochroneHex, IsochroneMode, IsochroneResult};
 pub use meso::{
     run_meso_simulation, run_meso_simulation_with_transit, DirectTrajectory, SimOutput,

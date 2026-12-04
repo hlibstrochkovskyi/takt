@@ -1,0 +1,14 @@
+[package]
+name = "transit-opt"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+core-types.workspace = true
+demand-gen.workspace = true
+econ-model.workspace = true
+rayon.workspace = true
+serde.workspace = true
+sim-engine.workspace = true
+thiserror.workspace = true
+transit-model.workspace = true

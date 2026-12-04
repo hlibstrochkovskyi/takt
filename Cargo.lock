@@ -1036,6 +1036,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "econ-model"
+version = "0.1.0"
+dependencies = [
+ "core-types",
+ "serde",
+ "transit-model",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4702,6 +4711,20 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "zip",
+]
+
+[[package]]
+name = "transit-opt"
+version = "0.1.0"
+dependencies = [
+ "core-types",
+ "demand-gen",
+ "econ-model",
+ "rayon",
+ "serde",
+ "sim-engine",
+ "thiserror 2.0.21",
+ "transit-model",
 ]
 
 [[package]]
