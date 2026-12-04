@@ -10,6 +10,21 @@ export interface DecodedRoadBuffers {
   lanes: Uint8Array;
 }
 
+export interface DecodedEdgeLoads {
+  numRenderEdges: number;
+  numBins: number;
+  congestionX1000: Uint16Array;
+}
+
+export interface DecodedTrajectories {
+  numTrips: number;
+  numVertices: number;
+  offsets: Uint32Array;
+  positions: Float32Array;
+  timestamps: Float32Array;
+  modes: Uint8Array;
+}
+
 export interface DeckBinaryPathData {
   length: number;
   startIndices: Uint32Array;
@@ -20,17 +35,31 @@ export interface DeckBinaryPathData {
   };
 }
 
-/**
- * Zero-copy decoder for the 4-byte-aligned `URDS` binary road payload sent via Tauri IPC.
- */
-export function decodeRoadsBinary(buffer: ArrayBuffer): DecodedRoadBuffers {
-  const view = new DataView(buffer);
-  const magic =
+export interface DeckBinaryTripsData {
+  length: number;
+  startIndices: Uint32Array;
+  attributes: {
+    getPath: { value: Float32Array; size: number };
+    getTimestamps: { value: Float32Array; size: number };
+    getColor: { value: Uint8Array; size: number };
+  };
+}
+
+function readMagic(view: DataView): string {
+  return (
     String.fromCharCode(view.getUint8(0)) +
     String.fromCharCode(view.getUint8(1)) +
     String.fromCharCode(view.getUint8(2)) +
-    String.fromCharCode(view.getUint8(3));
+    String.fromCharCode(view.getUint8(3))
+  );
+}
 
+/**
+ * Zero-copy decoder for the 4-byte-aligned `URDS` binary road payload.
+ */
+export function decodeRoadsBinary(buffer: ArrayBuffer): DecodedRoadBuffers {
+  const view = new DataView(buffer);
+  const magic = readMagic(view);
   if (magic !== "URDS") {
     throw new Error(`Invalid roads binary magic: ${magic}`);
   }
@@ -58,7 +87,96 @@ export function decodeRoadsBinary(buffer: ArrayBuffer): DecodedRoadBuffers {
   };
 }
 
-// RGBA palettes indexed by RoadClass enum (0..10)
+/**
+ * Zero-copy decoder for the 4-byte-aligned `URTL` binary edge congestion matrix.
+ */
+export function decodeEdgeLoadsBinary(buffer: ArrayBuffer): DecodedEdgeLoads {
+  const view = new DataView(buffer);
+  const magic = readMagic(view);
+  if (magic !== "URTL") {
+    throw new Error(`Invalid edge loads binary magic: ${magic}`);
+  }
+  const version = view.getUint32(4, true);
+  if (version !== 1) {
+    throw new Error(`Unsupported edge loads binary version: ${version}`);
+  }
+  const numRenderEdges = view.getUint32(8, true);
+  const numBins = view.getUint32(12, true);
+  const dataOff = view.getUint32(16, true);
+
+  return {
+    numRenderEdges,
+    numBins,
+    congestionX1000: new Uint16Array(buffer, dataOff, numRenderEdges * numBins),
+  };
+}
+
+/**
+ * Zero-copy decoder for the 4-byte-aligned `URTR` binary trajectory payload.
+ */
+export function decodeTrajectoriesBinary(buffer: ArrayBuffer): DecodedTrajectories {
+  const view = new DataView(buffer);
+  const magic = readMagic(view);
+  if (magic !== "URTR") {
+    throw new Error(`Invalid trajectories binary magic: ${magic}`);
+  }
+  const version = view.getUint32(4, true);
+  if (version !== 1) {
+    throw new Error(`Unsupported trajectories binary version: ${version}`);
+  }
+
+  const numTrips = view.getUint32(8, true);
+  const numVertices = view.getUint32(12, true);
+  const offsetsOff = view.getUint32(16, true);
+  const positionsOff = view.getUint32(20, true);
+  const timestampsOff = view.getUint32(24, true);
+  const modesOff = view.getUint32(28, true);
+
+  return {
+    numTrips,
+    numVertices,
+    offsets: new Uint32Array(buffer, offsetsOff, numTrips + 1),
+    positions: new Float32Array(buffer, positionsOff, numVertices * 2),
+    timestamps: new Float32Array(buffer, timestampsOff, numVertices),
+    modes: new Uint8Array(buffer, modesOff, numTrips),
+  };
+}
+
+/**
+ * Packs decoded trajectories into binary vertex-aligned TypedArrays for `deck.gl` `TripsLayer`.
+ */
+export function buildDeckTripsBinary(traj: DecodedTrajectories): DeckBinaryTripsData {
+  const { numTrips, numVertices, offsets, positions, timestamps, modes } = traj;
+  const colors = new Uint8Array(numVertices * 3);
+
+  for (let i = 0; i < numTrips; i++) {
+    const start = offsets[i];
+    const end = offsets[i + 1];
+    const mode = modes[i];
+    // Car = luminous amber-cyan, Walk = emerald, Transit = violet
+    const r = mode === 0 ? 251 : mode === 1 ? 52 : 167;
+    const g = mode === 0 ? 191 : mode === 1 ? 211 : 139;
+    const b = mode === 0 ? 36 : mode === 1 ? 153 : 250;
+
+    for (let v = start; v < end; v++) {
+      const cOff = v * 3;
+      colors[cOff] = r;
+      colors[cOff + 1] = g;
+      colors[cOff + 2] = b;
+    }
+  }
+
+  return {
+    length: numTrips,
+    startIndices: offsets,
+    attributes: {
+      getPath: { value: positions, size: 2 },
+      getTimestamps: { value: timestamps, size: 1 },
+      getColor: { value: colors, size: 3 },
+    },
+  };
+}
+
 const ROAD_CLASS_COLORS: ReadonlyArray<[number, number, number, number]> = [
   [244, 114, 182, 235], // 0: Motorway
   [251, 146, 60, 230],  // 1: Trunk
@@ -74,25 +192,24 @@ const ROAD_CLASS_COLORS: ReadonlyArray<[number, number, number, number]> = [
 ];
 
 const ROAD_CLASS_WIDTHS: ReadonlyArray<number> = [
-  8.0, // Motorway
-  6.5, // Trunk
-  5.2, // Primary
-  4.0, // Secondary
-  3.0, // Tertiary
-  2.0, // Residential
-  1.6, // LivingStreet
-  1.4, // Service
-  1.1, // Footway
-  1.1, // Steps
-  1.1, // Track
+  8.0, 6.5, 5.2, 4.0, 3.0, 2.0, 1.6, 1.4, 1.1, 1.1, 1.1,
 ];
 
 function gradeColor(gradePct: number): [number, number, number, number] {
-  if (gradePct < 2.0) return [56, 189, 248, 165];   // Flat: cool blue
-  if (gradePct < 4.0) return [52, 211, 153, 195];   // Metro-safe (<=4%): emerald
-  if (gradePct < 6.0) return [250, 204, 21, 220];   // Tram-safe (4-6%): amber
-  if (gradePct < 8.0) return [251, 146, 60, 240];   // Steep tram limit (6-8%): orange
-  return [244, 63, 94, 255];                        // Too steep (>8%): crimson
+  if (gradePct < 2.0) return [56, 189, 248, 165];
+  if (gradePct < 4.0) return [52, 211, 153, 195];
+  if (gradePct < 6.0) return [250, 204, 21, 220];
+  if (gradePct < 8.0) return [251, 146, 60, 240];
+  return [244, 63, 94, 255];
+}
+
+function congestionColor(slowRatio: number, isWalkOnly: boolean): [number, number, number, number] {
+  if (isWalkOnly) return [63, 63, 70, 55];
+  if (slowRatio < 0.08) return [45, 212, 191, 125]; // Free flow
+  if (slowRatio < 0.25) return [163, 230, 53, 180]; // Light traffic
+  if (slowRatio < 0.45) return [250, 204, 21, 220]; // Moderate
+  if (slowRatio < 0.65) return [251, 146, 60, 245]; // Heavy
+  return [244, 63, 94, 255];                        // Gridlock
 }
 
 /**
@@ -102,21 +219,37 @@ function gradeColor(gradePct: number): [number, number, number, number] {
 export function buildDeckPathBinary(
   roads: DecodedRoadBuffers,
   mode: RoadColorMode,
+  edgeLoads?: DecodedEdgeLoads | null,
+  timeBin = 32,
 ): DeckBinaryPathData {
   const { numEdges, numVertices, offsets, positions, roadClasses, gradesX10 } = roads;
   const colors = new Uint8Array(numVertices * 4);
   const widths = new Float32Array(numVertices);
 
+  const hasLoads =
+    mode === "congestion" &&
+    edgeLoads != null &&
+    edgeLoads.numRenderEdges === numEdges &&
+    edgeLoads.numBins > 0;
+  const clampedBin = hasLoads
+    ? Math.max(0, Math.min(edgeLoads.numBins - 1, timeBin))
+    : 0;
+
   for (let e = 0; e < numEdges; e++) {
     const start = offsets[e];
     const end = offsets[e + 1];
     const rc = roadClasses[e] < ROAD_CLASS_COLORS.length ? roadClasses[e] : 5;
-    const width = ROAD_CLASS_WIDTHS[rc] ?? 2.0;
+    let width = ROAD_CLASS_WIDTHS[rc] ?? 2.0;
 
     let rgba: [number, number, number, number];
     if (mode === "grade") {
-      const gradePct = gradesX10[e] * 0.1;
-      rgba = gradeColor(gradePct);
+      rgba = gradeColor(gradesX10[e] * 0.1);
+    } else if (hasLoads) {
+      const slow = edgeLoads.congestionX1000[e * edgeLoads.numBins + clampedBin] * 0.001;
+      rgba = congestionColor(slow, rc >= 8);
+      if (slow > 0.35 && rc < 8) {
+        width *= 1.35;
+      }
     } else {
       rgba = ROAD_CLASS_COLORS[rc];
     }

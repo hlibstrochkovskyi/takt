@@ -3,7 +3,12 @@ use crate::state::AppState;
 use city_ingest::{ingest_from_overpass, ingest_from_pbf, IngestOptions, IngestProgress};
 use city_store::CachedCitySummary;
 use core_types::{BBox, CityMeta, CityWorld, LonLat, StageTiming};
+use demand_gen::{generate_demand, DemandConfig, DemandPatterns};
 use serde::{Deserialize, Serialize};
+use sim_engine::{
+    encode_edge_loads_binary, encode_trajectories_binary, run_meso_simulation, SimConfig,
+    SimMetrics, SimProgress,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -241,6 +246,118 @@ pub fn get_roads_bin(state: State<'_, AppState>) -> Result<tauri::ipc::Response,
         .current_world()
         .ok_or_else(|| "no active city loaded".to_string())?;
     let bytes = encode_roads_binary(&world);
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunSimRequest {
+    pub population: u32,
+    pub equilibrium_iters: u32,
+    pub external_commuter_share: f32,
+    pub seed: u64,
+    pub max_visual_trips: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SimulationPayload {
+    pub metrics: SimMetrics,
+    pub patterns: DemandPatterns,
+    pub timings: Vec<StageTiming>,
+    pub agent_scale: u16,
+    pub sampled_visual_trips: usize,
+}
+
+#[tauri::command]
+pub fn cancel_simulation(state: State<'_, AppState>) {
+    state.cancel_sim();
+}
+
+#[tauri::command]
+pub async fn run_simulation(
+    req: RunSimRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SimulationPayload, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let cancel = state.start_sim_cancel();
+
+    let app_for_progress = app.clone();
+    let progress = Arc::new(move |p: SimProgress| {
+        let _ = app_for_progress.emit("sim:progress", p);
+    });
+
+    let world_bg = Arc::clone(&world);
+    let (demand, sim) = tokio::task::spawn_blocking(move || {
+        let _ = app.emit(
+            "sim:progress",
+            SimProgress {
+                iteration: 0,
+                total_iterations: req.equilibrium_iters,
+                fraction: 0.02,
+                message: "Synthesizing population & H3 gravity OD matrix".into(),
+            },
+        );
+        let d_cfg = DemandConfig {
+            population: req.population,
+            agent_scale: 0,
+            external_commuter_share: req.external_commuter_share,
+            max_desire_lines: 160,
+            seed: req.seed,
+            brushes: Vec::new(),
+        };
+        let demand = generate_demand(&world_bg, &d_cfg).map_err(|e| e.to_string())?;
+
+        let s_cfg = SimConfig {
+            equilibrium_iters: req.equilibrium_iters.clamp(1, 20),
+            max_visual_trips: req.max_visual_trips.min(40_000),
+            seed: req.seed,
+            ..Default::default()
+        };
+        let sim = run_meso_simulation(&world_bg, &demand, &s_cfg, Some(&cancel), Some(progress))
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>((demand, sim))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let mut timings = demand.timings.clone();
+    timings.extend(sim.timings.clone());
+
+    let payload = SimulationPayload {
+        metrics: sim.metrics.clone(),
+        patterns: demand.patterns.clone(),
+        timings,
+        agent_scale: demand.trips.agent_scale,
+        sampled_visual_trips: sim.sampled_trajectories.len(),
+    };
+
+    state.set_simulation(Arc::new(demand), Arc::new(sim));
+    Ok(payload)
+}
+
+#[tauri::command]
+pub fn get_edge_loads_bin(state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let sim = state
+        .current_sim()
+        .ok_or_else(|| "no simulation results available".to_string())?;
+    let bytes = encode_edge_loads_binary(&world, &sim);
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn get_trajectories_bin(state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let sim = state
+        .current_sim()
+        .ok_or_else(|| "no simulation results available".to_string())?;
+    let bytes = encode_trajectories_binary(&world, &sim);
     Ok(tauri::ipc::Response::new(bytes))
 }
 

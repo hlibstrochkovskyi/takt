@@ -1,13 +1,20 @@
 import { create } from "zustand";
-import type { DecodedRoadBuffers } from "../ipc/binary";
+import type {
+  DecodedEdgeLoads,
+  DecodedRoadBuffers,
+  DecodedTrajectories,
+} from "../ipc/binary";
 import * as api from "../ipc/client";
 import type {
   BBox,
   CachedCitySummary,
   ElevationSample,
+  H3MetricMode,
   IngestProgress,
   LoadedCityPayload,
   RoadColorMode,
+  SimProgress,
+  SimulationPayload,
 } from "../ipc/types";
 
 export interface LayerVisibility {
@@ -16,6 +23,9 @@ export interface LayerVisibility {
   gateways: boolean;
   water: boolean;
   xray: boolean;
+  agents: boolean;
+  h3Hexes: boolean;
+  desireLines: boolean;
 }
 
 export interface HoverInfo extends ElevationSample {
@@ -27,6 +37,19 @@ interface AppStoreState {
   cachedCities: CachedCitySummary[];
   activeCity: LoadedCityPayload | null;
   roadBuffers: DecodedRoadBuffers | null;
+
+  // Stage 2: Demand & 24h Simulation state
+  simResult: SimulationPayload | null;
+  edgeLoads: DecodedEdgeLoads | null;
+  trajectories: DecodedTrajectories | null;
+  isSimulating: boolean;
+  simProgress: SimProgress | null;
+  simPopulation: number;
+  simIters: number;
+  simTimeSec: number;
+  isPlaying: boolean;
+  playbackSpeed: number;
+  h3Metric: H3MetricMode;
 
   selectionMode: boolean;
   selectedBbox: BBox | null;
@@ -49,6 +72,16 @@ interface AppStoreState {
   runOverpassIngest: () => Promise<void>;
   runPbfIngest: () => Promise<void>;
   cancelCurrentIngest: () => Promise<void>;
+
+  run24hSimulation: () => Promise<void>;
+  cancelCurrentSimulation: () => Promise<void>;
+  setSimPopulation: (pop: number) => void;
+  setSimIters: (iters: number) => void;
+  setSimProgress: (p: SimProgress | null) => void;
+  setSimTimeSec: (t: number) => void;
+  setIsPlaying: (playing: boolean) => void;
+  setPlaybackSpeed: (speed: number) => void;
+  setH3Metric: (m: H3MetricMode) => void;
 
   setSelectionMode: (active: boolean) => void;
   setSelectedBbox: (bbox: BBox | null) => void;
@@ -75,6 +108,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   activeCity: null,
   roadBuffers: null,
 
+  simResult: null,
+  edgeLoads: null,
+  trajectories: null,
+  isSimulating: false,
+  simProgress: null,
+  simPopulation: 60_000,
+  simIters: 5,
+  simTimeSec: 8 * 3600, // Start timeline at 08:00 AM Peak
+  isPlaying: false,
+  playbackSpeed: 180,
+  h3Metric: "residents",
+
   selectionMode: false,
   selectedBbox: null,
   cityNameInput: "Selected Zone",
@@ -92,6 +137,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     gateways: true,
     water: true,
     xray: false,
+    agents: true,
+    h3Hexes: false,
+    desireLines: true,
   },
   hoverInfo: null,
   cameraJumpTarget: null,
@@ -106,7 +154,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   loadCachedCity: async (cityId: string) => {
-    set({ error: null, isIngesting: true, ingestProgress: { stage: "Loading", fraction: 0.5, message: "Loading .city bundle..." } });
+    set({
+      error: null,
+      isIngesting: true,
+      ingestProgress: { stage: "Loading", fraction: 0.5, message: "Loading .city bundle..." },
+    });
     try {
       const payload = await api.loadCity(cityId);
       const roadBuffers = await api.getRoadsBinary();
@@ -114,6 +166,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       set({
         activeCity: payload,
         roadBuffers,
+        simResult: null,
+        edgeLoads: null,
+        trajectories: null,
+        isPlaying: false,
+        colorMode: "roadClass",
         selectedBbox: c,
         selectionMode: false,
         isIngesting: false,
@@ -135,7 +192,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       await api.deleteCity(cityId);
       const { activeCity } = get();
       if (activeCity?.meta.id === cityId) {
-        set({ activeCity: null, roadBuffers: null });
+        set({
+          activeCity: null,
+          roadBuffers: null,
+          simResult: null,
+          edgeLoads: null,
+          trajectories: null,
+          isPlaying: false,
+        });
       }
       await get().refreshCities();
     } catch (err) {
@@ -165,6 +229,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       set({
         activeCity: payload,
         roadBuffers,
+        simResult: null,
+        edgeLoads: null,
+        trajectories: null,
+        isPlaying: false,
         selectionMode: false,
         isIngesting: false,
         ingestProgress: null,
@@ -200,6 +268,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       set({
         activeCity: payload,
         roadBuffers,
+        simResult: null,
+        edgeLoads: null,
+        trajectories: null,
+        isPlaying: false,
         selectionMode: false,
         isIngesting: false,
         ingestProgress: null,
@@ -213,6 +285,62 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   cancelCurrentIngest: async () => {
     await api.cancelIngest();
   },
+
+  run24hSimulation: async () => {
+    const { activeCity, simPopulation, simIters } = get();
+    if (!activeCity) {
+      set({ error: "Load or ingest a city before running simulation." });
+      return;
+    }
+    set({
+      error: null,
+      isSimulating: true,
+      isPlaying: false,
+      simProgress: {
+        iteration: 0,
+        total_iterations: simIters,
+        fraction: 0.01,
+        message: "Starting 24-hour demand + equilibrium simulation...",
+      },
+    });
+    try {
+      const result = await api.runSimulation({
+        population: simPopulation,
+        equilibriumIters: simIters,
+        externalCommuterShare: 0.14,
+        seed: 42,
+        maxVisualTrips: 24_000,
+      });
+      const [edgeLoads, trajectories] = await Promise.all([
+        api.getEdgeLoadsBinary(),
+        api.getTrajectoriesBinary(),
+      ]);
+      set({
+        simResult: result,
+        edgeLoads,
+        trajectories,
+        isSimulating: false,
+        simProgress: null,
+        colorMode: "congestion",
+        simTimeSec: 7.75 * 3600,
+        isPlaying: true,
+      });
+    } catch (err) {
+      set({ error: String(err), isSimulating: false, simProgress: null });
+    }
+  },
+
+  cancelCurrentSimulation: async () => {
+    await api.cancelSimulation();
+  },
+
+  setSimPopulation: (pop) => set({ simPopulation: pop }),
+  setSimIters: (iters) => set({ simIters: iters }),
+  setSimProgress: (p) => set({ simProgress: p }),
+  setSimTimeSec: (t) => set({ simTimeSec: ((t % 86400) + 86400) % 86400 }),
+  setIsPlaying: (playing) => set({ isPlaying: playing }),
+  setPlaybackSpeed: (speed) => set({ playbackSpeed: speed }),
+  setH3Metric: (m) => set({ h3Metric: m }),
 
   setSelectionMode: (active) => set({ selectionMode: active }),
   setSelectedBbox: (bbox) => set({ selectedBbox: bbox }),

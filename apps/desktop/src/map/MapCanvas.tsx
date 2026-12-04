@@ -1,11 +1,12 @@
 import { COORDINATE_SYSTEM, type Layer } from "@deck.gl/core";
-import { PathLayer, PolygonLayer, ScatterplotLayer } from "@deck.gl/layers";
+import { TripsLayer } from "@deck.gl/geo-layers";
+import { ArcLayer, PathLayer, PolygonLayer, ScatterplotLayer } from "@deck.gl/layers";
 import { MapboxOverlay } from "@deck.gl/mapbox";
 import maplibregl from "maplibre-gl";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { buildDeckPathBinary } from "../ipc/binary";
+import { buildDeckPathBinary, buildDeckTripsBinary } from "../ipc/binary";
 import { sampleElevation } from "../ipc/client";
-import type { BBox } from "../ipc/types";
+import type { BBox, DesireLine, H3ZoneSummary } from "../ipc/types";
 import { useAppStore } from "../store/appStore";
 import { buildDarkUrbanStyle } from "./mapStyle";
 
@@ -20,6 +21,14 @@ export function MapCanvas() {
 
   const activeCity = useAppStore((s) => s.activeCity);
   const roadBuffers = useAppStore((s) => s.roadBuffers);
+  const simResult = useAppStore((s) => s.simResult);
+  const edgeLoads = useAppStore((s) => s.edgeLoads);
+  const trajectories = useAppStore((s) => s.trajectories);
+  const simTimeSec = useAppStore((s) => s.simTimeSec);
+  const isPlaying = useAppStore((s) => s.isPlaying);
+  const playbackSpeed = useAppStore((s) => s.playbackSpeed);
+  const h3Metric = useAppStore((s) => s.h3Metric);
+
   const colorMode = useAppStore((s) => s.colorMode);
   const layers = useAppStore((s) => s.layers);
   const selectionMode = useAppStore((s) => s.selectionMode);
@@ -27,12 +36,55 @@ export function MapCanvas() {
   const cameraJumpTarget = useAppStore((s) => s.cameraJumpTarget);
   const setSelectedBbox = useAppStore((s) => s.setSelectedBbox);
   const setHoverInfo = useAppStore((s) => s.setHoverInfo);
+  const setSimTimeSec = useAppStore((s) => s.setSimTimeSec);
 
-  // Build binary deck.gl path buffers only when roadBuffers or colorMode changes
+  const currentTimeBin = Math.min(95, Math.max(0, Math.floor(simTimeSec / 900)));
+
+  // Rebuild binary deck.gl path buffers ONLY when roads, colorMode, edgeLoads, or 15-min bin changes
   const binaryPathData = useMemo(() => {
     if (!roadBuffers) return null;
-    return buildDeckPathBinary(roadBuffers, colorMode);
-  }, [roadBuffers, colorMode]);
+    return buildDeckPathBinary(roadBuffers, colorMode, edgeLoads, currentTimeBin);
+  }, [roadBuffers, colorMode, edgeLoads, currentTimeBin]);
+
+  // Build binary TripsLayer buffer ONCE per simulation run
+  const binaryTripsData = useMemo(() => {
+    if (!trajectories || trajectories.numTrips === 0) return null;
+    return buildDeckTripsBinary(trajectories);
+  }, [trajectories]);
+
+  // Precompute max H3 value for clean height normalization
+  const h3MaxVal = useMemo(() => {
+    if (!simResult) return 1;
+    let m = 1;
+    for (const z of simResult.patterns.zones) {
+      const v = h3Metric === "residents" ? z.residents : z.jobs;
+      if (v > m) m = v;
+    }
+    return m;
+  }, [simResult, h3Metric]);
+
+  const maxDesireTrips = useMemo(() => {
+    if (!simResult || simResult.patterns.top_desire_lines.length === 0) return 1;
+    return Math.max(1, simResult.patterns.top_desire_lines[0].daily_trips);
+  }, [simResult]);
+
+  // On-demand playback loop: runs ONLY while `isPlaying` is true (zero idle GPU spin)
+  useEffect(() => {
+    if (!isPlaying || !trajectories) return;
+    let rafId = 0;
+    let lastTs = performance.now();
+
+    const tick = (now: number) => {
+      const dtSec = Math.min(0.1, (now - lastTs) / 1000);
+      lastTs = now;
+      const cur = useAppStore.getState().simTimeSec;
+      setSimTimeSec(cur + dtSec * playbackSpeed);
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, playbackSpeed, trajectories, setSimTimeSec]);
 
   // Initialize MapLibre GL + deck.gl overlay once
   useEffect(() => {
@@ -41,7 +93,7 @@ export function MapCanvas() {
     const map = new maplibregl.Map({
       container: containerRef.current,
       style: buildDarkUrbanStyle(),
-      center: [14.42076, 50.08804], // Prague default view
+      center: [14.42076, 50.08804],
       zoom: 12.6,
       pitch: 46,
       bearing: -15,
@@ -187,7 +239,7 @@ export function MapCanvas() {
     };
   }, [selectionMode, activeCity, setSelectedBbox, setHoverInfo]);
 
-  // Update deck.gl GPU layers cleanly on state changes
+  // Update deck.gl GPU layers
   useEffect(() => {
     const overlay = overlayRef.current;
     if (!overlay) return;
@@ -215,10 +267,46 @@ export function MapCanvas() {
         );
       }
 
+      if (layers.h3Hexes && simResult && simResult.patterns.zones.length > 0) {
+        deckLayers.push(
+          new PolygonLayer<H3ZoneSummary>({
+            id: `h3-demand-${h3Metric}`,
+            data: simResult.patterns.zones,
+            coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+            coordinateOrigin: origin,
+            extruded: true,
+            wireframe: false,
+            getPolygon: (d) => d.ring_xy.map((p) => [p.x, p.y]),
+            getElevation: (d) => {
+              const v = h3Metric === "residents" ? d.residents : d.jobs;
+              return (v / h3MaxVal) * 260;
+            },
+            getFillColor: (d) => {
+              const v = h3Metric === "residents" ? d.residents : d.jobs;
+              const t = Math.min(1, v / h3MaxVal);
+              if (h3Metric === "residents") {
+                return [
+                  Math.round(30 + 30 * t),
+                  Math.round(110 + 115 * t),
+                  Math.round(180 + 75 * t),
+                  135,
+                ];
+              }
+              return [
+                Math.round(190 + 65 * t),
+                Math.round(70 + 120 * (1 - t)),
+                Math.round(40 + 40 * t),
+                145,
+              ];
+            },
+          }),
+        );
+      }
+
       if (layers.roads && binaryPathData) {
         deckLayers.push(
           new PathLayer({
-            id: `city-roads-${colorMode}`,
+            id: `city-roads-${colorMode}-${colorMode === "congestion" ? currentTimeBin : 0}`,
             data: binaryPathData,
             coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
             coordinateOrigin: origin,
@@ -227,7 +315,46 @@ export function MapCanvas() {
             widthMaxPixels: 9,
             capRounded: false,
             jointRounded: false,
-            opacity: layers.xray ? 0.55 : 0.92,
+            opacity: layers.xray ? 0.5 : 0.88,
+          }),
+        );
+      }
+
+      if (layers.agents && binaryTripsData) {
+        deckLayers.push(
+          new TripsLayer({
+            id: "sim-agent-trips",
+            data: binaryTripsData as never,
+            coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+            coordinateOrigin: origin,
+            currentTime: simTimeSec,
+            trailLength: 160,
+            widthUnits: "meters",
+            getWidth: 4.5,
+            widthMinPixels: 2,
+            widthMaxPixels: 6,
+            capRounded: true,
+            jointRounded: true,
+            fadeTrail: true,
+            opacity: 0.95,
+          }),
+        );
+      }
+
+      if (layers.desireLines && simResult && simResult.patterns.top_desire_lines.length > 0) {
+        deckLayers.push(
+          new ArcLayer<DesireLine>({
+            id: "demand-desire-lines",
+            data: simResult.patterns.top_desire_lines.slice(0, 80),
+            coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+            coordinateOrigin: origin,
+            getSourcePosition: (d) => [d.from_xy.x, d.from_xy.y, 12],
+            getTargetPosition: (d) => [d.to_xy.x, d.to_xy.y, 12],
+            getSourceColor: [56, 189, 248, 170],
+            getTargetColor: [244, 114, 182, 200],
+            getWidth: (d) => 1.2 + (d.daily_trips / maxDesireTrips) * 6.0,
+            getHeight: 0.35,
+            greatCircle: false,
           }),
         );
       }
@@ -276,7 +403,21 @@ export function MapCanvas() {
     }
 
     overlay.setProps({ layers: deckLayers });
-  }, [activeCity, binaryPathData, colorMode, layers, selectedBbox, draftBbox]);
+  }, [
+    activeCity,
+    binaryPathData,
+    binaryTripsData,
+    simResult,
+    simTimeSec,
+    currentTimeBin,
+    h3Metric,
+    h3MaxVal,
+    maxDesireTrips,
+    colorMode,
+    layers,
+    selectedBbox,
+    draftBbox,
+  ]);
 
   return <div ref={containerRef} className="w-full h-full" />;
 }

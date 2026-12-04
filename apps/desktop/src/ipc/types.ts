@@ -3,6 +3,11 @@ export interface LonLat {
   lat: number;
 }
 
+export interface MetersXY {
+  x: number;
+  y: number;
+}
+
 export interface BBox {
   min_lon: number;
   min_lat: number;
@@ -98,4 +103,71 @@ export interface ElevationSample {
   local_y: number;
 }
 
-export type RoadColorMode = "roadClass" | "grade";
+export interface H3ZoneSummary {
+  zone_idx: number;
+  h3_index: string;
+  center_xy: MetersXY;
+  ring_xy: MetersXY[];
+  residents: number;
+  jobs: number;
+  daily_departures: number;
+  daily_arrivals: number;
+}
+
+export interface DesireLine {
+  from_zone: number;
+  to_zone: number;
+  from_xy: MetersXY;
+  to_xy: MetersXY;
+  distance_m: number;
+  daily_trips: number;
+  am_peak_trips: number;
+  pm_peak_trips: number;
+}
+
+export interface DemandPatterns {
+  zones: H3ZoneSummary[];
+  top_desire_lines: DesireLine[];
+}
+
+export interface SimMetrics {
+  total_trips: number;
+  car_trips: number;
+  walk_trips: number;
+  transit_trips: number;
+  completed_car_trips: number;
+  active_at_midnight: number;
+  unreachable_trips: number;
+  gridlock_releases: number;
+  car_share_pct: number;
+  walk_share_pct: number;
+  transit_share_pct: number;
+  avg_travel_time_min: number;
+  p50_travel_time_min: number;
+  p90_travel_time_min: number;
+  avg_car_time_min: number;
+  avg_car_speed_kmh: number;
+  total_vkt_km: number;
+  congestion_index: number;
+  hourly_departures: number[];
+  hourly_avg_speed_kmh: number[];
+  iteration_deltas: number[];
+}
+
+export interface SimProgress {
+  iteration: number;
+  total_iterations: number;
+  fraction: number;
+  message: string;
+}
+
+export interface SimulationPayload {
+  metrics: SimMetrics;
+  patterns: DemandPatterns;
+  timings: StageTiming[];
+  agent_scale: number;
+  sampled_visual_trips: number;
+}
+
+export type RoadColorMode = "roadClass" | "grade" | "congestion";
+export type H3MetricMode = "residents" | "jobs";

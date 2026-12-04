@@ -61,6 +61,17 @@ enum Commands {
         #[arg(long)]
         id: Uuid,
     },
+    /// Run deterministic demand generation and 24-hour mesoscopic traffic simulation
+    Simulate {
+        #[arg(long)]
+        id: Uuid,
+        #[arg(long, default_value_t = 60_000)]
+        population: u32,
+        #[arg(long, default_value_t = 6)]
+        iters: u32,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -179,6 +190,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 world.water_bodies.len(),
                 world.gateways.len()
             );
+        }
+        Commands::Simulate {
+            id,
+            population,
+            iters,
+            seed,
+        } => {
+            let t_load = Instant::now();
+            let world = store.load_city(id)?;
+            println!(
+                "Loaded '{}' in {:.1} ms ({} nodes, {} edges)",
+                world.meta.name,
+                t_load.elapsed().as_secs_f64() * 1000.0,
+                world.graph.num_nodes(),
+                world.graph.num_edges()
+            );
+
+            let d_cfg = demand_gen::DemandConfig {
+                population,
+                seed,
+                ..Default::default()
+            };
+            let demand = demand_gen::generate_demand(&world, &d_cfg)?;
+            println!(
+                "Demand: {} trips (scale 1:{}), {} H3 zones, {} top desire lines",
+                demand.trips.len(),
+                demand.trips.agent_scale,
+                demand.patterns.zones.len(),
+                demand.patterns.top_desire_lines.len()
+            );
+
+            let s_cfg = sim_engine::SimConfig {
+                equilibrium_iters: iters,
+                seed,
+                ..Default::default()
+            };
+            let progress = Arc::new(|p: sim_engine::SimProgress| {
+                println!("[{:>3.0}%] {}", p.fraction * 100.0, p.message);
+            });
+            let out = sim_engine::run_meso_simulation(&world, &demand, &s_cfg, None, Some(progress))?;
+            let m = &out.metrics;
+            println!("\n=== 24h Equilibrium KPIs ===");
+            println!("Total Trips:     {}", m.total_trips);
+            println!(
+                "Mode Share:      Car {:.1}% ({}) | Walk {:.1}% ({})",
+                m.car_share_pct, m.car_trips, m.walk_share_pct, m.walk_trips
+            );
+            println!(
+                "Travel Time:     Avg {:.1} min | P50 {:.1} min | P90 {:.1} min",
+                m.avg_travel_time_min, m.p50_travel_time_min, m.p90_travel_time_min
+            );
+            println!(
+                "Car Network:     Avg {:.1} km/h | Congestion +{:.1}% | VKT {:.0} km | Gridlock rel {}",
+                m.avg_car_speed_kmh,
+                m.congestion_index * 100.0,
+                m.total_vkt_km,
+                m.gridlock_releases
+            );
+            println!("Timings:");
+            for t in demand.timings.iter().chain(out.timings.iter()) {
+                println!("  - {:<20} {:>8.1} ms", t.stage, t.duration_ms);
+            }
         }
     }
 

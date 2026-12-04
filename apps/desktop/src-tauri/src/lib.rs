@@ -26,6 +26,10 @@ pub fn run() {
             commands::fetch_city_bbox,
             commands::import_city_pbf,
             commands::get_roads_bin,
+            commands::run_simulation,
+            commands::cancel_simulation,
+            commands::get_edge_loads_bin,
+            commands::get_trajectories_bin,
             commands::sample_elevation,
         ])
         .run(tauri::generate_context!())

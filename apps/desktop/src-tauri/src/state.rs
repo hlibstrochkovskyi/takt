@@ -1,15 +1,21 @@
 use city_ingest::CancelFlag;
 use city_store::CityStore;
 use core_types::CityWorld;
+use demand_gen::DemandModel;
+use sim_engine::SimOutput;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Shared lock-free-friendly application state.
-/// Readers immediately clone `Arc<CityWorld>` and drop the read guard so heavy
+/// Readers immediately clone `Arc<...>` snapshots and drop the read guard so heavy
 /// background tasks never block interactive map queries.
 pub struct AppState {
     pub store: CityStore,
     pub active_world: RwLock<Option<Arc<CityWorld>>>,
+    pub active_demand: RwLock<Option<Arc<DemandModel>>>,
+    pub active_sim: RwLock<Option<Arc<SimOutput>>>,
     pub active_cancel: Mutex<Option<CancelFlag>>,
+    pub sim_cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl AppState {
@@ -27,7 +33,10 @@ impl AppState {
         Ok(Self {
             store,
             active_world: RwLock::new(None),
+            active_demand: RwLock::new(None),
+            active_sim: RwLock::new(None),
             active_cancel: Mutex::new(None),
+            sim_cancel: Mutex::new(None),
         })
     }
 
@@ -38,9 +47,32 @@ impl AppState {
             .and_then(|guard| guard.as_ref().map(Arc::clone))
     }
 
+    pub fn current_sim(&self) -> Option<Arc<SimOutput>> {
+        self.active_sim
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone))
+    }
+
     pub fn set_world(&self, world: Arc<CityWorld>) {
         if let Ok(mut guard) = self.active_world.write() {
             *guard = Some(world);
+        }
+        // Clear stale demand/sim snapshots when switching cities
+        if let Ok(mut g) = self.active_demand.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.active_sim.write() {
+            *g = None;
+        }
+    }
+
+    pub fn set_simulation(&self, demand: Arc<DemandModel>, sim: Arc<SimOutput>) {
+        if let Ok(mut g) = self.active_demand.write() {
+            *g = Some(demand);
+        }
+        if let Ok(mut g) = self.active_sim.write() {
+            *g = Some(sim);
         }
     }
 
@@ -59,6 +91,25 @@ impl AppState {
         if let Ok(guard) = self.active_cancel.lock() {
             if let Some(ref token) = *guard {
                 token.cancel();
+            }
+        }
+    }
+
+    pub fn start_sim_cancel(&self) -> Arc<AtomicBool> {
+        let token = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.sim_cancel.lock() {
+            if let Some(prev) = guard.take() {
+                prev.store(true, Ordering::SeqCst);
+            }
+            *guard = Some(Arc::clone(&token));
+        }
+        token
+    }
+
+    pub fn cancel_sim(&self) {
+        if let Ok(guard) = self.sim_cancel.lock() {
+            if let Some(ref token) = *guard {
+                token.store(true, Ordering::SeqCst);
             }
         }
     }

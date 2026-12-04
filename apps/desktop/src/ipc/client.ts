@@ -1,13 +1,22 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { decodeRoadsBinary, type DecodedRoadBuffers } from "./binary";
+import {
+  decodeEdgeLoadsBinary,
+  decodeRoadsBinary,
+  decodeTrajectoriesBinary,
+  type DecodedEdgeLoads,
+  type DecodedRoadBuffers,
+  type DecodedTrajectories,
+} from "./binary";
 import type {
   BBox,
   CachedCitySummary,
   ElevationSample,
   IngestProgress,
   LoadedCityPayload,
+  SimProgress,
+  SimulationPayload,
 } from "./types";
 
 export async function listCities(): Promise<CachedCitySummary[]> {
@@ -69,6 +78,38 @@ export async function getRoadsBinary(): Promise<DecodedRoadBuffers> {
   return decodeRoadsBinary(raw);
 }
 
+export async function runSimulation(params: {
+  population: number;
+  equilibriumIters: number;
+  externalCommuterShare: number;
+  seed: number;
+  maxVisualTrips: number;
+}): Promise<SimulationPayload> {
+  return invoke<SimulationPayload>("run_simulation", {
+    req: {
+      population: params.population,
+      equilibrium_iters: params.equilibriumIters,
+      external_commuter_share: params.externalCommuterShare,
+      seed: params.seed,
+      max_visual_trips: params.maxVisualTrips,
+    },
+  });
+}
+
+export async function cancelSimulation(): Promise<void> {
+  return invoke<void>("cancel_simulation");
+}
+
+export async function getEdgeLoadsBinary(): Promise<DecodedEdgeLoads> {
+  const raw = await invoke<ArrayBuffer>("get_edge_loads_bin");
+  return decodeEdgeLoadsBinary(raw);
+}
+
+export async function getTrajectoriesBinary(): Promise<DecodedTrajectories> {
+  const raw = await invoke<ArrayBuffer>("get_trajectories_bin");
+  return decodeTrajectoriesBinary(raw);
+}
+
 export async function sampleElevation(
   lon: number,
   lat: number,
@@ -89,4 +130,10 @@ export async function onIngestProgress(
   handler: (progress: IngestProgress) => void,
 ): Promise<UnlistenFn> {
   return listen<IngestProgress>("ingest:progress", (ev) => handler(ev.payload));
+}
+
+export async function onSimProgress(
+  handler: (progress: SimProgress) => void,
+): Promise<UnlistenFn> {
+  return listen<SimProgress>("sim:progress", (ev) => handler(ev.payload));
 }
