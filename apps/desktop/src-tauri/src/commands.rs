@@ -6,13 +6,18 @@ use core_types::{BBox, CityMeta, CityWorld, LonLat, StageTiming};
 use demand_gen::{generate_demand, DemandConfig, DemandPatterns};
 use serde::{Deserialize, Serialize};
 use sim_engine::{
-    encode_edge_loads_binary, encode_trajectories_binary, run_meso_simulation, SimConfig,
-    SimMetrics, SimProgress,
+    compute_isochrone, encode_edge_loads_binary, encode_trajectories_binary,
+    run_meso_simulation_with_transit, IsochroneMode, IsochroneResult, SimConfig, SimMetrics,
+    SimProgress,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, State};
+use transit_model::{
+    import_gtfs_zip, validate_transit_network, LockState, TransitMode, TransitNetwork,
+    TunnelRegime, ValidationReport,
+};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize)]
@@ -289,6 +294,7 @@ pub async fn run_simulation(
     });
 
     let world_bg = Arc::clone(&world);
+    let transit_snap = state.current_transit();
     let (demand, sim) = tokio::task::spawn_blocking(move || {
         let _ = app.emit(
             "sim:progress",
@@ -315,8 +321,20 @@ pub async fn run_simulation(
             seed: req.seed,
             ..Default::default()
         };
-        let sim = run_meso_simulation(&world_bg, &demand, &s_cfg, Some(&cancel), Some(progress))
-            .map_err(|e| e.to_string())?;
+        let transit_opt = if transit_snap.lines.is_empty() {
+            None
+        } else {
+            Some(&transit_snap)
+        };
+        let sim = run_meso_simulation_with_transit(
+            &world_bg,
+            &demand,
+            transit_opt,
+            &s_cfg,
+            Some(&cancel),
+            Some(progress),
+        )
+        .map_err(|e| e.to_string())?;
         Ok::<_, String>((demand, sim))
     })
     .await
@@ -330,7 +348,7 @@ pub async fn run_simulation(
         patterns: demand.patterns.clone(),
         timings,
         agent_scale: demand.trips.agent_scale,
-        sampled_visual_trips: sim.sampled_trajectories.len(),
+        sampled_visual_trips: sim.sampled_trajectories.len() + sim.transit_trajectories.len(),
     };
 
     state.set_simulation(Arc::new(demand), Arc::new(sim));
@@ -379,4 +397,679 @@ pub fn sample_elevation(
         local_x: xy.x,
         local_y: xy.y,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: Multi-Modal Public Transit, GTFS, Vertical Cross-Section & Isochrones
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransitStopDto {
+    pub id: u32,
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub surface_elev_m: f32,
+    pub depth_m: f32,
+    pub mode: TransitMode,
+    pub vertical_access_s: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransitLineDto {
+    pub id: u16,
+    pub name: String,
+    pub color: [u8; 3],
+    pub mode: TransitMode,
+    pub lock_state: LockState,
+    pub locked: bool,
+    pub dedicated_lane: bool,
+    pub tsp_enabled: bool,
+    pub peak_headway_s: u32,
+    pub offpeak_headway_s: u32,
+    pub stop_count: usize,
+    pub length_km: f32,
+    pub one_way_time_min: f32,
+    pub peak_fleet: u32,
+    pub total_fleet: u32,
+    pub cut_and_cover_km: f32,
+    pub deep_tbm_km: f32,
+    pub max_depth_m: f32,
+    pub max_grade_pct: f32,
+    /// Ordered 3D ENU coordinates `[x, y, depth_m]` for deck.gl rendering.
+    /// Surface modes have `depth_m == 0`; Metro carries real positive depth so X-Ray can render underground geometry.
+    pub path_xy_depth: Vec<[f32; 3]>,
+    pub stop_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DepotDto {
+    pub id: u16,
+    pub name: String,
+    pub mode: TransitMode,
+    pub x: f32,
+    pub y: f32,
+    pub capacity_vehicles: u32,
+    pub land_cost_mult: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransitNetworkSnapshotDto {
+    pub lines: Vec<TransitLineDto>,
+    pub stops: Vec<TransitStopDto>,
+    pub depots: Vec<DepotDto>,
+    pub validation: ValidationReport,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AddTransitLineRequest {
+    pub name: String,
+    pub mode: TransitMode,
+    pub waypoints_lonlat: Vec<[f64; 2]>,
+    pub dedicated_lane: bool,
+    pub tsp_enabled: bool,
+    pub locked: bool,
+    pub peak_headway_s: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateTransitLineRequest {
+    pub line_id: u16,
+    pub locked: Option<bool>,
+    pub dedicated_lane: Option<bool>,
+    pub tsp_enabled: Option<bool>,
+    pub peak_headway_s: Option<u32>,
+    pub offpeak_headway_s: Option<u32>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AddDepotRequest {
+    pub name: String,
+    pub mode: TransitMode,
+    pub lon: f64,
+    pub lat: f64,
+    pub capacity_vehicles: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GtfsImportDto {
+    pub snapshot: TransitNetworkSnapshotDto,
+    pub imported_lines: usize,
+    pub imported_stops: usize,
+    pub skipped_routes: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileSampleDto {
+    pub dist_m: f32,
+    pub surface_z_m: f32,
+    pub alignment_z_m: f32,
+    pub depth_m: f32,
+    pub grade_pct: f32,
+    pub regime: String,
+    pub under_water: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileStationDto {
+    pub name: String,
+    pub dist_m: f32,
+    pub surface_z_m: f32,
+    pub alignment_z_m: f32,
+    pub depth_m: f32,
+    pub vertical_access_s: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LineProfileDto {
+    pub line_id: u16,
+    pub name: String,
+    pub mode: TransitMode,
+    pub color: [u8; 3],
+    pub total_length_m: f32,
+    pub max_grade_pct: f32,
+    pub max_depth_m: f32,
+    pub cut_and_cover_m: f32,
+    pub deep_tbm_m: f32,
+    pub samples: Vec<ProfileSampleDto>,
+    pub stations: Vec<ProfileStationDto>,
+}
+
+fn build_transit_snapshot(world: &CityWorld, net: &TransitNetwork) -> TransitNetworkSnapshotDto {
+    let validation = validate_transit_network(world, net);
+    let g = &world.graph;
+
+    let stops: Vec<TransitStopDto> = net
+        .stops
+        .iter()
+        .map(|s| TransitStopDto {
+            id: s.id.0,
+            name: s.name.clone(),
+            x: s.xy.x,
+            y: s.xy.y,
+            surface_elev_m: s.surface_elev_m,
+            depth_m: s.depth_m(),
+            mode: s.mode,
+            vertical_access_s: s.vertical_access_s,
+        })
+        .collect();
+
+    let lines: Vec<TransitLineDto> = net
+        .lines
+        .iter()
+        .map(|line| {
+            let one_way_s = line.free_flow_one_way_time_s(world, &net.stops);
+            let len_m = line.one_way_length_m(world, &net.stops);
+            let (peak_fleet, total_fleet) = line.fleet_requirement(one_way_s);
+
+            let (path_xy_depth, cut_m, tbm_m, max_depth, max_grade) =
+                if let Some(ref prof) = line.metro_profile {
+                    let pts: Vec<[f32; 3]> = prof
+                        .samples
+                        .iter()
+                        .map(|s| [s.x, s.y, s.depth_m])
+                        .collect();
+                    (
+                        pts,
+                        prof.shallow_length_m,
+                        prof.deep_tbm_length_m,
+                        prof.max_depth_m,
+                        prof.max_grade_pct,
+                    )
+                } else if !line.forward_edges.is_empty() {
+                    let mut pts = Vec::new();
+                    let mut mg = 0.0f32;
+                    for &e in &line.forward_edges {
+                        let ei = e.as_usize();
+                        mg = mg.max(g.edge_max_grade_pct[ei]);
+                        let p0 = world.geometry.point_offsets[ei] as usize;
+                        let p1 = world.geometry.point_offsets[ei + 1] as usize;
+                        for (k, &xy) in world.geometry.points_xy[p0..p1].iter().enumerate() {
+                            if k == 0 && !pts.is_empty() {
+                                continue;
+                            }
+                            pts.push([xy.x, xy.y, 0.0]);
+                        }
+                    }
+                    (pts, 0.0, 0.0, 0.0, mg)
+                } else {
+                    let pts: Vec<[f32; 3]> = line
+                        .forward_stops
+                        .iter()
+                        .filter_map(|sid| net.stops.get(sid.as_usize()))
+                        .map(|st| [st.xy.x, st.xy.y, st.depth_m()])
+                        .collect();
+                    (pts, 0.0, 0.0, 0.0, 0.0)
+                };
+
+            TransitLineDto {
+                id: line.id.0,
+                name: line.name.clone(),
+                color: line.color,
+                mode: line.mode,
+                lock_state: line.lock_state,
+                locked: line.lock_state.is_locked(),
+                dedicated_lane: line.dedicated_lane,
+                tsp_enabled: line.tsp_enabled,
+                peak_headway_s: line.service.peak_headway_s,
+                offpeak_headway_s: line.service.offpeak_headway_s,
+                stop_count: line.forward_stops.len(),
+                length_km: len_m / 1000.0,
+                one_way_time_min: one_way_s / 60.0,
+                peak_fleet,
+                total_fleet,
+                cut_and_cover_km: cut_m / 1000.0,
+                deep_tbm_km: tbm_m / 1000.0,
+                max_depth_m: max_depth,
+                max_grade_pct: max_grade,
+                path_xy_depth,
+                stop_ids: line.forward_stops.iter().map(|s| s.0).collect(),
+            }
+        })
+        .collect();
+
+    let depots: Vec<DepotDto> = net
+        .depots
+        .iter()
+        .map(|d| DepotDto {
+            id: d.id.0,
+            name: d.name.clone(),
+            mode: d.mode,
+            x: d.xy.x,
+            y: d.xy.y,
+            capacity_vehicles: d.capacity_vehicles,
+            land_cost_mult: d.land_cost_mult,
+        })
+        .collect();
+
+    TransitNetworkSnapshotDto {
+        lines,
+        stops,
+        depots,
+        validation,
+    }
+}
+
+#[tauri::command]
+pub fn get_transit_network(
+    state: State<'_, AppState>,
+) -> Result<TransitNetworkSnapshotDto, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let net = state.current_transit();
+    Ok(build_transit_snapshot(&world, &net))
+}
+
+#[tauri::command]
+pub fn add_transit_line(
+    req: AddTransitLineRequest,
+    state: State<'_, AppState>,
+) -> Result<TransitNetworkSnapshotDto, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    if req.waypoints_lonlat.len() < 2 {
+        return Err("at least 2 waypoints are required to build a transit line".into());
+    }
+    let waypoints: Vec<core_types::MetersXY> = req
+        .waypoints_lonlat
+        .iter()
+        .map(|&[lon, lat]| world.meta.proj.to_local(LonLat::new(lon, lat)))
+        .collect();
+
+    let lock_state = if req.locked {
+        LockState::ManualLocked
+    } else {
+        LockState::Proposed
+    };
+
+    let mut guard = state
+        .active_transit
+        .write()
+        .map_err(|_| "transit lock poisoned".to_string())?;
+    let next_id_num = guard
+        .lines
+        .iter()
+        .map(|l| l.id.0.saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    let line_id = guard
+        .add_line_from_waypoints(
+            &world,
+            req.name,
+            req.mode,
+            &waypoints,
+            req.dedicated_lane,
+            req.tsp_enabled,
+            lock_state,
+            None,
+        )
+        .ok_or_else(|| "failed to build transit line".to_string())?;
+
+    if let Some(line) = guard.lines.last_mut() {
+        // Ensure unique monotonically increasing LineId even after deletions
+        line.id = core_types::LineId::new(next_id_num.max(line_id.0));
+        if let Some(hw) = req.peak_headway_s {
+            line.service.peak_headway_s = hw.clamp(90, 3600);
+            line.service.offpeak_headway_s = (line.service.peak_headway_s * 3 / 2).clamp(120, 3600);
+        }
+    }
+    Ok(build_transit_snapshot(&world, &guard))
+}
+
+#[tauri::command]
+pub fn update_transit_line(
+    req: UpdateTransitLineRequest,
+    state: State<'_, AppState>,
+) -> Result<TransitNetworkSnapshotDto, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let mut guard = state
+        .active_transit
+        .write()
+        .map_err(|_| "transit lock poisoned".to_string())?;
+
+    let line = guard
+        .lines
+        .iter_mut()
+        .find(|l| l.id.0 == req.line_id)
+        .ok_or_else(|| format!("transit line #{} not found", req.line_id))?;
+
+    if let Some(locked) = req.locked {
+        line.lock_state = if locked {
+            LockState::ManualLocked
+        } else {
+            LockState::Proposed
+        };
+    }
+    if let Some(ded) = req.dedicated_lane {
+        line.dedicated_lane = line.mode == TransitMode::Brt || ded;
+    }
+    if let Some(tsp) = req.tsp_enabled {
+        line.tsp_enabled = matches!(line.mode, TransitMode::Tram | TransitMode::Brt) && tsp;
+    }
+    if let Some(hw) = req.peak_headway_s {
+        line.service.peak_headway_s = hw.clamp(90, 3600);
+    }
+    if let Some(ohw) = req.offpeak_headway_s {
+        line.service.offpeak_headway_s = ohw.clamp(120, 3600);
+    }
+    if let Some(name) = req.name {
+        if !name.trim().is_empty() {
+            line.name = name.trim().to_string();
+        }
+    }
+
+    Ok(build_transit_snapshot(&world, &guard))
+}
+
+#[tauri::command]
+pub fn delete_transit_line(
+    line_id: u16,
+    state: State<'_, AppState>,
+) -> Result<TransitNetworkSnapshotDto, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let mut guard = state
+        .active_transit
+        .write()
+        .map_err(|_| "transit lock poisoned".to_string())?;
+    guard.lines.retain(|l| l.id.0 != line_id);
+    Ok(build_transit_snapshot(&world, &guard))
+}
+
+#[tauri::command]
+pub fn add_depot(
+    req: AddDepotRequest,
+    state: State<'_, AppState>,
+) -> Result<TransitNetworkSnapshotDto, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let xy = world.meta.proj.to_local(LonLat::new(req.lon, req.lat));
+    let mut guard = state
+        .active_transit
+        .write()
+        .map_err(|_| "transit lock poisoned".to_string())?;
+    let next_id = guard
+        .depots
+        .iter()
+        .map(|d| d.id.0.saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    let assigned = guard.add_depot(&world, req.name, req.mode, xy, req.capacity_vehicles);
+    if let Some(d) = guard.depots.last_mut() {
+        let final_id = core_types::DepotId::new(next_id.max(assigned.0));
+        if final_id != assigned {
+            d.id = final_id;
+            for l in &mut guard.lines {
+                if l.depot_id == Some(assigned) {
+                    l.depot_id = Some(final_id);
+                }
+            }
+        }
+    }
+    Ok(build_transit_snapshot(&world, &guard))
+}
+
+#[tauri::command]
+pub fn delete_depot(
+    depot_id: u16,
+    state: State<'_, AppState>,
+) -> Result<TransitNetworkSnapshotDto, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let mut guard = state
+        .active_transit
+        .write()
+        .map_err(|_| "transit lock poisoned".to_string())?;
+    guard.depots.retain(|d| d.id.0 != depot_id);
+    for l in &mut guard.lines {
+        if l.depot_id.map(|id| id.0) == Some(depot_id) {
+            l.depot_id = None;
+        }
+    }
+    Ok(build_transit_snapshot(&world, &guard))
+}
+
+#[tauri::command]
+pub fn clear_transit(state: State<'_, AppState>) -> Result<TransitNetworkSnapshotDto, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let mut guard = state
+        .active_transit
+        .write()
+        .map_err(|_| "transit lock poisoned".to_string())?;
+    *guard = TransitNetwork::default();
+    Ok(build_transit_snapshot(&world, &guard))
+}
+
+#[tauri::command]
+pub async fn import_gtfs_cmd(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<GtfsImportDto, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let world_bg = Arc::clone(&world);
+    let path_buf = PathBuf::from(path);
+
+    let net = tokio::task::spawn_blocking(move || {
+        import_gtfs_zip(&world_bg, &path_buf, true).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let imported_lines = net.lines.len();
+    let imported_stops = net.stops.len();
+    let snapshot = build_transit_snapshot(&world, &net);
+    if let Ok(mut guard) = state.active_transit.write() {
+        *guard = net;
+    }
+
+    Ok(GtfsImportDto {
+        snapshot,
+        imported_lines,
+        imported_stops,
+        skipped_routes: 0,
+    })
+}
+
+#[tauri::command]
+pub fn get_line_vertical_profile(
+    line_id: u16,
+    state: State<'_, AppState>,
+) -> Result<Option<LineProfileDto>, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let net = state.current_transit();
+    let Some(line) = net.lines.iter().find(|l| l.id.0 == line_id) else {
+        return Ok(None);
+    };
+
+    if let Some(ref prof) = line.metro_profile {
+        let samples: Vec<ProfileSampleDto> = prof
+            .samples
+            .iter()
+            .map(|s| ProfileSampleDto {
+                dist_m: s.dist_m,
+                surface_z_m: s.surface_z_m,
+                alignment_z_m: s.tunnel_z_m,
+                depth_m: s.depth_m,
+                grade_pct: s.grade_pct,
+                regime: match s.regime {
+                    TunnelRegime::CutAndCover => "Cut-and-Cover".into(),
+                    TunnelRegime::Transition => "Transition".into(),
+                    TunnelRegime::DeepTbm => "Deep TBM".into(),
+                },
+                under_water: s.under_water,
+            })
+            .collect();
+
+        let stations: Vec<ProfileStationDto> = prof
+            .stations
+            .iter()
+            .map(|sp| {
+                let st_name = line
+                    .forward_stops
+                    .get(sp.station_idx)
+                    .and_then(|sid| net.stops.get(sid.as_usize()))
+                    .map(|st| st.name.clone())
+                    .unwrap_or_else(|| format!("Station #{}", sp.station_idx + 1));
+                ProfileStationDto {
+                    name: st_name,
+                    dist_m: sp.dist_m,
+                    surface_z_m: sp.surface_z_m,
+                    alignment_z_m: sp.platform_z_m,
+                    depth_m: sp.depth_m,
+                    vertical_access_s: sp.vertical_access_s,
+                }
+            })
+            .collect();
+
+        return Ok(Some(LineProfileDto {
+            line_id: line.id.0,
+            name: line.name.clone(),
+            mode: line.mode,
+            color: line.color,
+            total_length_m: prof.total_length_m,
+            max_grade_pct: prof.max_grade_pct,
+            max_depth_m: prof.max_depth_m,
+            cut_and_cover_m: prof.shallow_length_m,
+            deep_tbm_m: prof.deep_tbm_length_m,
+            samples,
+            stations,
+        }));
+    }
+
+    // Surface mode (Tram / BRT / Bus): build exact surface DEM longitudinal profile
+    let mut raw_pts: Vec<core_types::MetersXY> = Vec::new();
+    if !line.forward_edges.is_empty() {
+        for &e in &line.forward_edges {
+            let ei = e.as_usize();
+            let p0 = world.geometry.point_offsets[ei] as usize;
+            let p1 = world.geometry.point_offsets[ei + 1] as usize;
+            for (k, &xy) in world.geometry.points_xy[p0..p1].iter().enumerate() {
+                if k == 0 && !raw_pts.is_empty() {
+                    continue;
+                }
+                raw_pts.push(xy);
+            }
+        }
+    } else {
+        for &sid in &line.forward_stops {
+            if let Some(st) = net.stops.get(sid.as_usize()) {
+                raw_pts.push(st.xy);
+            }
+        }
+    }
+
+    let mut samples = Vec::new();
+    let mut cum_d = 0.0f32;
+    let mut max_grade = 0.0f32;
+    let mut prev_z = raw_pts
+        .first()
+        .map(|&p| world.dem.sample(p))
+        .unwrap_or(0.0);
+
+    for (idx, &pt) in raw_pts.iter().enumerate() {
+        let z = world.dem.sample(pt);
+        let step_d = if idx == 0 {
+            0.0
+        } else {
+            raw_pts[idx - 1].distance_to(pt)
+        };
+        cum_d += step_d;
+        let grade = if step_d > 1.0 {
+            ((z - prev_z) / step_d * 100.0).clamp(-25.0, 25.0)
+        } else {
+            0.0
+        };
+        max_grade = max_grade.max(grade.abs());
+        prev_z = z;
+        samples.push(ProfileSampleDto {
+            dist_m: cum_d,
+            surface_z_m: z,
+            alignment_z_m: z,
+            depth_m: 0.0,
+            grade_pct: grade,
+            regime: "Surface".into(),
+            under_water: false,
+        });
+    }
+
+    // Map each stop to nearest cumulative distance along surface polyline
+    let mut stations = Vec::new();
+    for &sid in &line.forward_stops {
+        let Some(st) = net.stops.get(sid.as_usize()) else {
+            continue;
+        };
+        let mut best_d = 0.0f32;
+        let mut best_dist2 = f32::INFINITY;
+        for (i, &pt) in raw_pts.iter().enumerate() {
+            let d2 = pt.distance_sq(st.xy);
+            if d2 < best_dist2 {
+                best_dist2 = d2;
+                best_d = samples[i].dist_m;
+            }
+        }
+        stations.push(ProfileStationDto {
+            name: st.name.clone(),
+            dist_m: best_d,
+            surface_z_m: st.surface_elev_m,
+            alignment_z_m: st.surface_elev_m,
+            depth_m: 0.0,
+            vertical_access_s: st.vertical_access_s,
+        });
+    }
+
+    Ok(Some(LineProfileDto {
+        line_id: line.id.0,
+        name: line.name.clone(),
+        mode: line.mode,
+        color: line.color,
+        total_length_m: cum_d,
+        max_grade_pct: max_grade,
+        max_depth_m: 0.0,
+        cut_and_cover_m: 0.0,
+        deep_tbm_m: 0.0,
+        samples,
+        stations,
+    }))
+}
+
+#[tauri::command]
+pub async fn compute_isochrone_cmd(
+    lon: f64,
+    lat: f64,
+    dep_s: u32,
+    mode: IsochroneMode,
+    state: State<'_, AppState>,
+) -> Result<IsochroneResult, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let transit = state.current_transit();
+    let sim_opt = state.current_sim();
+    let origin_xy = world.meta.proj.to_local(LonLat::new(lon, lat));
+
+    tokio::task::spawn_blocking(move || {
+        let t_opt = if transit.lines.is_empty() {
+            None
+        } else {
+            Some(&transit)
+        };
+        let tt_opt = sim_opt.as_ref().map(|s| s.period_road_tt.as_slice());
+        compute_isochrone(&world, t_opt, tt_opt, origin_xy, dep_s, mode)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }

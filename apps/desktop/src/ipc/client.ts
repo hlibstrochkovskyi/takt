@@ -13,10 +13,16 @@ import type {
   BBox,
   CachedCitySummary,
   ElevationSample,
+  GtfsImportDto,
   IngestProgress,
+  IsochroneMode,
+  IsochroneResult,
+  LineProfileDto,
   LoadedCityPayload,
   SimProgress,
   SimulationPayload,
+  TransitMode,
+  TransitNetworkSnapshotDto,
 } from "./types";
 
 export async function listCities(): Promise<CachedCitySummary[]> {
@@ -124,6 +130,121 @@ export async function pickPbfFile(): Promise<string | null> {
     filters: [{ name: "OSM PBF", extensions: ["pbf"] }],
   });
   return typeof res === "string" ? res : null;
+}
+
+export async function pickGtfsFile(): Promise<string | null> {
+  const res = await open({
+    multiple: false,
+    title: "Select GTFS Static .zip feed",
+    filters: [{ name: "GTFS ZIP", extensions: ["zip"] }],
+  });
+  return typeof res === "string" ? res : null;
+}
+
+export async function getTransitNetwork(): Promise<TransitNetworkSnapshotDto> {
+  return invoke<TransitNetworkSnapshotDto>("get_transit_network");
+}
+
+export async function addTransitLine(params: {
+  name: string;
+  mode: TransitMode;
+  waypointsLonLat: [number, number][];
+  dedicatedLane: boolean;
+  tspEnabled: boolean;
+  locked: boolean;
+  peakHeadwayS?: number;
+}): Promise<TransitNetworkSnapshotDto> {
+  return invoke<TransitNetworkSnapshotDto>("add_transit_line", {
+    req: {
+      name: params.name,
+      mode: params.mode,
+      waypoints_lonlat: params.waypointsLonLat,
+      dedicated_lane: params.dedicatedLane,
+      tsp_enabled: params.tspEnabled,
+      locked: params.locked,
+      peak_headway_s: params.peakHeadwayS ?? null,
+    },
+  });
+}
+
+export async function updateTransitLine(params: {
+  lineId: number;
+  locked?: boolean;
+  dedicatedLane?: boolean;
+  tspEnabled?: boolean;
+  peakHeadwayS?: number;
+  offpeakHeadwayS?: number;
+  name?: string;
+}): Promise<TransitNetworkSnapshotDto> {
+  return invoke<TransitNetworkSnapshotDto>("update_transit_line", {
+    req: {
+      line_id: params.lineId,
+      locked: params.locked ?? null,
+      dedicated_lane: params.dedicatedLane ?? null,
+      tsp_enabled: params.tspEnabled ?? null,
+      peak_headway_s: params.peakHeadwayS ?? null,
+      offpeak_headway_s: params.offpeakHeadwayS ?? null,
+      name: params.name ?? null,
+    },
+  });
+}
+
+export async function deleteTransitLine(
+  lineId: number,
+): Promise<TransitNetworkSnapshotDto> {
+  return invoke<TransitNetworkSnapshotDto>("delete_transit_line", { lineId });
+}
+
+export async function addDepot(params: {
+  name: string;
+  mode: TransitMode;
+  lon: number;
+  lat: number;
+  capacityVehicles: number;
+}): Promise<TransitNetworkSnapshotDto> {
+  return invoke<TransitNetworkSnapshotDto>("add_depot", {
+    req: {
+      name: params.name,
+      mode: params.mode,
+      lon: params.lon,
+      lat: params.lat,
+      capacity_vehicles: params.capacityVehicles,
+    },
+  });
+}
+
+export async function deleteDepot(
+  depotId: number,
+): Promise<TransitNetworkSnapshotDto> {
+  return invoke<TransitNetworkSnapshotDto>("delete_depot", { depotId });
+}
+
+export async function clearTransit(): Promise<TransitNetworkSnapshotDto> {
+  return invoke<TransitNetworkSnapshotDto>("clear_transit");
+}
+
+export async function importGtfsZip(path: string): Promise<GtfsImportDto> {
+  return invoke<GtfsImportDto>("import_gtfs_cmd", { path });
+}
+
+export async function getLineVerticalProfile(
+  lineId: number,
+): Promise<LineProfileDto | null> {
+  return invoke<LineProfileDto | null>("get_line_vertical_profile", { lineId });
+}
+
+export async function computeIsochrone(params: {
+  lon: number;
+  lat: number;
+  depS: number;
+  mode: IsochroneMode;
+}): Promise<IsochroneResult> {
+  return invoke<IsochroneResult>("compute_isochrone_cmd", {
+    lon: params.lon,
+    lat: params.lat,
+    depS: params.depS,
+    mode: params.mode,
+  });
 }
 
 export async function onIngestProgress(

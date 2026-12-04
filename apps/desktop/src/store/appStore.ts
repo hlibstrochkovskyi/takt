@@ -8,13 +8,19 @@ import * as api from "../ipc/client";
 import type {
   BBox,
   CachedCitySummary,
+  EditorTool,
   ElevationSample,
   H3MetricMode,
   IngestProgress,
+  IsochroneMode,
+  IsochroneResult,
+  LineProfileDto,
   LoadedCityPayload,
   RoadColorMode,
   SimProgress,
   SimulationPayload,
+  TransitMode,
+  TransitNetworkSnapshotDto,
 } from "../ipc/types";
 
 export interface LayerVisibility {
@@ -26,6 +32,8 @@ export interface LayerVisibility {
   agents: boolean;
   h3Hexes: boolean;
   desireLines: boolean;
+  transit: boolean;
+  isochrone: boolean;
 }
 
 export interface HoverInfo extends ElevationSample {
@@ -50,6 +58,21 @@ interface AppStoreState {
   isPlaying: boolean;
   playbackSpeed: number;
   h3Metric: H3MetricMode;
+
+  // Stage 3: Public Transit, Interactive Drafting, Cross-Section & Isochrones
+  editorTool: EditorTool;
+  draftWaypoints: [number, number][];
+  draftDedicatedLane: boolean;
+  draftTspEnabled: boolean;
+  draftLocked: boolean;
+  depotMode: TransitMode;
+  transitSnapshot: TransitNetworkSnapshotDto | null;
+  selectedLineId: number | null;
+  selectedLineProfile: LineProfileDto | null;
+  isochroneMode: IsochroneMode;
+  isochroneResult: IsochroneResult | null;
+  isochroneOriginLonLat: [number, number] | null;
+  gtfsStatusMessage: string | null;
 
   selectionMode: boolean;
   selectedBbox: BBox | null;
@@ -82,6 +105,28 @@ interface AppStoreState {
   setIsPlaying: (playing: boolean) => void;
   setPlaybackSpeed: (speed: number) => void;
   setH3Metric: (m: H3MetricMode) => void;
+
+  setEditorTool: (tool: EditorTool) => void;
+  addDraftWaypoint: (lon: number, lat: number) => void;
+  undoDraftWaypoint: () => void;
+  clearDraftWaypoints: () => void;
+  setDraftDedicatedLane: (v: boolean) => void;
+  setDraftTspEnabled: (v: boolean) => void;
+  setDraftLocked: (v: boolean) => void;
+  setDepotMode: (mode: TransitMode) => void;
+  commitDraftLine: () => Promise<void>;
+  placeDepotAt: (lon: number, lat: number) => Promise<void>;
+  toggleLineLock: (lineId: number, locked: boolean) => Promise<void>;
+  updateLineHeadway: (lineId: number, peakHeadwayS: number) => Promise<void>;
+  toggleLineDedicated: (lineId: number, dedicated: boolean) => Promise<void>;
+  removeTransitLine: (lineId: number) => Promise<void>;
+  removeDepot: (depotId: number) => Promise<void>;
+  clearTransitNetwork: () => Promise<void>;
+  importGtfs: () => Promise<void>;
+  selectLineForProfile: (lineId: number | null) => Promise<void>;
+  setIsochroneMode: (mode: IsochroneMode) => Promise<void>;
+  computeIsochroneAt: (lon: number, lat: number) => Promise<void>;
+  clearIsochrone: () => void;
 
   setSelectionMode: (active: boolean) => void;
   setSelectedBbox: (bbox: BBox | null) => void;
@@ -120,6 +165,20 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   playbackSpeed: 180,
   h3Metric: "residents",
 
+  editorTool: "inspect",
+  draftWaypoints: [],
+  draftDedicatedLane: true,
+  draftTspEnabled: true,
+  draftLocked: false,
+  depotMode: "Metro",
+  transitSnapshot: null,
+  selectedLineId: null,
+  selectedLineProfile: null,
+  isochroneMode: "Transit",
+  isochroneResult: null,
+  isochroneOriginLonLat: null,
+  gtfsStatusMessage: null,
+
   selectionMode: false,
   selectedBbox: null,
   cityNameInput: "Selected Zone",
@@ -140,6 +199,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     agents: true,
     h3Hexes: false,
     desireLines: true,
+    transit: true,
+    isochrone: true,
   },
   hoverInfo: null,
   cameraJumpTarget: null,
@@ -161,11 +222,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     });
     try {
       const payload = await api.loadCity(cityId);
-      const roadBuffers = await api.getRoadsBinary();
+      const [roadBuffers, transitSnapshot] = await Promise.all([
+        api.getRoadsBinary(),
+        api.getTransitNetwork(),
+      ]);
       const c = payload.meta.bbox;
       set({
         activeCity: payload,
         roadBuffers,
+        transitSnapshot,
+        selectedLineId: null,
+        selectedLineProfile: null,
+        draftWaypoints: [],
+        editorTool: "inspect",
+        isochroneResult: null,
+        isochroneOriginLonLat: null,
+        gtfsStatusMessage: null,
         simResult: null,
         edgeLoads: null,
         trajectories: null,
@@ -342,7 +414,226 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setPlaybackSpeed: (speed) => set({ playbackSpeed: speed }),
   setH3Metric: (m) => set({ h3Metric: m }),
 
-  setSelectionMode: (active) => set({ selectionMode: active }),
+  setEditorTool: (tool) =>
+    set({
+      editorTool: tool,
+      selectionMode: false,
+      draftWaypoints: [],
+    }),
+  addDraftWaypoint: (lon, lat) =>
+    set((s) => ({ draftWaypoints: [...s.draftWaypoints, [lon, lat]] })),
+  undoDraftWaypoint: () =>
+    set((s) => ({ draftWaypoints: s.draftWaypoints.slice(0, -1) })),
+  clearDraftWaypoints: () => set({ draftWaypoints: [] }),
+  setDraftDedicatedLane: (v) => set({ draftDedicatedLane: v }),
+  setDraftTspEnabled: (v) => set({ draftTspEnabled: v }),
+  setDraftLocked: (v) => set({ draftLocked: v }),
+  setDepotMode: (mode) => set({ depotMode: mode }),
+
+  commitDraftLine: async () => {
+    const {
+      activeCity,
+      editorTool,
+      draftWaypoints,
+      draftDedicatedLane,
+      draftTspEnabled,
+      draftLocked,
+      transitSnapshot,
+    } = get();
+    if (!activeCity || draftWaypoints.length < 2) return;
+    const modeMap: Partial<Record<EditorTool, TransitMode>> = {
+      draw_metro: "Metro",
+      draw_tram: "Tram",
+      draw_brt: "Brt",
+      draw_bus: "Bus",
+    };
+    const mode = modeMap[editorTool];
+    if (!mode) return;
+
+    const prefix = mode === "Metro" ? "M" : mode === "Tram" ? "T" : mode === "Brt" ? "BRT" : "B";
+    const countOfMode =
+      (transitSnapshot?.lines.filter((l) => l.mode === mode).length ?? 0) + 1;
+    const name = `${prefix}${countOfMode}`;
+
+    try {
+      const snap = await api.addTransitLine({
+        name,
+        mode,
+        waypointsLonLat: draftWaypoints,
+        dedicatedLane: mode === "Brt" || (mode === "Tram" && draftDedicatedLane),
+        tspEnabled: (mode === "Tram" || mode === "Brt") && draftTspEnabled,
+        locked: draftLocked,
+      });
+      const created = snap.lines[snap.lines.length - 1];
+      set({
+        transitSnapshot: snap,
+        draftWaypoints: [],
+        error: null,
+      });
+      if (created) {
+        void get().selectLineForProfile(created.id);
+      }
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  placeDepotAt: async (lon, lat) => {
+    const { activeCity, depotMode, transitSnapshot } = get();
+    if (!activeCity) return;
+    const num = (transitSnapshot?.depots.length ?? 0) + 1;
+    const cap = depotMode === "Metro" ? 24 : depotMode === "Tram" ? 30 : 40;
+    try {
+      const snap = await api.addDepot({
+        name: `${depotMode} Depot #${num}`,
+        mode: depotMode,
+        lon,
+        lat,
+        capacityVehicles: cap,
+      });
+      set({ transitSnapshot: snap, error: null });
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  toggleLineLock: async (lineId, locked) => {
+    try {
+      const snap = await api.updateTransitLine({ lineId, locked });
+      set({ transitSnapshot: snap, error: null });
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  updateLineHeadway: async (lineId, peakHeadwayS) => {
+    try {
+      const snap = await api.updateTransitLine({
+        lineId,
+        peakHeadwayS,
+        offpeakHeadwayS: Math.round(peakHeadwayS * 1.5),
+      });
+      set({ transitSnapshot: snap, error: null });
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  toggleLineDedicated: async (lineId, dedicated) => {
+    try {
+      const snap = await api.updateTransitLine({ lineId, dedicatedLane: dedicated });
+      set({ transitSnapshot: snap, error: null });
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  removeTransitLine: async (lineId) => {
+    try {
+      const snap = await api.deleteTransitLine(lineId);
+      const sel = get().selectedLineId === lineId ? null : get().selectedLineId;
+      set({
+        transitSnapshot: snap,
+        selectedLineId: sel,
+        selectedLineProfile: sel === null ? null : get().selectedLineProfile,
+        error: null,
+      });
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  removeDepot: async (depotId) => {
+    try {
+      const snap = await api.deleteDepot(depotId);
+      set({ transitSnapshot: snap, error: null });
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  clearTransitNetwork: async () => {
+    try {
+      const snap = await api.clearTransit();
+      set({
+        transitSnapshot: snap,
+        selectedLineId: null,
+        selectedLineProfile: null,
+        gtfsStatusMessage: null,
+        error: null,
+      });
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  importGtfs: async () => {
+    const { activeCity } = get();
+    if (!activeCity) {
+      set({ error: "Load or ingest a city before importing GTFS." });
+      return;
+    }
+    const path = await api.pickGtfsFile();
+    if (!path) return;
+    try {
+      const res = await api.importGtfsZip(path);
+      set({
+        transitSnapshot: res.snapshot,
+        selectedLineId: null,
+        selectedLineProfile: null,
+        gtfsStatusMessage: `Imported ${res.imported_lines} lines (${res.imported_stops} stops, ${res.skipped_routes} skipped)`,
+        error: null,
+      });
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  selectLineForProfile: async (lineId) => {
+    if (lineId === null) {
+      set({ selectedLineId: null, selectedLineProfile: null });
+      return;
+    }
+    try {
+      const prof = await api.getLineVerticalProfile(lineId);
+      set({ selectedLineId: lineId, selectedLineProfile: prof, error: null });
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  setIsochroneMode: async (mode) => {
+    set({ isochroneMode: mode });
+    const origin = get().isochroneOriginLonLat;
+    if (origin) {
+      await get().computeIsochroneAt(origin[0], origin[1]);
+    }
+  },
+
+  computeIsochroneAt: async (lon, lat) => {
+    const { activeCity, isochroneMode, simTimeSec } = get();
+    if (!activeCity) return;
+    try {
+      const res = await api.computeIsochrone({
+        lon,
+        lat,
+        depS: Math.floor(simTimeSec),
+        mode: isochroneMode,
+      });
+      set({
+        isochroneResult: res,
+        isochroneOriginLonLat: [lon, lat],
+        error: null,
+      });
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  clearIsochrone: () => set({ isochroneResult: null, isochroneOriginLonLat: null }),
+
+  setSelectionMode: (active) =>
+    set({ selectionMode: active, editorTool: active ? "inspect" : get().editorTool }),
   setSelectedBbox: (bbox) => set({ selectedBbox: bbox }),
   setCityNameInput: (name) => set({ cityNameInput: name }),
   setFetchDem: (v) => set({ fetchDem: v }),

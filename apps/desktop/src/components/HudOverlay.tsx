@@ -1,19 +1,29 @@
 import {
   Activity,
+  AlertTriangle,
   BoxSelect,
+  CheckCircle2,
+  Compass,
   Database,
   Download,
   Eye,
   FileUp,
   Layers,
+  Lock,
   MapPin,
   Mountain,
   Play,
   Route,
+  TrainFront,
   Trash2,
+  Undo2,
+  Unlock,
+  Warehouse,
   X,
 } from "lucide-react";
+import type { EditorTool, TransitMode } from "../ipc/types";
 import { estimateBboxAreaKm2, useAppStore } from "../store/appStore";
+import { CrossSectionPanel } from "./CrossSectionPanel";
 import { TimelineDock } from "./TimelineDock";
 
 const QUICK_CITIES = [
@@ -94,6 +104,17 @@ export function HudOverlay() {
     simPopulation,
     simIters,
     h3Metric,
+    editorTool,
+    draftWaypoints,
+    draftDedicatedLane,
+    draftTspEnabled,
+    draftLocked,
+    depotMode,
+    transitSnapshot,
+    selectedLineId,
+    isochroneMode,
+    isochroneResult,
+    gtfsStatusMessage,
     selectionMode,
     selectedBbox,
     cityNameInput,
@@ -105,6 +126,24 @@ export function HudOverlay() {
     colorMode,
     layers,
     hoverInfo,
+    setEditorTool,
+    undoDraftWaypoint,
+    clearDraftWaypoints,
+    setDraftDedicatedLane,
+    setDraftTspEnabled,
+    setDraftLocked,
+    setDepotMode,
+    commitDraftLine,
+    toggleLineLock,
+    updateLineHeadway,
+    toggleLineDedicated,
+    removeTransitLine,
+    removeDepot,
+    clearTransitNetwork,
+    importGtfs,
+    selectLineForProfile,
+    setIsochroneMode,
+    clearIsochrone,
     setSelectionMode,
     setCityNameInput,
     setFetchDem,
@@ -136,8 +175,8 @@ export function HudOverlay() {
           <span className="text-xs font-semibold tracking-wide text-zinc-100 uppercase">
             Urban Mobility Engine
           </span>
-          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono text-emerald-400">
-            Stage 2
+          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono text-violet-400">
+            Stage 3
           </span>
           {activeCity && (
             <span className="ml-2 border-l border-zinc-800 pl-2 text-xs text-sky-300 font-medium">
@@ -145,6 +184,45 @@ export function HudOverlay() {
             </span>
           )}
         </div>
+
+        {/* Interactive Transit & Isochrone Tool Rail (when city is loaded) */}
+        {activeCity && (
+          <div className="pointer-events-auto flex items-center gap-1 rounded-xl border border-zinc-800/90 bg-zinc-950/90 px-2 py-1.5 backdrop-blur-md shadow-xl">
+            {(
+              [
+                ["inspect", "Inspect"],
+                ["draw_metro", "Metro"],
+                ["draw_tram", "Tram"],
+                ["draw_brt", "BRT"],
+                ["draw_bus", "Bus"],
+                ["place_depot", "Depot"],
+                ["isochrone", "Isochrone"],
+              ] as [EditorTool, string][]
+            ).map(([tool, label]) => (
+              <button
+                key={tool}
+                onClick={() => setEditorTool(tool)}
+                className={`rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
+                  editorTool === tool
+                    ? tool === "draw_metro"
+                      ? "bg-violet-500 text-white"
+                      : tool === "draw_tram"
+                        ? "bg-rose-500 text-white"
+                        : tool === "draw_brt"
+                          ? "bg-amber-500 text-zinc-950"
+                          : tool === "draw_bus"
+                            ? "bg-sky-500 text-zinc-950"
+                            : tool === "isochrone"
+                              ? "bg-emerald-500 text-zinc-950"
+                              : "bg-zinc-200 text-zinc-950"
+                    : "text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
 
         <div className="pointer-events-auto flex items-center gap-1.5 rounded-xl border border-zinc-800/90 bg-zinc-950/85 px-2 py-1.5 backdrop-blur-md shadow-xl">
           {QUICK_CITIES.map((c) => (
@@ -185,6 +263,134 @@ export function HudOverlay() {
           </button>
         </div>
       </div>
+
+      {/* Active Drafting / Depot / Isochrone Floating Contextual Bar */}
+      {activeCity && editorTool !== "inspect" && (
+        <div className="mt-2 flex justify-center">
+          <div className="pointer-events-auto flex items-center gap-2.5 rounded-xl border border-sky-500/40 bg-zinc-950/92 px-3 py-1.5 text-xs backdrop-blur-md shadow-xl">
+            {editorTool.startsWith("draw_") && (
+              <>
+                <TrainFront className="h-3.5 w-3.5 text-sky-400" />
+                <span className="text-zinc-200 font-medium">
+                  Click map to add stations ({draftWaypoints.length} pts)
+                </span>
+                {(editorTool === "draw_tram" || editorTool === "draw_brt") && (
+                  <label className="flex items-center gap-1 text-[11px] text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editorTool === "draw_brt" || draftDedicatedLane}
+                      disabled={editorTool === "draw_brt"}
+                      onChange={(e) => setDraftDedicatedLane(e.target.checked)}
+                      className="accent-amber-400"
+                    />
+                    Dedicated Lane
+                  </label>
+                )}
+                {(editorTool === "draw_tram" || editorTool === "draw_brt") && (
+                  <label className="flex items-center gap-1 text-[11px] text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={draftTspEnabled}
+                      onChange={(e) => setDraftTspEnabled(e.target.checked)}
+                      className="accent-emerald-400"
+                    />
+                    TSP
+                  </label>
+                )}
+                <label className="flex items-center gap-1 text-[11px] text-zinc-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={draftLocked}
+                    onChange={(e) => setDraftLocked(e.target.checked)}
+                    className="accent-violet-400"
+                  />
+                  Lock
+                </label>
+                <button
+                  disabled={draftWaypoints.length === 0}
+                  onClick={undoDraftWaypoint}
+                  className="rounded bg-zinc-800 p-1 text-zinc-300 hover:bg-zinc-700 disabled:opacity-35"
+                  title="Undo last waypoint"
+                >
+                  <Undo2 className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  disabled={draftWaypoints.length < 2}
+                  onClick={() => void commitDraftLine()}
+                  className="rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-35"
+                >
+                  Build Line
+                </button>
+                <button
+                  onClick={() => {
+                    clearDraftWaypoints();
+                    setEditorTool("inspect");
+                  }}
+                  className="rounded p-1 text-zinc-400 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+
+            {editorTool === "place_depot" && (
+              <>
+                <Warehouse className="h-3.5 w-3.5 text-violet-400" />
+                <span className="text-zinc-200">Click map to place depot for:</span>
+                {(["Metro", "Tram", "Brt", "Bus"] as TransitMode[]).map((m) => (
+                  <button
+                    key={m}
+                    onClick={() => setDepotMode(m)}
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                      depotMode === m
+                        ? "bg-violet-500 text-white"
+                        : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+                <button
+                  onClick={() => setEditorTool("inspect")}
+                  className="rounded p-1 text-zinc-400 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+
+            {editorTool === "isochrone" && (
+              <>
+                <Compass className="h-3.5 w-3.5 text-emerald-400" />
+                <span className="text-zinc-200">
+                  Click any location to compute 15/30/45m reachability:
+                </span>
+                <div className="flex rounded-lg bg-zinc-900 p-0.5 text-[11px]">
+                  {(["Transit", "Car"] as const).map((m) => (
+                    <button
+                      key={m}
+                      onClick={() => void setIsochroneMode(m)}
+                      className={`rounded px-2 py-0.5 font-medium ${
+                        isochroneMode === m
+                          ? "bg-emerald-500 text-zinc-950"
+                          : "text-zinc-400 hover:text-white"
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  onClick={() => setEditorTool("inspect")}
+                  className="rounded p-1 text-zinc-400 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Middle Row */}
       <div className="my-2.5 flex flex-1 items-start justify-between gap-3 overflow-hidden">
@@ -260,6 +466,213 @@ export function HudOverlay() {
                   </div>
                   <p className="text-[10px] text-zinc-400 truncate">{simProgress.message}</p>
                 </div>
+              )}
+            </div>
+          )}
+
+          {/* Public Transit Network Editor Section */}
+          {activeCity && (
+            <div className="space-y-2 border-b border-zinc-800/80 pb-2.5">
+              <div className="flex items-center justify-between">
+                <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-violet-300">
+                  <TrainFront className="h-3.5 w-3.5" />
+                  Transit Network ({transitSnapshot?.lines.length ?? 0})
+                </h2>
+                <div className="flex items-center gap-1">
+                  <button
+                    onClick={() => void importGtfs()}
+                    className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 hover:bg-zinc-800"
+                    title="Import real-world GTFS Static .zip feed"
+                  >
+                    + GTFS
+                  </button>
+                  {(transitSnapshot?.lines.length ?? 0) > 0 && (
+                    <button
+                      onClick={() => void clearTransitNetwork()}
+                      className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400"
+                      title="Clear all transit lines & depots"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {gtfsStatusMessage && (
+                <div className="rounded bg-violet-950/50 border border-violet-500/30 px-2 py-1 text-[10px] text-violet-200">
+                  {gtfsStatusMessage}
+                </div>
+              )}
+
+              {transitSnapshot && transitSnapshot.lines.length > 0 && (
+                <>
+                  {/* Engineering Validation Status */}
+                  <div
+                    className={`flex items-center justify-between rounded-lg border px-2 py-1 text-[10px] ${
+                      transitSnapshot.validation.error_count > 0
+                        ? "border-rose-500/40 bg-rose-950/40 text-rose-200"
+                        : transitSnapshot.validation.warning_count > 0
+                          ? "border-amber-500/40 bg-amber-950/35 text-amber-200"
+                          : "border-emerald-500/40 bg-emerald-950/35 text-emerald-200"
+                    }`}
+                  >
+                    <span className="flex items-center gap-1 font-medium">
+                      {transitSnapshot.validation.error_count === 0 ? (
+                        <CheckCircle2 className="h-3 w-3" />
+                      ) : (
+                        <AlertTriangle className="h-3 w-3" />
+                      )}
+                      {transitSnapshot.validation.error_count === 0
+                        ? "Engineering Valid"
+                        : `${transitSnapshot.validation.error_count} Errors`}
+                    </span>
+                    <span className="font-mono">
+                      {transitSnapshot.validation.warning_count} warn ·{" "}
+                      {transitSnapshot.depots.length} depots
+                    </span>
+                  </div>
+
+                  {transitSnapshot.validation.issues.length > 0 && (
+                    <div className="max-h-20 space-y-0.5 overflow-y-auto pr-0.5 text-[10px]">
+                      {transitSnapshot.validation.issues.slice(0, 6).map((iss, idx) => (
+                        <div
+                          key={idx}
+                          className={`truncate rounded px-1.5 py-0.5 ${
+                            iss.severity === "Error"
+                              ? "bg-rose-950/50 text-rose-300"
+                              : "bg-amber-950/40 text-amber-300"
+                          }`}
+                          title={iss.message}
+                        >
+                          [{iss.code}] {iss.message}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Lines List */}
+                  <div className="max-h-40 space-y-1 overflow-y-auto pr-0.5">
+                    {transitSnapshot.lines.map((line) => {
+                      const isSel = selectedLineId === line.id;
+                      const hwMin = Math.round(line.peak_headway_s / 60);
+                      const nextHw = hwMin <= 3 ? 300 : hwMin <= 5 ? 420 : hwMin <= 7 ? 600 : 180;
+                      return (
+                        <div
+                          key={line.id}
+                          className={`rounded-lg border px-2 py-1 text-[11px] transition-colors ${
+                            isSel
+                              ? "border-violet-500/70 bg-violet-950/40"
+                              : "border-zinc-800/80 bg-zinc-900/50 hover:border-zinc-700"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <button
+                              onClick={() => void selectLineForProfile(isSel ? null : line.id)}
+                              className="flex flex-1 items-center gap-1.5 text-left truncate"
+                              title="Click to open longitudinal cross-section profile"
+                            >
+                              <span
+                                className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                style={{
+                                  backgroundColor: `rgb(${line.color[0]},${line.color[1]},${line.color[2]})`,
+                                }}
+                              />
+                              <span className="font-semibold text-zinc-100 truncate">
+                                {line.name}
+                              </span>
+                              <span className="font-mono text-[9px] text-zinc-400">
+                                {line.mode} · {line.length_km.toFixed(1)}km
+                              </span>
+                            </button>
+
+                            <button
+                              onClick={() => void updateLineHeadway(line.id, nextHw)}
+                              className="rounded bg-zinc-800 px-1 py-0.5 font-mono text-[9px] text-sky-300 hover:bg-zinc-700"
+                              title="Cycle peak headway"
+                            >
+                              {hwMin}m
+                            </button>
+                            {line.mode === "Tram" && (
+                              <button
+                                onClick={() =>
+                                  void toggleLineDedicated(line.id, !line.dedicated_lane)
+                                }
+                                className={`rounded px-1 py-0.5 font-mono text-[9px] ${
+                                  line.dedicated_lane
+                                    ? "bg-amber-500/20 text-amber-300"
+                                    : "bg-zinc-800 text-zinc-500"
+                                }`}
+                                title="Toggle dedicated lane"
+                              >
+                                DED
+                              </button>
+                            )}
+                            <button
+                              onClick={() => void toggleLineLock(line.id, !line.locked)}
+                              className={`rounded p-0.5 ${
+                                line.locked
+                                  ? "text-amber-300"
+                                  : "text-zinc-500 hover:text-zinc-200"
+                              }`}
+                              title={line.locked ? "Locked (preserved by optimizer)" : "Editable"}
+                            >
+                              {line.locked ? (
+                                <Lock className="h-3 w-3" />
+                              ) : (
+                                <Unlock className="h-3 w-3" />
+                              )}
+                            </button>
+                            <button
+                              onClick={() => void removeTransitLine(line.id)}
+                              className="rounded p-0.5 text-zinc-500 hover:text-rose-400"
+                              title="Delete line"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                          <div className="mt-0.5 flex justify-between font-mono text-[9px] text-zinc-500">
+                            <span>
+                              {line.stop_count} stops · {line.one_way_time_min.toFixed(0)}m run ·{" "}
+                              {line.total_fleet} veh
+                            </span>
+                            <span>
+                              {line.mode === "Metro"
+                                ? `-${line.max_depth_m.toFixed(0)}m`
+                                : `${line.max_grade_pct.toFixed(1)}%`}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+
+              {transitSnapshot && transitSnapshot.depots.length > 0 && (
+                <div className="space-y-0.5">
+                  {transitSnapshot.depots.map((d) => (
+                    <div
+                      key={d.id}
+                      className="flex items-center justify-between rounded bg-zinc-900/60 px-2 py-0.5 font-mono text-[10px] text-zinc-300"
+                    >
+                      <span className="truncate">
+                        {d.name} ({d.capacity_vehicles} veh · {d.land_cost_mult.toFixed(1)}x land)
+                      </span>
+                      <button
+                        onClick={() => void removeDepot(d.id)}
+                        className="text-zinc-500 hover:text-rose-400"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {(!transitSnapshot || transitSnapshot.lines.length === 0) && (
+                <p className="text-[10px] text-zinc-500">
+                  Pick Metro / Tram / BRT / Bus in the top toolbar to draw lines, or import GTFS.
+                </p>
               )}
             </div>
           )}
@@ -444,8 +857,10 @@ export function HudOverlay() {
             {(
               [
                 ["roads", "Road Graph"],
+                ["transit", "Transit Lines"],
                 ["buildings3d", "3D Buildings"],
                 ["agents", "Live Agents"],
+                ["isochrone", "Isochrones"],
                 ["desireLines", "Desire Lines"],
                 ["h3Hexes", "H3 Demand 3D"],
                 ["gateways", "Gateways"],
@@ -488,6 +903,54 @@ export function HudOverlay() {
             </div>
           )}
 
+          {/* Isochrone Reachability Summary */}
+          {isochroneResult && (
+            <div className="space-y-1.5 border-t border-zinc-800/80 pt-2">
+              <div className="flex items-center justify-between">
+                <h3 className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
+                  <Compass className="h-3 w-3" />
+                  Isochrone ({isochroneResult.mode})
+                </h3>
+                <div className="flex items-center gap-1">
+                  <button
+                    onClick={() =>
+                      void setIsochroneMode(isochroneMode === "Transit" ? "Car" : "Transit")
+                    }
+                    className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-sky-300 hover:bg-zinc-700"
+                  >
+                    Switch to {isochroneMode === "Transit" ? "Car" : "Transit"}
+                  </button>
+                  <button
+                    onClick={clearIsochrone}
+                    className="rounded p-0.5 text-zinc-500 hover:text-white"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-3 gap-1 font-mono text-[10px]">
+                <div className="rounded bg-emerald-950/50 border border-emerald-500/30 p-1 text-center">
+                  <div className="text-[9px] text-emerald-400">≤15m</div>
+                  <div className="font-semibold text-emerald-200">
+                    {isochroneResult.pct_buildings_15m.toFixed(0)}%
+                  </div>
+                </div>
+                <div className="rounded bg-amber-950/40 border border-amber-500/30 p-1 text-center">
+                  <div className="text-[9px] text-amber-400">≤30m</div>
+                  <div className="font-semibold text-amber-200">
+                    {isochroneResult.pct_buildings_30m.toFixed(0)}%
+                  </div>
+                </div>
+                <div className="rounded bg-rose-950/40 border border-rose-500/30 p-1 text-center">
+                  <div className="text-[9px] text-rose-400">≤45m</div>
+                  <div className="font-semibold text-rose-200">
+                    {isochroneResult.pct_buildings_45m.toFixed(0)}%
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Simulation KPIs */}
           {simResult && (
             <div className="space-y-2 border-t border-zinc-800/80 pt-2">
@@ -509,10 +972,13 @@ export function HudOverlay() {
                   </div>
                 </div>
                 <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/60 p-1.5">
-                  <div className="text-[9px] uppercase text-zinc-500">Car / Walk Share</div>
+                  <div className="text-[9px] uppercase text-zinc-500">Car / PT / Walk</div>
                   <div className="font-mono text-xs font-semibold text-sky-300">
-                    {simResult.metrics.car_share_pct.toFixed(0)}% /{" "}
-                    {simResult.metrics.walk_share_pct.toFixed(0)}%
+                    {simResult.metrics.car_share_pct.toFixed(0)}/
+                    <span className="text-violet-300">
+                      {simResult.metrics.transit_share_pct.toFixed(0)}
+                    </span>
+                    /{simResult.metrics.walk_share_pct.toFixed(0)}%
                   </div>
                 </div>
                 <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/60 p-1.5">
@@ -542,6 +1008,24 @@ export function HudOverlay() {
                 <span className="text-right text-zinc-300">
                   {simResult.metrics.gridlock_releases}
                 </span>
+                <span className="text-zinc-500">Transit Riders</span>
+                <span className="text-right text-violet-300">
+                  {simResult.metrics.transit_trips.toLocaleString()}
+                </span>
+                {simResult.metrics.transit_trips > 0 && (
+                  <>
+                    <span className="text-zinc-500">Avg PT / Xfers</span>
+                    <span className="text-right text-violet-200">
+                      {simResult.metrics.avg_transit_time_min.toFixed(1)}m ·{" "}
+                      {simResult.metrics.avg_transit_transfers.toFixed(2)}
+                    </span>
+                    <span className="text-zinc-500">Crowding / Denied</span>
+                    <span className="text-right text-amber-300">
+                      {(simResult.metrics.peak_crowding_ratio * 100).toFixed(0)}% ·{" "}
+                      {simResult.metrics.denied_boardings}
+                    </span>
+                  </>
+                )}
                 <span className="text-zinc-500">GPU Trips</span>
                 <span className="text-right text-zinc-300">
                   {simResult.sampled_visual_trips.toLocaleString()}
@@ -552,6 +1036,32 @@ export function HudOverlay() {
                 departures={simResult.metrics.hourly_departures}
                 speeds={simResult.metrics.hourly_avg_speed_kmh}
               />
+
+              {simResult.metrics.line_ridership.length > 0 && (
+                <div className="space-y-1 rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-1.5">
+                  <div className="text-[9px] uppercase text-zinc-400">
+                    Line Boardings &amp; Peak Load
+                  </div>
+                  {simResult.metrics.line_ridership.slice(0, 6).map((lr) => (
+                    <div
+                      key={lr.line_id}
+                      className="flex items-center justify-between font-mono text-[10px]"
+                    >
+                      <span className="truncate text-zinc-300">{lr.name}</span>
+                      <span className="shrink-0 text-violet-300">
+                        {lr.daily_boardings.toLocaleString()} ·{" "}
+                        <span
+                          className={
+                            lr.peak_load_factor > 1.0 ? "text-rose-400" : "text-emerald-300"
+                          }
+                        >
+                          {(lr.peak_load_factor * 100).toFixed(0)}%
+                        </span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -584,8 +1094,9 @@ export function HudOverlay() {
         </div>
       </div>
 
-      {/* Bottom Row: 24h Timeline + Elevation Readout */}
+      {/* Bottom Row: Longitudinal Cross-Section + 24h Timeline + Elevation Readout */}
       <div className="flex flex-col gap-2">
+        <CrossSectionPanel />
         <TimelineDock />
         <div className="flex items-center justify-between">
           <div className="pointer-events-auto flex items-center gap-3 rounded-lg border border-zinc-800/90 bg-zinc-950/85 px-3 py-1 font-mono text-[11px] text-zinc-400 backdrop-blur-md">

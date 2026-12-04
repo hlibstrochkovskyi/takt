@@ -5,6 +5,7 @@ use demand_gen::DemandModel;
 use sim_engine::SimOutput;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use transit_model::TransitNetwork;
 
 /// Shared lock-free-friendly application state.
 /// Readers immediately clone `Arc<...>` snapshots and drop the read guard so heavy
@@ -14,6 +15,7 @@ pub struct AppState {
     pub active_world: RwLock<Option<Arc<CityWorld>>>,
     pub active_demand: RwLock<Option<Arc<DemandModel>>>,
     pub active_sim: RwLock<Option<Arc<SimOutput>>>,
+    pub active_transit: RwLock<TransitNetwork>,
     pub active_cancel: Mutex<Option<CancelFlag>>,
     pub sim_cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
@@ -35,6 +37,7 @@ impl AppState {
             active_world: RwLock::new(None),
             active_demand: RwLock::new(None),
             active_sim: RwLock::new(None),
+            active_transit: RwLock::new(TransitNetwork::default()),
             active_cancel: Mutex::new(None),
             sim_cancel: Mutex::new(None),
         })
@@ -54,16 +57,26 @@ impl AppState {
             .and_then(|guard| guard.as_ref().map(Arc::clone))
     }
 
+    pub fn current_transit(&self) -> TransitNetwork {
+        self.active_transit
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
     pub fn set_world(&self, world: Arc<CityWorld>) {
         if let Ok(mut guard) = self.active_world.write() {
             *guard = Some(world);
         }
-        // Clear stale demand/sim snapshots when switching cities
+        // Clear stale demand/sim/transit snapshots when switching cities
         if let Ok(mut g) = self.active_demand.write() {
             *g = None;
         }
         if let Ok(mut g) = self.active_sim.write() {
             *g = None;
+        }
+        if let Ok(mut g) = self.active_transit.write() {
+            *g = TransitNetwork::default();
         }
     }
 

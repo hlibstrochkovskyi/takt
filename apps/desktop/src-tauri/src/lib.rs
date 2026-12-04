@@ -31,6 +31,16 @@ pub fn run() {
             commands::get_edge_loads_bin,
             commands::get_trajectories_bin,
             commands::sample_elevation,
+            commands::get_transit_network,
+            commands::add_transit_line,
+            commands::update_transit_line,
+            commands::delete_transit_line,
+            commands::add_depot,
+            commands::delete_depot,
+            commands::clear_transit,
+            commands::import_gtfs_cmd,
+            commands::get_line_vertical_profile,
+            commands::compute_isochrone_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

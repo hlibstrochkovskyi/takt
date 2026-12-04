@@ -1,12 +1,26 @@
 import { COORDINATE_SYSTEM, type Layer } from "@deck.gl/core";
 import { TripsLayer } from "@deck.gl/geo-layers";
-import { ArcLayer, PathLayer, PolygonLayer, ScatterplotLayer } from "@deck.gl/layers";
+import {
+  ArcLayer,
+  LineLayer,
+  PathLayer,
+  PolygonLayer,
+  ScatterplotLayer,
+} from "@deck.gl/layers";
 import { MapboxOverlay } from "@deck.gl/mapbox";
 import maplibregl from "maplibre-gl";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { buildDeckPathBinary, buildDeckTripsBinary } from "../ipc/binary";
 import { sampleElevation } from "../ipc/client";
-import type { BBox, DesireLine, H3ZoneSummary } from "../ipc/types";
+import type {
+  BBox,
+  DepotDto,
+  DesireLine,
+  H3ZoneSummary,
+  IsochroneHex,
+  TransitLineDto,
+  TransitStopDto,
+} from "../ipc/types";
 import { useAppStore } from "../store/appStore";
 import { buildDarkUrbanStyle } from "./mapStyle";
 
@@ -33,10 +47,19 @@ export function MapCanvas() {
   const layers = useAppStore((s) => s.layers);
   const selectionMode = useAppStore((s) => s.selectionMode);
   const selectedBbox = useAppStore((s) => s.selectedBbox);
+  const editorTool = useAppStore((s) => s.editorTool);
+  const draftWaypoints = useAppStore((s) => s.draftWaypoints);
+  const transitSnapshot = useAppStore((s) => s.transitSnapshot);
+  const selectedLineId = useAppStore((s) => s.selectedLineId);
+  const isochroneResult = useAppStore((s) => s.isochroneResult);
   const cameraJumpTarget = useAppStore((s) => s.cameraJumpTarget);
   const setSelectedBbox = useAppStore((s) => s.setSelectedBbox);
   const setHoverInfo = useAppStore((s) => s.setHoverInfo);
   const setSimTimeSec = useAppStore((s) => s.setSimTimeSec);
+  const addDraftWaypoint = useAppStore((s) => s.addDraftWaypoint);
+  const placeDepotAt = useAppStore((s) => s.placeDepotAt);
+  const computeIsochroneAt = useAppStore((s) => s.computeIsochroneAt);
+  const selectLineForProfile = useAppStore((s) => s.selectLineForProfile);
 
   const currentTimeBin = Math.min(95, Math.max(0, Math.floor(simTimeSec / 900)));
 
@@ -175,10 +198,28 @@ export function MapCanvas() {
       map.getCanvas().style.cursor = "crosshair";
     } else {
       map.dragPan.enable();
-      map.getCanvas().style.cursor = "";
+      map.getCanvas().style.cursor = editorTool === "inspect" ? "" : "crosshair";
       dragStartRef.current = null;
       setDraftBbox(null);
     }
+
+    const onClick = (ev: maplibregl.MapMouseEvent) => {
+      if (selectionMode || !activeCity) return;
+      const lon = ev.lngLat.lng;
+      const lat = ev.lngLat.lat;
+      if (
+        editorTool === "draw_metro" ||
+        editorTool === "draw_tram" ||
+        editorTool === "draw_brt" ||
+        editorTool === "draw_bus"
+      ) {
+        addDraftWaypoint(lon, lat);
+      } else if (editorTool === "place_depot") {
+        void placeDepotAt(lon, lat);
+      } else if (editorTool === "isochrone") {
+        void computeIsochroneAt(lon, lat);
+      }
+    };
 
     const onMouseDown = (ev: maplibregl.MapMouseEvent) => {
       if (!selectionMode) return;
@@ -228,16 +269,27 @@ export function MapCanvas() {
       }
     };
 
+    map.on("click", onClick);
     map.on("mousedown", onMouseDown);
     map.on("mousemove", onMouseMove);
     map.on("mouseup", onMouseUp);
 
     return () => {
+      map.off("click", onClick);
       map.off("mousedown", onMouseDown);
       map.off("mousemove", onMouseMove);
       map.off("mouseup", onMouseUp);
     };
-  }, [selectionMode, activeCity, setSelectedBbox, setHoverInfo]);
+  }, [
+    selectionMode,
+    editorTool,
+    activeCity,
+    setSelectedBbox,
+    setHoverInfo,
+    addDraftWaypoint,
+    placeDepotAt,
+    computeIsochroneAt,
+  ]);
 
   // Update deck.gl GPU layers
   useEffect(() => {
@@ -303,6 +355,49 @@ export function MapCanvas() {
         );
       }
 
+      if (layers.isochrone && isochroneResult && isochroneResult.hexes.length > 0) {
+        deckLayers.push(
+          new PolygonLayer<IsochroneHex>({
+            id: `isochrone-hexes-${isochroneResult.mode}`,
+            data: isochroneResult.hexes,
+            coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+            coordinateOrigin: origin,
+            getPolygon: (d) => d.ring_xy.map((p) => [p.x, p.y, 1.5]),
+            getFillColor: (d) =>
+              d.band === 0
+                ? [16, 185, 129, 105]
+                : d.band === 1
+                  ? [245, 158, 11, 82]
+                  : [244, 63, 94, 62],
+            getLineColor: (d) =>
+              d.band === 0
+                ? [52, 211, 153, 180]
+                : d.band === 1
+                  ? [251, 191, 36, 145]
+                  : [251, 113, 133, 115],
+            lineWidthMinPixels: 1,
+            stroked: true,
+            filled: true,
+          }),
+        );
+        deckLayers.push(
+          new ScatterplotLayer({
+            id: "isochrone-origin-pin",
+            data: [isochroneResult.origin_xy],
+            coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+            coordinateOrigin: origin,
+            getPosition: (d) => [d.x, d.y, 12],
+            getRadius: 48,
+            radiusMinPixels: 7,
+            radiusMaxPixels: 16,
+            getFillColor: [255, 255, 255, 245],
+            getLineColor: [16, 185, 129, 255],
+            lineWidthMinPixels: 3,
+            stroked: true,
+          }),
+        );
+      }
+
       if (layers.roads && binaryPathData) {
         deckLayers.push(
           new PathLayer({
@@ -359,6 +454,152 @@ export function MapCanvas() {
         );
       }
 
+      if (layers.transit && transitSnapshot) {
+        const surfaceLines = transitSnapshot.lines.filter((l) => l.mode !== "Metro");
+        const metroLines = transitSnapshot.lines.filter((l) => l.mode === "Metro");
+
+        if (surfaceLines.length > 0) {
+          deckLayers.push(
+            new PathLayer<TransitLineDto>({
+              id: `transit-surface-lines-${selectedLineId ?? "none"}`,
+              data: surfaceLines,
+              coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+              coordinateOrigin: origin,
+              pickable: true,
+              onClick: (info) => {
+                if (info.object) {
+                  void selectLineForProfile(info.object.id);
+                }
+              },
+              getPath: (d) =>
+                d.path_xy_depth.map(([x, y]): [number, number, number] => [x, y, 7]),
+              getColor: (d) => [
+                d.color[0],
+                d.color[1],
+                d.color[2],
+                selectedLineId === null || selectedLineId === d.id ? 240 : 120,
+              ],
+              getWidth: (d) =>
+                selectedLineId === d.id ? 14 : d.mode === "Tram" || d.mode === "Brt" ? 9 : 6,
+              widthUnits: "meters",
+              widthMinPixels: 3,
+              widthMaxPixels: 14,
+              capRounded: true,
+              jointRounded: true,
+            }),
+          );
+        }
+
+        if (metroLines.length > 0) {
+          // X-Ray 3D lift: place surface reference at z=100m so underground depths render cleanly
+          // above MapLibre's terrain clipping plane at z = 100 - depth_m!
+          const xrayLift = layers.xray ? 100 : 0;
+          deckLayers.push(
+            new PathLayer<TransitLineDto>({
+              id: `transit-metro-lines-${layers.xray ? "xray" : "flat"}-${selectedLineId ?? "none"}`,
+              data: metroLines,
+              coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+              coordinateOrigin: origin,
+              pickable: true,
+              onClick: (info) => {
+                if (info.object) {
+                  void selectLineForProfile(info.object.id);
+                }
+              },
+              getPath: (d) =>
+                d.path_xy_depth.map(
+                  ([x, y, depth]): [number, number, number] => [
+                    x,
+                    y,
+                    layers.xray ? Math.max(4, xrayLift - depth) : 9,
+                  ],
+                ),
+              getColor: (d) => [
+                d.color[0],
+                d.color[1],
+                d.color[2],
+                selectedLineId === null || selectedLineId === d.id ? 255 : 130,
+              ],
+              getWidth: (d) => (selectedLineId === d.id ? 18 : 13),
+              widthUnits: "meters",
+              widthMinPixels: 4,
+              widthMaxPixels: 16,
+              capRounded: true,
+              jointRounded: true,
+            }),
+          );
+
+          // In X-Ray mode, draw glowing vertical elevator/escalator shafts from street level down to deep metro platforms
+          if (layers.xray) {
+            const metroStops = transitSnapshot.stops.filter((s) => s.mode === "Metro");
+            if (metroStops.length > 0) {
+              deckLayers.push(
+                new LineLayer<TransitStopDto>({
+                  id: "transit-metro-xray-shafts",
+                  data: metroStops,
+                  coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+                  coordinateOrigin: origin,
+                  getSourcePosition: (d) => [d.x, d.y, xrayLift],
+                  getTargetPosition: (d) => [d.x, d.y, Math.max(4, xrayLift - d.depth_m)],
+                  getColor: [167, 139, 250, 235],
+                  getWidth: 4,
+                  widthUnits: "pixels",
+                }),
+              );
+            }
+          }
+        }
+
+        if (transitSnapshot.stops.length > 0) {
+          deckLayers.push(
+            new ScatterplotLayer<TransitStopDto>({
+              id: `transit-stops-${layers.xray ? "xray" : "flat"}`,
+              data: transitSnapshot.stops,
+              coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+              coordinateOrigin: origin,
+              getPosition: (d) => [
+                d.x,
+                d.y,
+                d.mode === "Metro" && layers.xray ? Math.max(4, 100 - d.depth_m) : 11,
+              ],
+              getRadius: (d) => (d.mode === "Metro" ? 34 : 20),
+              radiusMinPixels: 3.5,
+              radiusMaxPixels: 9,
+              getFillColor: [250, 250, 250, 240],
+              getLineColor: (d) =>
+                d.mode === "Metro"
+                  ? [139, 92, 246, 255]
+                  : d.mode === "Tram"
+                    ? [239, 68, 68, 255]
+                    : d.mode === "Brt"
+                      ? [245, 158, 11, 255]
+                      : [56, 189, 248, 255],
+              lineWidthMinPixels: 2,
+              stroked: true,
+            }),
+          );
+        }
+
+        if (transitSnapshot.depots.length > 0) {
+          deckLayers.push(
+            new ScatterplotLayer<DepotDto>({
+              id: "transit-depots",
+              data: transitSnapshot.depots,
+              coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+              coordinateOrigin: origin,
+              getPosition: (d) => [d.x, d.y, 14],
+              getRadius: 55,
+              radiusMinPixels: 7,
+              radiusMaxPixels: 16,
+              getFillColor: [168, 85, 247, 230],
+              getLineColor: [254, 240, 138, 255],
+              lineWidthMinPixels: 2.5,
+              stroked: true,
+            }),
+          );
+        }
+      }
+
       if (layers.gateways && activeCity.gateways.length > 0) {
         deckLayers.push(
           new ScatterplotLayer({
@@ -402,6 +643,36 @@ export function MapCanvas() {
       );
     }
 
+    if (draftWaypoints.length > 0) {
+      if (draftWaypoints.length >= 2) {
+        deckLayers.push(
+          new PathLayer({
+            id: "transit-draft-path",
+            data: [{ path: draftWaypoints }],
+            getPath: (d) => d.path,
+            getColor: [56, 189, 248, 245],
+            getWidth: 6,
+            widthUnits: "pixels",
+            capRounded: true,
+            jointRounded: true,
+          }),
+        );
+      }
+      deckLayers.push(
+        new ScatterplotLayer({
+          id: "transit-draft-points",
+          data: draftWaypoints,
+          getPosition: (d) => d,
+          getRadius: 6,
+          radiusUnits: "pixels",
+          getFillColor: [255, 255, 255, 255],
+          getLineColor: [56, 189, 248, 255],
+          lineWidthMinPixels: 2.5,
+          stroked: true,
+        }),
+      );
+    }
+
     overlay.setProps({ layers: deckLayers });
   }, [
     activeCity,
@@ -417,6 +688,11 @@ export function MapCanvas() {
     layers,
     selectedBbox,
     draftBbox,
+    transitSnapshot,
+    selectedLineId,
+    isochroneResult,
+    draftWaypoints,
+    selectLineForProfile,
   ]);
 
   return <div ref={containerRef} className="w-full h-full" />;
