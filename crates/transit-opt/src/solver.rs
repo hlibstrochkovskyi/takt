@@ -13,6 +13,7 @@ use econ_model::evaluate_economics;
 use sim_engine::{FastEvalContext, SimConfig};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 use transit_model::{
     validate_transit_network, LockState, ServiceProfile, TransferLink, TransitMode, TransitNetwork,
@@ -20,12 +21,12 @@ use transit_model::{
 
 /// Compact editable specification for one newly proposed (unlocked) transit line.
 #[derive(Debug, Clone)]
-struct UnlockedLineSpec {
-    corridor_idx: usize,
-    mode: TransitMode,
-    dedicated_lane: bool,
-    tsp_enabled: bool,
-    peak_headway_s: u32,
+pub(crate) struct UnlockedLineSpec {
+    pub(crate) corridor_idx: usize,
+    pub(crate) mode: TransitMode,
+    pub(crate) dedicated_lane: bool,
+    pub(crate) tsp_enabled: bool,
+    pub(crate) peak_headway_s: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,7 +50,7 @@ fn rng_index(rng: &mut SplitMix64, len: usize) -> usize {
 
 /// Retains ALL locked lines (`ExistingLocked`, `ManualLocked`) AND ALL `ExistingEditable` lines,
 /// preserving exact `StopId`s, authored `transfers`, and baseline `depots` without renumbering!
-fn extract_retained_base(base: &TransitNetwork) -> TransitNetwork {
+pub(crate) fn extract_retained_base(base: &TransitNetwork) -> TransitNetwork {
     let mut out = TransitNetwork {
         stops: base.stops.clone(),
         lines: base
@@ -91,7 +92,7 @@ fn extract_retained_base(base: &TransitNetwork) -> TransitNetwork {
 /// - Preserves ALL authored transfer links from `retained_base`!
 /// - Bin-packs ONLY newly proposed lines across individual depots' residual capacities and sizes
 ///   new depots strictly for remaining proposed fleet using precomputed dry peripheral sites!
-fn materialize_network(
+pub(crate) fn materialize_network(
     world: &CityWorld,
     retained_base: &TransitNetwork,
     corridors: &[CandidateCorridor],
@@ -243,7 +244,7 @@ fn materialize_network(
     net
 }
 
-fn eval_network(
+pub(crate) fn eval_network(
     world: &CityWorld,
     fast_ctx: &FastEvalContext,
     config: &OptimizerConfig,
@@ -288,7 +289,7 @@ fn mode_rank(m: TransitMode) -> usize {
     }
 }
 
-fn corridor_supports_mode(corr: &CandidateCorridor, mode: TransitMode) -> bool {
+pub(crate) fn corridor_supports_mode(corr: &CandidateCorridor, mode: TransitMode) -> bool {
     match mode {
         TransitMode::Tram => corr.approx_max_grade_pct <= 7.2,
         TransitMode::Brt => corr.approx_max_grade_pct <= 9.5,
@@ -327,6 +328,34 @@ pub fn optimize_transit_network(
     sim_config: SimConfig,
     measured_period_tt: Option<&[Vec<f32>]>,
     config: &OptimizerConfig,
+    cancel: Option<&AtomicBool>,
+    progress: Option<OptProgressSink>,
+) -> Result<OptimizationResult, OptError> {
+    optimize_transit_network_with_policy(
+        world,
+        demand,
+        base_network,
+        sim_config,
+        measured_period_tt,
+        config,
+        None,
+        cancel,
+        progress,
+    )
+}
+
+/// Hybrid RL + ALNS Multi-Objective Optimizer: when `policy` is provided (`.onnx` or `.json`),
+/// runs masked neural policy rollouts to generate high-quality seed portfolios before ALNS
+/// refinement and 5-objective NSGA-II Pareto extraction!
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_transit_network_with_policy(
+    world: &CityWorld,
+    demand: &DemandModel,
+    base_network: &TransitNetwork,
+    sim_config: SimConfig,
+    measured_period_tt: Option<&[Vec<f32>]>,
+    config: &OptimizerConfig,
+    policy: Option<&crate::policy::MlpPolicy>,
     cancel: Option<&AtomicBool>,
     progress: Option<OptProgressSink>,
 ) -> Result<OptimizationResult, OptError> {
@@ -381,15 +410,17 @@ pub fn optimize_transit_network(
     } else {
         0.0
     };
-    let fast_ctx = FastEvalContext::build_with_options(
-        world,
-        demand,
-        sim_config,
-        measured_period_tt,
-        fare_for_mode_choice,
-        cancel,
-    )
-    .ok_or(OptError::Cancelled)?;
+    let fast_ctx = Arc::new(
+        FastEvalContext::build_with_options(
+            world,
+            demand,
+            sim_config,
+            measured_period_tt,
+            fare_for_mode_choice,
+            cancel,
+        )
+        .ok_or(OptError::Cancelled)?,
+    );
 
     let corridors = discover_candidate_corridors(world, demand, 14);
     if corridors.is_empty() {
@@ -533,6 +564,32 @@ pub fn optimize_transit_network(
                 }
             }
             seed_genomes.push(g);
+        }
+    }
+
+    // Stage A+: Hybrid RL Policy Rollouts (if an ONNX/JSON neural policy is attached!)
+    if let Some(pol) = policy {
+        if max_new > 0 {
+            emit(
+                0,
+                config.max_iterations,
+                evaluated_count,
+                0,
+                0.0,
+                format!("Running neural policy rollouts ({})...", pol.name),
+            );
+            if let Ok(mut rl_env) = crate::rl_env::TransitDesignEnv::from_precomputed(
+                world.clone(),
+                retained_base.clone(),
+                corridors.clone(),
+                depot_sites.clone(),
+                Arc::clone(&fast_ctx),
+                config.clone(),
+                (max_new as u32 + 4).min(12),
+            ) {
+                let neural_seeds = pol.generate_seed_genomes(&mut rl_env, 4, config.seed);
+                seed_genomes.extend(neural_seeds);
+            }
         }
     }
 

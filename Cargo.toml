@@ -12,6 +12,7 @@ members = [
     "tools/cli",
     "apps/desktop/src-tauri",
 ]
+exclude = ["crates/py-bindings"]
 
 [workspace.package]
 version = "0.1.0"

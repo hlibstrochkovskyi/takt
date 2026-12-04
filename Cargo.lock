@@ -4722,6 +4722,7 @@ dependencies = [
  "econ-model",
  "rayon",
  "serde",
+ "serde_json",
  "sim-engine",
  "thiserror 2.0.21",
  "transit-model",
@@ -4793,9 +4794,14 @@ dependencies = [
  "clap",
  "core-types",
  "demand-gen",
+ "econ-model",
+ "serde",
+ "serde_json",
  "sim-engine",
  "tracing",
  "tracing-subscriber",
+ "transit-model",
+ "transit-opt",
  "uuid",
 ]
 

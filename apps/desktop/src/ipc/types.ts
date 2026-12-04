@@ -460,3 +460,13 @@ export interface ScenarioDiff {
   delta_npv_net_m: number;
   delta_annual_co2_saved_tons: number;
 }
+
+// Stage 5: RL Neural Policy Plug-in (.onnx / .json)
+export interface PolicySummary {
+  name: string;
+  format: string;
+  obs_dim: number;
+  action_dim: number;
+  layer_dims: number[];
+  total_params: number;
+}

@@ -21,6 +21,7 @@ import type {
   ObjectiveWeights,
   OptimizationPayloadDto,
   OptimizerProgress,
+  PolicySummary,
   RoadColorMode,
   ScenarioDiff,
   SimProgress,
@@ -95,6 +96,10 @@ interface AppStoreState {
   pinnedBaselineName: string | null;
   scenarioDiff: ScenarioDiff | null;
 
+  // Stage 5: RL Neural Policy Plug-in (.onnx / .json)
+  loadedPolicy: PolicySummary | null;
+  useRlPolicy: boolean;
+
   selectionMode: boolean;
   selectedBbox: BBox | null;
   cityNameInput: string;
@@ -163,6 +168,10 @@ interface AppStoreState {
   pinCurrentAsBaselineA: () => Promise<void>;
   clearBaselineA: () => Promise<void>;
   refreshScenarioDiff: () => Promise<void>;
+
+  loadPolicyFromDisk: () => Promise<void>;
+  unloadPolicy: () => Promise<void>;
+  setUseRlPolicy: (use: boolean) => void;
 
   setSelectionMode: (active: boolean) => void;
   setSelectedBbox: (bbox: BBox | null) => void;
@@ -242,6 +251,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   appliedParetoId: null,
   pinnedBaselineName: null,
   scenarioDiff: null,
+
+  loadedPolicy: null,
+  useRlPolicy: true,
 
   selectionMode: false,
   selectedBbox: null,
@@ -772,6 +784,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         maxIterations: optIterations,
         paretoCount: 4,
         seed: 2026,
+        useRlPolicy: get().useRlPolicy,
       });
       set({
         optResult: res,
@@ -834,6 +847,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       // Ignore if baseline not ready
     }
   },
+
+  loadPolicyFromDisk: async () => {
+    const path = await api.pickPolicyFile();
+    if (!path) return;
+    try {
+      const sum = await api.loadRlPolicy(path);
+      set({ loadedPolicy: sum, useRlPolicy: true, error: null });
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  unloadPolicy: async () => {
+    await api.clearRlPolicy();
+    set({ loadedPolicy: null });
+  },
+
+  setUseRlPolicy: (use) => set({ useRlPolicy: use }),
 
   setSelectionMode: (active) =>
     set({ selectionMode: active, editorTool: active ? "inspect" : get().editorTool }),

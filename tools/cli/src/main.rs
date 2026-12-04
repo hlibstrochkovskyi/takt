@@ -72,6 +72,41 @@ enum Commands {
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
+    /// Run multi-objective Lock & Optimize (optionally guided by a trained .onnx / .json RL policy)
+    Optimize {
+        /// Cached city UUID (omit to use canonical synthetic benchmark city)
+        #[arg(long)]
+        id: Option<Uuid>,
+        #[arg(long, default_value_t = 20_000)]
+        population: u32,
+        #[arg(long, default_value_t = 24)]
+        iters: u32,
+        #[arg(long, default_value_t = 4)]
+        max_new_lines: usize,
+        #[arg(long)]
+        max_capex_m: Option<f64>,
+        #[arg(long)]
+        max_opex_m: Option<f64>,
+        /// Optional path to a trained .onnx or .json RL policy for Hybrid RL + ALNS optimization
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long, default_value_t = 2026)]
+        seed: u64,
+    },
+    /// Run persistent stdio JSON-lines Gymnasium RL MDP server wrapping TransitDesignEnv
+    RlServer {
+        /// Cached city UUID (omit to use canonical synthetic training city)
+        #[arg(long)]
+        id: Option<Uuid>,
+        #[arg(long, default_value_t = 12_000)]
+        population: u32,
+        #[arg(long, default_value_t = 4)]
+        max_new_lines: usize,
+        #[arg(long, default_value_t = 8)]
+        max_steps: u32,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -251,6 +286,155 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Timings:");
             for t in demand.timings.iter().chain(out.timings.iter()) {
                 println!("  - {:<20} {:>8.1} ms", t.stage, t.duration_ms);
+            }
+        }
+        Commands::Optimize {
+            id,
+            population,
+            iters,
+            max_new_lines,
+            max_capex_m,
+            max_opex_m,
+            policy,
+            seed,
+        } => {
+            let world = match id {
+                Some(uid) => store.load_city(uid)?,
+                None => core_types::synthetic::build_grid_city(8, 500.0),
+            };
+            let demand = demand_gen::generate_demand(
+                &world,
+                &demand_gen::DemandConfig {
+                    population,
+                    seed,
+                    ..Default::default()
+                },
+            )?;
+            let loaded_policy = match policy {
+                Some(ref p) => {
+                    let pol = transit_opt::MlpPolicy::load_from_path(p)?;
+                    let sum = pol.summary();
+                    println!(
+                        "Loaded RL policy '{}' ({}, layers={:?}, params={})",
+                        sum.name, sum.format, sum.layer_dims, sum.total_params
+                    );
+                    Some(pol)
+                }
+                None => None,
+            };
+
+            let budget_mode = match (max_capex_m, max_opex_m) {
+                (Some(c), Some(o)) => econ_model::BudgetMode::RealisticBudget {
+                    max_capex_m: c,
+                    max_annual_opex_m: o,
+                },
+                (Some(c), None) => econ_model::BudgetMode::RealisticBudget {
+                    max_capex_m: c,
+                    max_annual_opex_m: 1_000.0,
+                },
+                _ => econ_model::BudgetMode::InfiniteSandbox,
+            };
+            let opt_cfg = transit_opt::OptimizerConfig {
+                econ: econ_model::EconConfig {
+                    budget_mode,
+                    ..Default::default()
+                },
+                max_new_lines,
+                max_iterations: iters,
+                seed,
+                ..Default::default()
+            };
+            let base = transit_model::TransitNetwork::default();
+            let res = transit_opt::optimize_transit_network_with_policy(
+                &world,
+                &demand,
+                &base,
+                sim_engine::SimConfig::default(),
+                None,
+                &opt_cfg,
+                loaded_policy.as_ref(),
+                None,
+                None,
+            )?;
+            println!(
+                "\n=== Pareto Optimization Complete ({} tested, {} feasible, {:.1} ms) ===",
+                res.evaluated_candidates, res.feasible_candidates, res.duration_ms
+            );
+            for alt in &res.alternatives {
+                println!(
+                    "  #{:<2} {:<30} | {}",
+                    alt.id, alt.label, alt.summary
+                );
+            }
+        }
+        Commands::RlServer {
+            id,
+            population,
+            max_new_lines,
+            max_steps,
+            seed,
+        } => {
+            use std::io::{BufRead, Write};
+
+            #[derive(serde::Deserialize)]
+            #[serde(tag = "cmd", rename_all = "snake_case")]
+            enum RlCmd {
+                Reset,
+                Step { action: usize },
+                Close,
+            }
+
+            let world = match id {
+                Some(uid) => store.load_city(uid)?,
+                None => core_types::synthetic::build_grid_city(8, 500.0),
+            };
+            let demand = demand_gen::generate_demand(
+                &world,
+                &demand_gen::DemandConfig {
+                    population,
+                    seed,
+                    ..Default::default()
+                },
+            )?;
+            let base = transit_model::TransitNetwork::default();
+            let opt_cfg = transit_opt::OptimizerConfig {
+                max_new_lines,
+                seed,
+                ..Default::default()
+            };
+            let mut env = transit_opt::TransitDesignEnv::new(
+                world,
+                &demand,
+                &base,
+                sim_engine::SimConfig::default(),
+                None,
+                opt_cfg,
+                max_steps,
+            )?;
+
+            let stdin = std::io::stdin();
+            let mut stdout = std::io::stdout().lock();
+            for line in stdin.lock().lines() {
+                let line = line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let cmd: RlCmd = serde_json::from_str(&line)?;
+                match cmd {
+                    RlCmd::Reset => {
+                        let resp = env.reset();
+                        serde_json::to_writer(&mut stdout, &resp)?;
+                        writeln!(&mut stdout)?;
+                        stdout.flush()?;
+                    }
+                    RlCmd::Step { action } => {
+                        let resp = env.step(action);
+                        serde_json::to_writer(&mut stdout, &resp)?;
+                        writeln!(&mut stdout)?;
+                        stdout.flush()?;
+                    }
+                    RlCmd::Close => break,
+                }
             }
         }
     }

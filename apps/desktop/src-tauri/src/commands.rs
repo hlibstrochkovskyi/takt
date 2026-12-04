@@ -20,7 +20,8 @@ use transit_model::{
     TunnelRegime, ValidationReport,
 };
 use transit_opt::{
-    optimize_transit_network, ObjectiveWeights, OptimizerConfig, OptimizerProgress, ScenarioDiff,
+    optimize_transit_network_with_policy, MlpPolicy, ObjectiveWeights, OptimizerConfig,
+    OptimizerProgress, PolicySummary, ScenarioDiff,
 };
 use uuid::Uuid;
 
@@ -1124,6 +1125,12 @@ pub struct RunOptimizerRequest {
     pub max_iterations: u32,
     pub pareto_count: usize,
     pub seed: u64,
+    #[serde(default = "default_true")]
+    pub use_rl_policy: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1215,6 +1222,11 @@ pub async fn run_optimizer_cmd(
     let existing_demand = state.current_demand();
     let existing_sim = state.current_sim();
     let base_net = state.current_transit();
+    let active_policy = if req.use_rl_policy {
+        state.current_policy()
+    } else {
+        None
+    };
     let cancel = state.start_opt_cancel();
 
     let app_for_progress = app.clone();
@@ -1251,13 +1263,14 @@ pub async fn run_optimizer_cmd(
         };
         let tt_opt = existing_sim.as_ref().map(|s| s.period_road_tt.as_slice());
 
-        optimize_transit_network(
+        optimize_transit_network_with_policy(
             &world_bg,
             &demand,
             &base_net,
             SimConfig::default(),
             tt_opt,
             &opt_cfg,
+            active_policy.as_deref(),
             Some(&cancel),
             Some(progress),
         )
@@ -1427,4 +1440,33 @@ pub fn get_scenario_diff(
         delta_annual_co2_saved_tons: cand_econ.annual_co2_saved_tons
             - base.economics.annual_co2_saved_tons,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Stage 5: RL Neural Policy Plug-in (.onnx / .json)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn load_rl_policy(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<PolicySummary, String> {
+    let policy = MlpPolicy::load_from_path(&PathBuf::from(path)).map_err(|e| e.to_string())?;
+    let summary = policy.summary();
+    if let Ok(mut guard) = state.active_policy.write() {
+        *guard = Some(Arc::new(policy));
+    }
+    Ok(summary)
+}
+
+#[tauri::command]
+pub fn clear_rl_policy(state: State<'_, AppState>) {
+    if let Ok(mut guard) = state.active_policy.write() {
+        *guard = None;
+    }
+}
+
+#[tauri::command]
+pub fn get_rl_policy_status(state: State<'_, AppState>) -> Option<PolicySummary> {
+    state.current_policy().map(|p| p.summary())
 }

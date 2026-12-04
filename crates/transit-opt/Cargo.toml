@@ -9,6 +9,7 @@ demand-gen.workspace = true
 econ-model.workspace = true
 rayon.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sim-engine.workspace = true
 thiserror.workspace = true
 transit-model.workspace = true

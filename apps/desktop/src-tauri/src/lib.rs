@@ -48,6 +48,9 @@ pub fn run() {
             commands::pin_scenario_baseline,
             commands::clear_scenario_baseline,
             commands::get_scenario_diff,
+            commands::load_rl_policy,
+            commands::clear_rl_policy,
+            commands::get_rl_policy_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

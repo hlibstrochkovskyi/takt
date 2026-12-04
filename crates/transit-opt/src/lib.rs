@@ -1,6 +1,8 @@
 pub mod config;
 pub mod corridors;
 pub mod pareto;
+pub mod policy;
+pub mod rl_env;
 pub mod solver;
 
 pub use config::{
@@ -11,7 +13,11 @@ pub use corridors::{
     discover_candidate_corridors, find_best_depot_site, pick_depot_site_near,
     precompute_depot_sites, CandidateCorridor,
 };
-pub use solver::optimize_transit_network;
+pub use policy::{parse_onnx_mlp, Activation, DenseLayer, MlpPolicy, PolicySummary};
+pub use rl_env::{
+    RlResetResponse, RlStepResponse, TransitDesignEnv, RL_ACTION_DIM, RL_OBS_DIM, RL_TOP_CORRIDORS,
+};
+pub use solver::{optimize_transit_network, optimize_transit_network_with_policy};
 
 #[cfg(test)]
 mod tests {
@@ -296,5 +302,94 @@ mod tests {
             "expected NoFeasibleSolution under impossible budget, got {:?}",
             err
         );
+    }
+
+    #[test]
+    fn rl_env_step_masking_and_hybrid_mlp_policy_optimization() {
+        let city = build_grid_city(8, 500.0);
+        let demand = generate_demand(
+            &city,
+            &DemandConfig {
+                population: 10_000,
+                seed: 21,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let base = TransitNetwork::default();
+        let opt_cfg = OptimizerConfig {
+            econ: EconConfig::default(),
+            weights: ObjectiveWeights::default(),
+            allowed_modes: vec![TransitMode::Bus, TransitMode::Brt, TransitMode::Tram],
+            max_new_lines: 4,
+            max_iterations: 10,
+            pareto_count: 3,
+            seed: 42,
+        };
+
+        let mut env = TransitDesignEnv::new(
+            city.clone(),
+            &demand,
+            &base,
+            SimConfig::default(),
+            None,
+            opt_cfg.clone(),
+            8,
+        )
+        .unwrap();
+        let rst = env.reset();
+        assert_eq!(rst.obs.len(), RL_OBS_DIM);
+        assert_eq!(rst.action_mask.len(), RL_ACTION_DIM);
+        // Metro actions (rel % 4 == 3) MUST be masked out because Metro is not in allowed_modes!
+        for c in 0..RL_TOP_CORRIDORS {
+            assert!(!rst.action_mask[1 + c * 4 + 3]);
+        }
+
+        // Step with a valid BRT action on corridor 0 (action = 1 + 0*4 + 1 = 2)
+        let st = env.step(2);
+        assert!(!st.terminated);
+        assert!(st.metrics.transit_share_pct > 0.0);
+        assert_eq!(env.current_network().lines.len(), 1);
+
+        // Build a lightweight 2-layer MLP policy (48 -> 16 -> 29) and verify hybrid RL + ALNS optimization!
+        let hidden = 16usize;
+        let policy = MlpPolicy {
+            name: "test-mlp".into(),
+            format: "json".into(),
+            layers: vec![
+                DenseLayer {
+                    in_dim: RL_OBS_DIM,
+                    out_dim: hidden,
+                    weights: vec![0.02f32; RL_OBS_DIM * hidden],
+                    bias: vec![0.05f32; hidden],
+                    activation: Activation::Relu,
+                },
+                DenseLayer {
+                    in_dim: hidden,
+                    out_dim: RL_ACTION_DIM,
+                    weights: vec![0.01f32; hidden * RL_ACTION_DIM],
+                    bias: (0..RL_ACTION_DIM)
+                        .map(|a| if a == 2 || a == 6 { 1.5 } else { 0.0 })
+                        .collect(),
+                    activation: Activation::Linear,
+                },
+            ],
+        };
+        policy.validate().unwrap();
+
+        let hybrid = optimize_transit_network_with_policy(
+            &city,
+            &demand,
+            &base,
+            SimConfig::default(),
+            None,
+            &opt_cfg,
+            Some(&policy),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!hybrid.alternatives.is_empty());
+        assert!(hybrid.feasible_candidates > 0);
     }
 }

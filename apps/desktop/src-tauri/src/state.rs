@@ -7,7 +7,7 @@ use sim_engine::{SimMetrics, SimOutput};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use transit_model::TransitNetwork;
-use transit_opt::ParetoAlternative;
+use transit_opt::{MlpPolicy, ParetoAlternative};
 
 /// Pinned Scenario A baseline for A/B Scenario Diff comparison.
 #[derive(Debug, Clone)]
@@ -27,6 +27,7 @@ pub struct AppState {
     pub active_sim: RwLock<Option<Arc<SimOutput>>>,
     pub active_transit: RwLock<TransitNetwork>,
     pub active_pareto: RwLock<Vec<ParetoAlternative>>,
+    pub active_policy: RwLock<Option<Arc<MlpPolicy>>>,
     pub baseline_scenario: RwLock<Option<PinnedScenario>>,
     pub active_cancel: Mutex<Option<CancelFlag>>,
     pub sim_cancel: Mutex<Option<Arc<AtomicBool>>>,
@@ -52,6 +53,7 @@ impl AppState {
             active_sim: RwLock::new(None),
             active_transit: RwLock::new(TransitNetwork::default()),
             active_pareto: RwLock::new(Vec::new()),
+            active_policy: RwLock::new(None),
             baseline_scenario: RwLock::new(None),
             active_cancel: Mutex::new(None),
             sim_cancel: Mutex::new(None),
@@ -85,6 +87,13 @@ impl AppState {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    pub fn current_policy(&self) -> Option<Arc<MlpPolicy>> {
+        self.active_policy
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone))
     }
 
     pub fn set_world(&self, world: Arc<CityWorld>) {

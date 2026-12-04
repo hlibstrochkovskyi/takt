@@ -1,0 +1,19 @@
+[package]
+name = "urban-mobility-py"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "urban_mobility_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+city-store = { path = "../city-store" }
+core-types = { path = "../core-types" }
+demand-gen = { path = "../demand-gen" }
+econ-model = { path = "../econ-model" }
+pyo3 = { version = "0.23", features = ["extension-module"] }
+sim-engine = { path = "../sim-engine" }
+transit-model = { path = "../transit-model" }
+transit-opt = { path = "../transit-opt" }
+uuid = { version = "1.11", features = ["v4"] }

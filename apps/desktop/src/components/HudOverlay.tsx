@@ -188,8 +188,8 @@ export function HudOverlay() {
           <span className="text-xs font-semibold tracking-wide text-zinc-100 uppercase">
             Urban Mobility Engine
           </span>
-          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono text-amber-400">
-            Stage 4
+          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono text-emerald-400">
+            v1.0
           </span>
           {activeCity && (
             <span className="ml-2 border-l border-zinc-800 pl-2 text-xs text-sky-300 font-medium">

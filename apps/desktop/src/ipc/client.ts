@@ -25,6 +25,7 @@ import type {
   ObjectiveWeights,
   OptimizationPayloadDto,
   OptimizerProgress,
+  PolicySummary,
   ScenarioDiff,
   SimProgress,
   SimulationPayload,
@@ -287,6 +288,7 @@ export async function runOptimizer(params: {
   maxIterations: number;
   paretoCount: number;
   seed: number;
+  useRlPolicy?: boolean;
 }): Promise<OptimizationPayloadDto> {
   return invoke<OptimizationPayloadDto>("run_optimizer_cmd", {
     req: {
@@ -298,6 +300,7 @@ export async function runOptimizer(params: {
       max_iterations: params.maxIterations,
       pareto_count: params.paretoCount,
       seed: params.seed,
+      use_rl_policy: params.useRlPolicy ?? true,
     },
   });
 }
@@ -327,4 +330,25 @@ export async function getScenarioDiff(
   req: EconParamsRequest,
 ): Promise<ScenarioDiff | null> {
   return invoke<ScenarioDiff | null>("get_scenario_diff", { req });
+}
+
+export async function pickPolicyFile(): Promise<string | null> {
+  const res = await open({
+    multiple: false,
+    title: "Select trained RL Policy (.onnx or .json)",
+    filters: [{ name: "RL Policy", extensions: ["onnx", "json"] }],
+  });
+  return typeof res === "string" ? res : null;
+}
+
+export async function loadRlPolicy(path: string): Promise<PolicySummary> {
+  return invoke<PolicySummary>("load_rl_policy", { path });
+}
+
+export async function clearRlPolicy(): Promise<void> {
+  return invoke<void>("clear_rl_policy");
+}
+
+export async function getRlPolicyStatus(): Promise<PolicySummary | null> {
+  return invoke<PolicySummary | null>("get_rl_policy_status");
 }

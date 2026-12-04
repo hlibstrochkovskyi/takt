@@ -1,6 +1,7 @@
 import {
   CheckCircle2,
   Coins,
+  Cpu,
   Play,
   Sliders,
   Sparkles,
@@ -167,6 +168,8 @@ export function OptimizerDock() {
     optResult,
     appliedParetoId,
     transitSnapshot,
+    loadedPolicy,
+    useRlPolicy,
     setOptimizerOpen,
     updateEconParams,
     toggleOptMode,
@@ -177,6 +180,9 @@ export function OptimizerDock() {
     cancelCurrentOptimizer,
     applyParetoAlt,
     run24hSimulation,
+    loadPolicyFromDisk,
+    unloadPolicy,
+    setUseRlPolicy,
   } = useAppStore();
 
   if (!activeCity || !optimizerOpen) return null;
@@ -404,6 +410,49 @@ export function OptimizerDock() {
             </span>
           </div>
         ))}
+      </div>
+
+      {/* RL Neural Policy Plug-in (.onnx / .json) */}
+      <div className="space-y-1.5 rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-2 text-[10px]">
+        <div className="flex items-center justify-between">
+          <span className="flex items-center gap-1 font-semibold uppercase text-cyan-300">
+            <Cpu className="h-3 w-3" />
+            RL Policy Plug-in (ONNX / JSON)
+          </span>
+          <button
+            onClick={() => void loadPolicyFromDisk()}
+            className="rounded border border-cyan-500/40 bg-cyan-950/50 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200 hover:bg-cyan-900/60"
+          >
+            Load Model
+          </button>
+        </div>
+        {loadedPolicy ? (
+          <div className="flex items-center justify-between gap-2 rounded bg-zinc-950/70 px-2 py-1">
+            <label className="flex items-center gap-1.5 text-zinc-200 cursor-pointer truncate">
+              <input
+                type="checkbox"
+                checked={useRlPolicy}
+                onChange={(e) => setUseRlPolicy(e.target.checked)}
+                className="accent-cyan-400"
+              />
+              <span className="truncate font-mono">
+                {loadedPolicy.name} ({loadedPolicy.layer_dims.join("→")})
+              </span>
+            </label>
+            <button
+              onClick={() => void unloadPolicy()}
+              className="text-zinc-500 hover:text-rose-400 shrink-0"
+              title="Unload RL policy"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        ) : (
+          <p className="text-zinc-500">
+            Optional: load a PyTorch/Python-trained{" "}
+            <span className="font-mono text-zinc-400">.onnx</span> MLP policy for Hybrid RL + ALNS seeding.
+          </p>
+        )}
       </div>
 
       {/* Launch Button */}
