@@ -1,5 +1,10 @@
-use crate::metro_profile::{solve_metro_vertical_profile, MetroVerticalProfile};
-use crate::modes::{kinematic_segment_time_s, station_vertical_access_s, TransitMode};
+use crate::error::TransitError;
+use crate::metro_profile::{
+    segment_intersection_2d, solve_metro_vertical_profile_with_crossings, MetroVerticalProfile,
+};
+use crate::modes::{
+    kinematic_segment_time_s, station_vertical_access_s, TransitMode, ESCALATOR_VERTICAL_SPEED_MPS,
+};
 use core_types::{AccessMask, CityWorld, DepotId, EdgeId, LineId, MetersXY, NodeId, StopId};
 use rstar::{PointDistance, RTree, RTreeObject, AABB};
 use serde::{Deserialize, Serialize};
@@ -156,15 +161,23 @@ impl TransitLine {
         if self.mode == TransitMode::Metro {
             let mut total = 0.0f32;
             for w in self.forward_stops.windows(2) {
-                let a = stops[w[0].as_usize()].xy;
-                let b = stops[w[1].as_usize()].xy;
-                total += kinematic_segment_time_s(a.distance_to(b), &spec, None) + spec.dwell_time_s;
+                let (Some(sa), Some(sb)) =
+                    (stops.get(w[0].as_usize()), stops.get(w[1].as_usize()))
+                else {
+                    continue;
+                };
+                total += kinematic_segment_time_s(sa.xy.distance_to(sb.xy), &spec, None)
+                    + spec.dwell_time_s;
             }
             total
         } else if !self.forward_edges.is_empty() {
             let mut total = 0.0f32;
+            let num_e = world.graph.num_edges();
             for &e in &self.forward_edges {
                 let ei = e.as_usize();
+                if ei >= num_e {
+                    continue;
+                }
                 let road_v = world.graph.edge_max_speed_mps[ei].min(spec.cruise_speed_mps);
                 let green = if self.tsp_enabled {
                     (world.graph.edge_green_ratio[ei] + 0.35).min(1.0)
@@ -179,9 +192,12 @@ impl TransitLine {
             // Fallback straight-line kinematic estimate
             let mut total = 0.0f32;
             for w in self.forward_stops.windows(2) {
-                let a = stops[w[0].as_usize()].xy;
-                let b = stops[w[1].as_usize()].xy;
-                let dist = a.distance_to(b) * 1.25;
+                let (Some(sa), Some(sb)) =
+                    (stops.get(w[0].as_usize()), stops.get(w[1].as_usize()))
+                else {
+                    continue;
+                };
+                let dist = sa.xy.distance_to(sb.xy) * 1.25;
                 total += kinematic_segment_time_s(dist, &spec, None) + spec.dwell_time_s;
             }
             total
@@ -194,15 +210,23 @@ impl TransitLine {
             return prof.total_length_m;
         }
         if !self.forward_edges.is_empty() {
+            let num_e = world.graph.num_edges();
             return self
                 .forward_edges
                 .iter()
-                .map(|e| world.graph.edge_length_m[e.as_usize()])
+                .filter_map(|e| {
+                    let ei = e.as_usize();
+                    (ei < num_e).then_some(world.graph.edge_length_m[ei])
+                })
                 .sum();
         }
         self.forward_stops
             .windows(2)
-            .map(|w| stops[w[0].as_usize()].xy.distance_to(stops[w[1].as_usize()].xy))
+            .filter_map(|w| {
+                let sa = stops.get(w[0].as_usize())?;
+                let sb = stops.get(w[1].as_usize())?;
+                Some(sa.xy.distance_to(sb.xy))
+            })
             .sum()
     }
 
@@ -417,9 +441,79 @@ pub fn route_surface_edges(
 impl TransitNetwork {
     /// Adds a new line from clicked/specified waypoints, automatically snapping stops,
     /// computing 3D Metro vertical alignment (with >=7m crossing separation!) or street edges,
-    /// and rebuilding inter-stop transfer links.
+    /// Checks structural index consistency of stops, lines, edges, and transfers against `world`.
+    pub fn check_consistency(&self, world: &CityWorld) -> Result<(), TransitError> {
+        let num_nodes = world.graph.num_nodes();
+        let num_edges = world.graph.num_edges();
+        let num_stops = self.stops.len();
+
+        for (idx, st) in self.stops.iter().enumerate() {
+            if st.id.as_usize() != idx {
+                return Err(TransitError::InvalidNetwork(format!(
+                    "stop index mismatch at {}: id={}",
+                    idx, st.id.0
+                )));
+            }
+            if !st.xy.x.is_finite() || !st.xy.y.is_finite() {
+                return Err(TransitError::InvalidNetwork(format!(
+                    "stop '{}' has non-finite coordinates",
+                    st.name
+                )));
+            }
+            if st.snapped_node.as_usize() >= num_nodes && num_nodes > 0 {
+                return Err(TransitError::InvalidNetwork(format!(
+                    "stop '{}' snapped_node {} out of bounds (nodes={})",
+                    st.name, st.snapped_node.0, num_nodes
+                )));
+            }
+        }
+
+        for line in &self.lines {
+            if line.forward_stops.len() > u16::MAX as usize
+                || line.reverse_stops.len() > u16::MAX as usize
+            {
+                return Err(TransitError::InvalidNetwork(format!(
+                    "line '{}' exceeds u16 stop limit",
+                    line.name
+                )));
+            }
+            for &sid in line.forward_stops.iter().chain(line.reverse_stops.iter()) {
+                if sid.as_usize() >= num_stops {
+                    return Err(TransitError::InvalidNetwork(format!(
+                        "line '{}' references invalid stop {}",
+                        line.name, sid.0
+                    )));
+                }
+            }
+            for &eid in line.forward_edges.iter().chain(line.reverse_edges.iter()) {
+                if eid.as_usize() >= num_edges {
+                    return Err(TransitError::InvalidNetwork(format!(
+                        "line '{}' references invalid edge {}",
+                        line.name, eid.0
+                    )));
+                }
+            }
+        }
+
+        for tr in &self.transfers {
+            if tr.from_stop.as_usize() >= num_stops || tr.to_stop.as_usize() >= num_stops {
+                return Err(TransitError::InvalidNetwork(
+                    "transfer link references out-of-bounds stop".into(),
+                ));
+            }
+            if !tr.walk_time_s.is_finite() || tr.walk_time_s < 0.0 {
+                return Err(TransitError::InvalidNetwork(
+                    "transfer link has negative or non-finite walk_time_s".into(),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Adds a transit line from waypoints, optionally deferring `rebuild_transfers` for batch import.
     #[allow(clippy::too_many_arguments)]
-    pub fn add_line_from_waypoints(
+    pub fn add_line_from_waypoints_opts(
         &mut self,
         world: &CityWorld,
         name: String,
@@ -429,14 +523,22 @@ impl TransitNetwork {
         tsp_enabled: bool,
         lock_state: LockState,
         color: Option<[u8; 3]>,
+        rebuild_transfers_now: bool,
     ) -> Option<LineId> {
         if waypoints.len() < 2 {
             return None;
         }
 
-        let line_id = LineId::new(self.lines.len() as u16);
+        let next_raw_id = self
+            .lines
+            .iter()
+            .map(|l| l.id.0.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        let line_id = LineId::new(next_raw_id);
 
-        // For Metro, detect crossings with existing Metro lines to enforce >=7.5m vertical separation
+        // For Metro, detect BOTH near-station interchanges AND mid-span tunnel crossings
+        // against all existing Metro profiles to enforce >= 7.5m vertical separation!
         let mut metro_profile = None;
         let mut station_depths = vec![0.0f32; waypoints.len()];
         if mode == TransitMode::Metro {
@@ -446,12 +548,45 @@ impl TransitNetwork {
                     if existing_stop.mode == TransitMode::Metro
                         && existing_stop.xy.distance_to(wxy) < 120.0
                     {
-                        // Push intersecting new metro line at least 8m deeper than existing station
-                        min_depths[wi] = min_depths[wi].max(existing_stop.depth_m() + 8.0);
+                        min_depths[wi] = min_depths[wi].max(existing_stop.depth_m() + 7.5);
                     }
                 }
             }
-            let prof = solve_metro_vertical_profile(world, waypoints, Some(&min_depths));
+
+            // Detect mid-span 2D segment crossings with existing Metro tunnel alignments
+            let mut crossing_ceilings: Vec<(f32, f32)> = Vec::new();
+            let mut cum_d = 0.0f32;
+            for seg in 0..(waypoints.len() - 1) {
+                let a0 = waypoints[seg];
+                let a1 = waypoints[seg + 1];
+                let seg_len = a0.distance_to(a1).max(1.0);
+                for existing in &self.lines {
+                    if existing.mode != TransitMode::Metro {
+                        continue;
+                    }
+                    let Some(ref ex_prof) = existing.metro_profile else {
+                        continue;
+                    };
+                    for w in ex_prof.samples.windows(2) {
+                        let b0 = MetersXY::new(w[0].x, w[0].y);
+                        let b1 = MetersXY::new(w[1].x, w[1].y);
+                        if let Some((ta, tb, _)) = segment_intersection_2d(a0, a1, b0, b1) {
+                            let cross_dist = cum_d + ta * seg_len;
+                            let ex_z = w[0].tunnel_z_m + tb * (w[1].tunnel_z_m - w[0].tunnel_z_m);
+                            // Route new tunnel at least 7.5m below the existing tunnel elevation
+                            crossing_ceilings.push((cross_dist, ex_z - 7.5));
+                        }
+                    }
+                }
+                cum_d += seg_len;
+            }
+
+            let prof = solve_metro_vertical_profile_with_crossings(
+                world,
+                waypoints,
+                Some(&min_depths),
+                &crossing_ceilings,
+            );
             for sp in &prof.stations {
                 if sp.station_idx < station_depths.len() {
                     station_depths[sp.station_idx] = sp.depth_m;
@@ -527,8 +662,36 @@ impl TransitNetwork {
             has_turnback_sidings: true,
         });
 
-        self.rebuild_transfers();
+        if rebuild_transfers_now {
+            self.rebuild_transfers();
+        }
         Some(line_id)
+    }
+
+    /// and rebuilding inter-stop transfer links.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_line_from_waypoints(
+        &mut self,
+        world: &CityWorld,
+        name: String,
+        mode: TransitMode,
+        waypoints: &[MetersXY],
+        dedicated_lane: bool,
+        tsp_enabled: bool,
+        lock_state: LockState,
+        color: Option<[u8; 3]>,
+    ) -> Option<LineId> {
+        self.add_line_from_waypoints_opts(
+            world,
+            name,
+            mode,
+            waypoints,
+            dedicated_lane,
+            tsp_enabled,
+            lock_state,
+            color,
+            true,
+        )
     }
 
     pub fn add_depot(
@@ -539,7 +702,13 @@ impl TransitNetwork {
         xy: MetersXY,
         capacity_vehicles: u32,
     ) -> DepotId {
-        let id = DepotId::new(self.depots.len() as u16);
+        let next_raw = self
+            .depots
+            .iter()
+            .map(|d| d.id.0.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        let id = DepotId::new(next_raw);
         let land_cost_mult = estimate_depot_land_multiplier(world, xy);
         self.depots.push(Depot {
             id,
@@ -598,10 +767,12 @@ impl TransitNetwork {
                 let vert_diff = (s.platform_elev_m - o.platform_elev_m).abs();
                 let walk_s = if is_metro_ic {
                     // Underground interchange corridor (horizontal + escalator level change)
-                    45.0 + (d * 1.15) / walk_mps + vert_diff / 0.35
+                    45.0 + (d * 1.15) / walk_mps + vert_diff / ESCALATOR_VERTICAL_SPEED_MPS
                 } else {
                     // Surface transfer (includes vertical egress/ingress of deep metro stations)
-                    25.0 + (d * 1.25) / walk_mps + s.depth_m() / 0.35 + o.depth_m() / 0.35
+                    25.0 + (d * 1.25) / walk_mps
+                        + s.depth_m() / ESCALATOR_VERTICAL_SPEED_MPS
+                        + o.depth_m() / ESCALATOR_VERTICAL_SPEED_MPS
                 };
                 seen.insert(
                     (s.id.0, other_id.0),

@@ -1,9 +1,41 @@
+use crate::metro_profile::segment_intersection_2d;
 use crate::modes::TransitMode;
 use crate::network::TransitNetwork;
-use core_types::geo::{min_curve_radius_m, point_in_polygon};
+use core_types::geo::point_in_polygon;
 use core_types::{CityWorld, LineId, MetersXY};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// Computes the minimum achievable tangent circular curve radius across interior polyline vertices.
+/// For adjacent chords of lengths `a` and `b` meeting with deflection angle `theta` (`0..pi`),
+/// the maximum tangent length available is `0.5 * min(a, b)`, so `R_max = 0.5 * min(a, b) / tan(theta / 2)`.
+fn min_vertex_deflection_radius_m(pts: &[MetersXY]) -> (f32, Option<MetersXY>) {
+    let mut min_r = f32::INFINITY;
+    let mut worst_xy = None;
+    for w in pts.windows(3) {
+        let ux = w[1].x - w[0].x;
+        let uy = w[1].y - w[0].y;
+        let vx = w[2].x - w[1].x;
+        let vy = w[2].y - w[1].y;
+        let a = (ux * ux + uy * uy).sqrt();
+        let b = (vx * vx + vy * vy).sqrt();
+        if a < 1.0 || b < 1.0 {
+            continue;
+        }
+        let cos_t = ((ux * vx + uy * vy) / (a * b)).clamp(-1.0, 1.0);
+        let theta = cos_t.acos(); // 0 = straight, pi = 180 deg U-turn
+        if theta < 0.04 {
+            continue; // Essentially straight (< 2.3 deg)
+        }
+        let half_tan = (0.5 * theta).tan().max(1e-4);
+        let r_max = (0.5 * a.min(b)) / half_tan;
+        if r_max < min_r {
+            min_r = r_max;
+            worst_xy = Some(w[1]);
+        }
+    }
+    (min_r, worst_xy)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -81,18 +113,27 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
             continue;
         }
 
-        // Physical minimum headway (signaling & turnback ceiling)
-        if line.service.peak_headway_s < spec.min_headway_s {
-            issues.push(EngineeringIssue {
-                severity: IssueSeverity::Error,
-                code: "HEADWAY_BELOW_SIGNAL_LIMIT".into(),
-                message: format!(
-                    "Line '{}' peak headway {}s is below {:?} signaling limit ({}s)",
-                    line.name, line.service.peak_headway_s, line.mode, spec.min_headway_s
-                ),
-                line_id: Some(line.id),
-                xy: None,
-            });
+        // Physical minimum headway across ALL active service periods (signaling & turnback ceiling)
+        let active_headways = [
+            ("peak", Some(line.service.peak_headway_s)),
+            ("off-peak", Some(line.service.offpeak_headway_s)),
+            ("night", line.service.night_headway_s),
+        ];
+        for (label, hw_opt) in active_headways {
+            if let Some(hw) = hw_opt {
+                if hw < spec.min_headway_s {
+                    issues.push(EngineeringIssue {
+                        severity: IssueSeverity::Error,
+                        code: "HEADWAY_BELOW_SIGNAL_LIMIT".into(),
+                        message: format!(
+                            "Line '{}' {} headway {}s is below {:?} signaling limit ({}s)",
+                            line.name, label, hw, line.mode, spec.min_headway_s
+                        ),
+                        line_id: Some(line.id),
+                        xy: None,
+                    });
+                }
+            }
         }
 
         // Turnback sidings check on rail lines
@@ -153,7 +194,7 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
         }
 
         if line.mode == TransitMode::Metro {
-            let min_r = min_curve_radius_m(&stop_xys);
+            let (min_r, worst_curve_xy) = min_vertex_deflection_radius_m(&stop_xys);
             if min_r < spec.min_curve_radius_m {
                 issues.push(EngineeringIssue {
                     severity: IssueSeverity::Error,
@@ -163,29 +204,17 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
                         line.name, min_r, spec.min_curve_radius_m
                     ),
                     line_id: Some(line.id),
-                    xy: stop_xys.get(1).copied(),
+                    xy: worst_curve_xy,
                 });
             }
             if let Some(ref prof) = line.metro_profile {
-                if prof.max_grade_pct > spec.max_grade_pct + 0.15 {
+                if prof.max_grade_pct > spec.max_grade_pct + 0.05 {
                     issues.push(EngineeringIssue {
                         severity: IssueSeverity::Error,
                         code: "METRO_GRADE_EXCEEDED".into(),
                         message: format!(
-                            "Metro '{}' tunnel grade {:.1}% exceeds {:.1}% hard limit",
+                            "Metro '{}' tunnel grade {:.2}% exceeds {:.1}% hard limit",
                             line.name, prof.max_grade_pct, spec.max_grade_pct
-                        ),
-                        line_id: Some(line.id),
-                        xy: None,
-                    });
-                }
-                if prof.foundation_conflict_length_m > 40.0 {
-                    issues.push(EngineeringIssue {
-                        severity: IssueSeverity::Warning,
-                        code: "SHALLOW_FOUNDATION_CONFLICT".into(),
-                        message: format!(
-                            "Metro '{}' has {:.0}m of shallow tunnel under dense buildings",
-                            line.name, prof.foundation_conflict_length_m
                         ),
                         line_id: Some(line.id),
                         xy: None,
@@ -193,13 +222,14 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
                 }
             }
         } else {
-            // Surface mode checks: DEM street grade & road width/lanes
+            // Surface mode checks: DEM street grade, road width/lanes, and tram/BRT turn radii
+            // Inspect BOTH forward AND reverse directed edges!
             let mut worst_grade = 0.0f32;
             let mut worst_grade_xy = None;
             let mut narrow_edges = 0u32;
             let mut narrow_xy = None;
 
-            for &eid in &line.forward_edges {
+            for &eid in line.forward_edges.iter().chain(line.reverse_edges.iter()) {
                 let ei = eid.as_usize();
                 if ei >= world.graph.num_edges() {
                     continue;
@@ -207,7 +237,8 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
                 let g = world.graph.edge_max_grade_pct[ei];
                 if g > worst_grade {
                     worst_grade = g;
-                    worst_grade_xy = Some(world.graph.node_xy[world.graph.edge_targets[ei].as_usize()]);
+                    worst_grade_xy =
+                        Some(world.graph.node_xy[world.graph.edge_targets[ei].as_usize()]);
                 }
                 if (line.mode == TransitMode::Tram || line.dedicated_lane)
                     && world.graph.edge_width_m[ei] < spec.min_road_width_m
@@ -244,16 +275,65 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
                     xy: narrow_xy,
                 });
             }
+
+            // Check horizontal turn radius on Tram / BRT alignments using actual street geometry
+            if matches!(line.mode, TransitMode::Tram | TransitMode::Brt)
+                && !line.forward_edges.is_empty()
+            {
+                let mut poly: Vec<MetersXY> = Vec::new();
+                for &eid in &line.forward_edges {
+                    let ei = eid.as_usize();
+                    if ei >= world.graph.num_edges() {
+                        continue;
+                    }
+                    let p0 = world.geometry.point_offsets[ei] as usize;
+                    let p1 = world.geometry.point_offsets[ei + 1] as usize;
+                    for (k, &pt) in world.geometry.points_xy[p0..p1].iter().enumerate() {
+                        if k == 0 && !poly.is_empty() {
+                            continue;
+                        }
+                        poly.push(pt);
+                    }
+                }
+                let (min_r, worst_xy) = min_vertex_deflection_radius_m(&poly);
+                if min_r < spec.min_curve_radius_m {
+                    issues.push(EngineeringIssue {
+                        severity: IssueSeverity::Warning,
+                        code: "SURFACE_SHARP_CURVE".into(),
+                        message: format!(
+                            "{:?} '{}' has tight street turn radius {:.0}m (min {:.0}m)",
+                            line.mode, line.name, min_r, spec.min_curve_radius_m
+                        ),
+                        line_id: Some(line.id),
+                        xy: worst_xy,
+                    });
+                }
+            }
         }
 
-        // Fleet & Depot stabling capacity check
+        // Fleet & Depot stabling capacity check (match by depot.id AND compatible mode!)
         let one_way_s = line.free_flow_one_way_time_s(world, &net.stops);
         let (_, total_fleet) = line.fleet_requirement(one_way_s);
-        match line.depot_id {
-            Some(did) if (did.as_usize()) < net.depots.len() => {
-                *depot_fleet_demand.entry(did.0).or_insert(0) += total_fleet;
+        match line
+            .depot_id
+            .and_then(|did| net.depots.iter().find(|d| d.id == did))
+        {
+            Some(depot) if depot.mode == line.mode => {
+                *depot_fleet_demand.entry(depot.id.0).or_insert(0) += total_fleet;
             }
-            _ => {
+            Some(depot) => {
+                issues.push(EngineeringIssue {
+                    severity: IssueSeverity::Error,
+                    code: "DEPOT_MODE_MISMATCH".into(),
+                    message: format!(
+                        "Line '{}' ({:?}) is assigned to incompatible {:?} depot '{}'",
+                        line.name, line.mode, depot.mode, depot.name
+                    ),
+                    line_id: Some(line.id),
+                    xy: Some(depot.xy),
+                });
+            }
+            None => {
                 issues.push(EngineeringIssue {
                     severity: IssueSeverity::Warning,
                     code: "MISSING_DEPOT".into(),
@@ -285,7 +365,7 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
         }
     }
 
-    // 4. Verify >= 7.0m vertical clearance between distinct intersecting Metro lines
+    // 4. Verify >= 7.0m vertical clearance at EXACT 2D segment crossings between Metro lines
     let metro_lines: Vec<_> = net
         .lines
         .iter()
@@ -295,26 +375,29 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
         for j in (i + 1)..metro_lines.len() {
             let p_a = metro_lines[i].metro_profile.as_ref().unwrap();
             let p_b = metro_lines[j].metro_profile.as_ref().unwrap();
-            'outer: for sa in &p_a.samples {
-                let xy_a = MetersXY::new(sa.x, sa.y);
-                for sb in &p_b.samples {
-                    let xy_b = MetersXY::new(sb.x, sb.y);
-                    if xy_a.distance_sq(xy_b) <= 35.0 * 35.0
-                        && (sa.tunnel_z_m - sb.tunnel_z_m).abs() < 7.0
-                    {
-                        issues.push(EngineeringIssue {
-                            severity: IssueSeverity::Error,
-                            code: "METRO_VERTICAL_CLASH".into(),
-                            message: format!(
-                                "Metro '{}' and '{}' cross with only {:.1}m vertical clearance (min 7.0m)",
-                                metro_lines[i].name,
-                                metro_lines[j].name,
-                                (sa.tunnel_z_m - sb.tunnel_z_m).abs()
-                            ),
-                            line_id: Some(metro_lines[j].id),
-                            xy: Some(xy_a),
-                        });
-                        break 'outer;
+            'outer: for wa in p_a.samples.windows(2) {
+                let a0 = MetersXY::new(wa[0].x, wa[0].y);
+                let a1 = MetersXY::new(wa[1].x, wa[1].y);
+                for wb in p_b.samples.windows(2) {
+                    let b0 = MetersXY::new(wb[0].x, wb[0].y);
+                    let b1 = MetersXY::new(wb[1].x, wb[1].y);
+                    if let Some((ta, tb, cross_xy)) = segment_intersection_2d(a0, a1, b0, b1) {
+                        let za = wa[0].tunnel_z_m + ta * (wa[1].tunnel_z_m - wa[0].tunnel_z_m);
+                        let zb = wb[0].tunnel_z_m + tb * (wb[1].tunnel_z_m - wb[0].tunnel_z_m);
+                        let sep = (za - zb).abs();
+                        if sep < 7.0 {
+                            issues.push(EngineeringIssue {
+                                severity: IssueSeverity::Error,
+                                code: "METRO_VERTICAL_CLASH".into(),
+                                message: format!(
+                                    "Metro '{}' and '{}' cross with only {:.1}m vertical clearance (min 7.0m)",
+                                    metro_lines[i].name, metro_lines[j].name, sep
+                                ),
+                                line_id: Some(metro_lines[j].id),
+                                xy: Some(cross_xy),
+                            });
+                            break 'outer;
+                        }
                     }
                 }
             }

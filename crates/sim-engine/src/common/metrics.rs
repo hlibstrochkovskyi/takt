@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LineRidershipSummary {
     pub line_id: LineId,
+    pub name: String,
+    pub mode: String,
     pub daily_boardings: u32,
     pub peak_load_factor: f32,
     pub denied_boardings: u32,

@@ -156,11 +156,20 @@ pub fn kinematic_segment_time_s(dist_m: f32, spec: &ModeSpec, speed_cap_mps: Opt
     }
 }
 
+/// Standard urban escalator vertical rise speed (m/s): 0.65 m/s along 30° incline ≈ 0.33 m/s vertical.
+pub const ESCALATOR_VERTICAL_SPEED_MPS: f32 = 0.33;
+
 /// Vertical station access time in seconds (entry/turnstiles + escalator travel for deep stations).
 #[inline]
 pub fn station_vertical_access_s(mode: TransitMode, depth_below_surface_m: f32) -> f32 {
     let base = mode.spec().base_access_s;
     let depth = depth_below_surface_m.max(0.0);
-    // Standard urban escalator vertical rise speed ~0.35 m/s (0.65 m/s at 30 deg slope -> 0.325 m/s vertical)
-    base + depth / 0.33
+    base + depth / ESCALATOR_VERTICAL_SPEED_MPS
+}
+
+/// Vertical station exit time in seconds (escalator ascent out of deep stations, no entry turnstile overhead).
+#[inline]
+pub fn station_vertical_egress_s(mode: TransitMode, depth_below_surface_m: f32) -> f32 {
+    let _ = mode;
+    depth_below_surface_m.max(0.0) / ESCALATOR_VERTICAL_SPEED_MPS
 }

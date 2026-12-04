@@ -59,9 +59,37 @@ pub struct MetroVerticalProfile {
 
 const SAMPLE_STEP_M: f32 = 40.0;
 const MIN_SHALLOW_COVER_M: f32 = 9.0;
-const MIN_RIVER_COVER_M: f32 = 22.0;
+/// Assumed water depth (6m) + riverbed crown cover (18m) = 24m minimum below DEM water surface.
+const MIN_RIVER_WATER_SURFACE_DEPTH_M: f32 = 24.0;
 const MIN_BUILDING_TBM_COVER_M: f32 = 20.0;
 const MAX_METRO_GRADE: f32 = 0.04; // 4.0% hard civil engineering limit
+
+/// Exact 2D proper/touching segment-segment intersection.
+/// Returns `Some((t_a, t_b, point))` with `t_a, t_b in [0, 1]` when segments `a0->a1` and `b0->b1` cross.
+pub fn segment_intersection_2d(
+    a0: MetersXY,
+    a1: MetersXY,
+    b0: MetersXY,
+    b1: MetersXY,
+) -> Option<(f32, f32, MetersXY)> {
+    let r_x = a1.x - a0.x;
+    let r_y = a1.y - a0.y;
+    let s_x = b1.x - b0.x;
+    let s_y = b1.y - b0.y;
+    let denom = r_x * s_y - r_y * s_x;
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let qpx = b0.x - a0.x;
+    let qpy = b0.y - a0.y;
+    let t = (qpx * s_y - qpy * s_x) / denom;
+    let u = (qpx * r_y - qpy * r_x) / denom;
+    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+        Some((t, u, MetersXY::new(a0.x + t * r_x, a0.y + t * r_y)))
+    } else {
+        None
+    }
+}
 
 fn is_under_water(world: &CityWorld, xy: MetersXY) -> bool {
     for wb in &world.water_bodies {
@@ -72,6 +100,35 @@ fn is_under_water(world: &CityWorld, xy: MetersXY) -> bool {
             && point_in_polygon(xy, &wb.outer_ring)
         {
             return true;
+        }
+    }
+    false
+}
+
+/// Checks if a segment `a -> b` enters or crosses ANY water body polygon (even narrow canals < 40m).
+fn segment_crosses_water(world: &CityWorld, a: MetersXY, b: MetersXY) -> bool {
+    let min_x = a.x.min(b.x);
+    let max_x = a.x.max(b.x);
+    let min_y = a.y.min(b.y);
+    let max_y = a.y.max(b.y);
+    for wb in &world.water_bodies {
+        if max_x < wb.bbox_min.x
+            || min_x > wb.bbox_max.x
+            || max_y < wb.bbox_min.y
+            || min_y > wb.bbox_max.y
+        {
+            continue;
+        }
+        let ring = &wb.outer_ring;
+        if ring.len() < 3 {
+            continue;
+        }
+        for i in 0..ring.len() {
+            let p0 = ring[i];
+            let p1 = ring[(i + 1) % ring.len()];
+            if segment_intersection_2d(a, b, p0, p1).is_some() {
+                return true;
+            }
         }
     }
     false
@@ -95,12 +152,22 @@ fn near_building_foundation(world: &CityWorld, xy: MetersXY) -> bool {
 /// Solves a smooth, physically feasible 3D vertical alignment (`|grade| <= 4.0%`) for an
 /// underground Metro line given station coordinates, terrain DEM, water bodies, and buildings.
 ///
-/// Optional `station_min_depths_m` allows enforcing vertical separation (e.g. +8m deeper) at
-/// multi-line metro interchanges!
+/// Optional `station_min_depths_m` allows enforcing vertical separation at multi-line interchanges,
+/// and `crossing_z_ceilings` enforces `(chainage_dist_m, max_tunnel_z_m)` upper bounds at mid-span
+/// crossings with existing Metro tunnels!
 pub fn solve_metro_vertical_profile(
     world: &CityWorld,
     station_xys: &[MetersXY],
     station_min_depths_m: Option<&[f32]>,
+) -> MetroVerticalProfile {
+    solve_metro_vertical_profile_with_crossings(world, station_xys, station_min_depths_m, &[])
+}
+
+pub fn solve_metro_vertical_profile_with_crossings(
+    world: &CityWorld,
+    station_xys: &[MetersXY],
+    station_min_depths_m: Option<&[f32]>,
+    crossing_z_ceilings: &[(f32, f32)],
 ) -> MetroVerticalProfile {
     if station_xys.len() < 2 {
         return MetroVerticalProfile::default();
@@ -133,13 +200,29 @@ pub fn solve_metro_vertical_profile(
     let mut max_allowed_z = vec![0.0f32; m];
 
     for i in 0..m {
-        let (_, xy, st_idx) = raw_pts[i];
-        let sz = world.dem.sample(xy);
-        let uw = is_under_water(world, xy);
+        let (_, xy, _) = raw_pts[i];
+        surface_z[i] = world.dem.sample(xy);
+        under_water[i] = is_under_water(world, xy);
+    }
+    // Also detect narrow canals/rivers that lie completely between two 40m samples!
+    for i in 1..m {
+        if !under_water[i - 1]
+            && !under_water[i]
+            && segment_crosses_water(world, raw_pts[i - 1].1, raw_pts[i].1)
+        {
+            under_water[i - 1] = true;
+            under_water[i] = true;
+        }
+    }
+
+    for i in 0..m {
+        let (dist_m, xy, st_idx) = raw_pts[i];
+        let sz = surface_z[i];
+        let uw = under_water[i];
         let nb = !uw && near_building_foundation(world, xy);
 
         let mut req_cover = if uw {
-            MIN_RIVER_COVER_M
+            MIN_RIVER_WATER_SURFACE_DEPTH_M
         } else if nb {
             MIN_BUILDING_TBM_COVER_M
         } else {
@@ -152,10 +235,16 @@ pub fn solve_metro_vertical_profile(
             }
         }
 
-        surface_z[i] = sz;
-        under_water[i] = uw;
+        let mut ceiling_z = sz - req_cover;
+        // Apply exact mid-span crossing ceilings against existing Metro tunnels
+        for &(c_dist, c_max_z) in crossing_z_ceilings {
+            if (dist_m - c_dist).abs() <= SAMPLE_STEP_M {
+                ceiling_z = ceiling_z.min(c_max_z);
+            }
+        }
+
         near_bldg[i] = nb;
-        max_allowed_z[i] = sz - req_cover;
+        max_allowed_z[i] = ceiling_z;
     }
 
     // 2. Enforce hard <= 4.0% longitudinal grade via exact forward-backward lower envelope!
@@ -239,15 +328,23 @@ pub fn solve_metro_vertical_profile(
 
         if i > 0 {
             let seg_ds = dist_m - raw_pts[i - 1].0;
-            if under_water[i] || under_water[i - 1] {
+            if under_water[i] && under_water[i - 1] {
                 water_crossing_length_m += seg_ds;
+            } else if under_water[i] || under_water[i - 1] {
+                water_crossing_length_m += 0.5 * seg_ds;
             }
             if foundation_conflict {
                 foundation_conflict_length_m += seg_ds;
             }
-            match regime {
-                TunnelRegime::CutAndCover => shallow_length_m += seg_ds,
-                TunnelRegime::Transition | TunnelRegime::DeepTbm => deep_tbm_length_m += seg_ds,
+            let avg_depth = 0.5 * (depth_m + (surface_z[i - 1] - tunnel_z[i - 1]).max(0.0));
+            if avg_depth < 15.0 {
+                shallow_length_m += seg_ds;
+            } else if avg_depth < 20.0 {
+                // Transition zone splits half cut-and-cover, half bored
+                shallow_length_m += 0.5 * seg_ds;
+                deep_tbm_length_m += 0.5 * seg_ds;
+            } else {
+                deep_tbm_length_m += seg_ds;
             }
         }
 

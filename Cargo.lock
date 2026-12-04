@@ -4794,6 +4794,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "transit-model",
  "uuid",
 ]
 

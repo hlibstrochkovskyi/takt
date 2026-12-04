@@ -21,7 +21,9 @@ pub use meso::{
     run_meso_simulation, run_meso_simulation_with_transit, DirectTrajectory, SimOutput,
     SimProgress, SimProgressSink,
 };
-pub use raptor::{RaptorNetwork, RaptorResult, RaptorRoute, TransitJourney, TransitLeg};
+pub use raptor::{
+    RaptorNetwork, RaptorObjective, RaptorResult, RaptorRoute, TransitJourney, TransitLeg,
+};
 pub use routing::{walk_edge_time_s, CarAltRouter, SearchScratch, WalkRouter};
 
 #[cfg(test)]
@@ -272,5 +274,75 @@ mod tests {
         );
         assert!(!iso_tr.hexes.is_empty());
         assert!(iso_tr.pct_buildings_30m > 50.0);
+    }
+
+    #[test]
+    fn regression_raptor_immutable_ride_transfer_parents_and_zero_walk_cycle_safety() {
+        use core_types::{MetersXY, StopId};
+        use transit_model::{LockState, TransferLink, TransitMode, TransitNetwork};
+
+        let city = build_grid_city(8, 500.0);
+        let mut net = TransitNetwork::default();
+        net.add_line_from_waypoints(
+            &city,
+            "M1".into(),
+            TransitMode::Metro,
+            &[
+                MetersXY::new(-1200.0, 0.0),
+                MetersXY::new(0.0, 0.0),
+                MetersXY::new(1200.0, 0.0),
+            ],
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        );
+        net.add_line_from_waypoints(
+            &city,
+            "M2".into(),
+            TransitMode::Metro,
+            &[
+                MetersXY::new(-1200.0, 40.0),
+                MetersXY::new(0.0, 40.0),
+                MetersXY::new(1200.0, 40.0),
+            ],
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        );
+        // Inject a zero-second bidirectional transfer to verify immutable ride/transfer parents never cycle
+        net.transfers.push(TransferLink {
+            from_stop: StopId::new(1),
+            to_stop: StopId::new(4),
+            walk_time_s: 0.0,
+            is_metro_interchange: true,
+        });
+        net.transfers.push(TransferLink {
+            from_stop: StopId::new(4),
+            to_stop: StopId::new(1),
+            walk_time_s: 0.0,
+            is_metro_interchange: true,
+        });
+
+        let rn = RaptorNetwork::build(&city, &net, &[]);
+        let res_gen = rn.query_one_to_all_with_objective(
+            MetersXY::new(-1200.0, 0.0),
+            8 * 3600,
+            RaptorObjective::Generalized,
+        );
+        let res_clk = rn.query_one_to_all_with_objective(
+            MetersXY::new(-1200.0, 0.0),
+            8 * 3600,
+            RaptorObjective::Clock,
+        );
+        let j_gen = rn
+            .evaluate_destination(&res_gen, MetersXY::new(1200.0, 40.0))
+            .expect("must reconstruct valid journey");
+        let j_clk = rn
+            .evaluate_destination(&res_clk, MetersXY::new(1200.0, 40.0))
+            .expect("clock objective must reconstruct valid journey");
+        assert!(!j_gen.legs.is_empty());
+        assert!(j_clk.total_clock_s <= j_gen.total_clock_s + 1e-3);
     }
 }

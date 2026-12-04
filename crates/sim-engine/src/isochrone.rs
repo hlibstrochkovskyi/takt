@@ -1,12 +1,12 @@
 use crate::common::routing_period;
-use crate::raptor::RaptorNetwork;
+use crate::raptor::{RaptorNetwork, RaptorObjective};
 use crate::routing::walk_edge_time_s;
 use core_types::{AccessMask, CityWorld, MetersXY, NodeId};
 use h3o::{LatLng, Resolution};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
-use transit_model::TransitNetwork;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use transit_model::{station_vertical_egress_s, TransitNetwork};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -76,37 +76,65 @@ pub fn compute_isochrone(
     let g = &world.graph;
     let n = g.num_nodes();
     let max_time_s = 45.0 * 60.0;
+    let walk_mps = 1.25f32;
 
-    // Snap origin to nearest routable node
+    if n == 0 {
+        return IsochroneResult {
+            origin_xy,
+            mode,
+            dep_s,
+            compute_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            hexes: Vec::new(),
+            pct_buildings_15m: 0.0,
+            pct_buildings_30m: 0.0,
+            pct_buildings_45m: 0.0,
+        };
+    }
+
+    // Snap origin strictly to a node routable by the chosen mode (WALK for Transit, CAR for Car)
     let req_mask = match mode {
         IsochroneMode::Car => AccessMask::CAR,
-        IsochroneMode::Transit => AccessMask::WALK | AccessMask::CAR,
+        IsochroneMode::Transit => AccessMask::WALK,
     };
-    let mut start_node = 0usize;
+    let mut start_node: Option<usize> = None;
     let mut best_d2 = f32::INFINITY;
     for u in 0..n {
         let has = g
             .outgoing_edge_range(NodeId::new(u as u32))
-            .any(|e| g.edge_access[e].intersects(req_mask));
+            .any(|e| g.edge_access[e].contains(req_mask));
         if !has {
             continue;
         }
         let d2 = g.node_xy[u].distance_sq(origin_xy);
         if d2 < best_d2 {
             best_d2 = d2;
-            start_node = u;
+            start_node = Some(u);
         }
     }
 
+    let Some(start_node) = start_node else {
+        return IsochroneResult {
+            origin_xy,
+            mode,
+            dep_s,
+            compute_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            hexes: Vec::new(),
+            pct_buildings_15m: 0.0,
+            pct_buildings_30m: 0.0,
+            pct_buildings_45m: 0.0,
+        };
+    };
+
     let period = routing_period(dep_s);
     let mut node_time_s = vec![f32::INFINITY; n];
+    let connector_s = (best_d2.sqrt() / walk_mps).min(max_time_s);
 
     match mode {
         IsochroneMode::Car => {
             let mut heap = BinaryHeap::new();
-            node_time_s[start_node] = 0.0;
+            node_time_s[start_node] = connector_s;
             heap.push(DijkItem {
-                time_s: 0.0,
+                time_s: connector_s,
                 node: start_node,
             });
             while let Some(DijkItem { time_s, node: u }) = heap.pop() {
@@ -135,11 +163,11 @@ pub fn compute_isochrone(
             }
         }
         IsochroneMode::Transit => {
-            // Multi-source Dijkstra initialized with (a) origin walk=0 and (b) RAPTOR stop arrival times!
+            // Multi-source Dijkstra initialized with (a) origin walk connector and (b) earliest-clock RAPTOR arrivals
             let mut heap = BinaryHeap::new();
-            node_time_s[start_node] = 0.0;
+            node_time_s[start_node] = connector_s;
             heap.push(DijkItem {
-                time_s: 0.0,
+                time_s: connector_s,
                 node: start_node,
             });
 
@@ -151,14 +179,18 @@ pub fn compute_isochrone(
                         net,
                         period_road_tt.unwrap_or(&dummy_tt),
                     );
-                    let res = raptor.query_one_to_all(origin_xy, dep_s);
+                    let res = raptor.query_one_to_all_with_objective(
+                        origin_xy,
+                        dep_s,
+                        RaptorObjective::Clock,
+                    );
                     for (si, st) in net.stops.iter().enumerate() {
                         let arr_raw = res.best_clock_s[si];
                         if arr_raw.is_finite() {
-                            let exit_vert = (st.vertical_access_s - 25.0).max(0.0);
+                            let exit_vert = station_vertical_egress_s(st.mode, st.depth_m());
                             let u = st.snapped_node.as_usize();
                             if u < n {
-                                let snap_walk = st.xy.distance_to(g.node_xy[u]) / 1.25;
+                                let snap_walk = st.xy.distance_to(g.node_xy[u]) / walk_mps;
                                 let arr = arr_raw + exit_vert + snap_walk;
                                 if arr <= max_time_s && arr < node_time_s[u] {
                                     node_time_s[u] = arr;
@@ -173,7 +205,6 @@ pub fn compute_isochrone(
                 }
             }
 
-            let walk_mps = 1.25f32;
             while let Some(DijkItem { time_s, node: u }) = heap.pop() {
                 if time_s > max_time_s || time_s > node_time_s[u] {
                     continue;
@@ -196,13 +227,29 @@ pub fn compute_isochrone(
         }
     }
 
-    // Aggregate minimum reachable time into H3 resolution-9/8 hexagons, sampling both
-    // reachable intersections and intermediate points along reachable edges to avoid holes.
+    // Aggregate minimum reachable time into H3 resolution-9/8 hexagons, sampling admissible
+    // edges using upstream arrival + partial edge traversal cost (including reachable prefixes).
     let h3_res = if world.meta.area_km2 <= 50.0 {
         Resolution::Nine
     } else {
         Resolution::Eight
     };
+
+    // Track populated H3 cells (cells containing roads or buildings) so 1-ring fill never paints rivers/voids
+    let mut valid_land_cells: BTreeSet<h3o::CellIndex> = BTreeSet::new();
+    for u in 0..n {
+        let ll = world.meta.proj.to_lon_lat(g.node_xy[u]);
+        if let Ok(latlng) = LatLng::new(ll.lat, ll.lon) {
+            valid_land_cells.insert(latlng.to_cell(h3_res));
+        }
+    }
+    for b in &world.buildings {
+        let ll = world.meta.proj.to_lon_lat(b.centroid);
+        if let Ok(latlng) = LatLng::new(ll.lat, ll.lon) {
+            valid_land_cells.insert(latlng.to_cell(h3_res));
+        }
+    }
+
     let mut cell_min_time: BTreeMap<h3o::CellIndex, f32> = BTreeMap::new();
     let mut record_sample = |xy: MetersXY, ts: f32| {
         if !ts.is_finite() || ts > max_time_s {
@@ -228,35 +275,43 @@ pub fn compute_isochrone(
             continue;
         }
         record_sample(g.node_xy[u], tu);
-        // Sample along outgoing edges every ~120m to fill long city blocks
+        // Sample along admissible outgoing edges every ~120m (including reachable prefix when far end > 45m)
         for e in g.outgoing_edge_range(NodeId::new(u as u32)) {
-            let v = g.edge_targets[e].as_usize();
-            let tv = node_time_s[v];
-            if !tv.is_finite() {
+            if !g.edge_access[e].contains(req_mask) {
                 continue;
             }
+            let edge_w = match mode {
+                IsochroneMode::Car => period_road_tt
+                    .and_then(|pts| pts.get(period))
+                    .and_then(|v| v.get(e))
+                    .copied()
+                    .unwrap_or_else(|| g.free_flow_time_s(core_types::EdgeId::new(e as u32))),
+                IsochroneMode::Transit => walk_edge_time_s(g, e, walk_mps),
+            };
             let len = g.edge_length_m[e];
             if len > 120.0 {
                 let steps = ((len / 120.0).ceil() as usize).clamp(2, 16);
                 let p0 = g.node_xy[u];
-                let p1 = g.node_xy[v];
+                let p1 = g.node_xy[g.edge_targets[e].as_usize()];
                 for s in 1..steps {
                     let frac = (s as f32) / (steps as f32);
+                    let ts = tu + edge_w * frac;
+                    if ts > max_time_s {
+                        break;
+                    }
                     let pt = MetersXY::new(
                         p0.x + (p1.x - p0.x) * frac,
                         p0.y + (p1.y - p0.y) * frac,
                     );
-                    let ts = tu + (tv - tu) * frac;
                     record_sample(pt, ts);
                 }
             }
         }
     }
 
-    // Fill 1-ring H3 neighbor cells via short last-mile walk so large blocks have no Swiss-cheese holes
+    // Fill 1-ring H3 neighbor cells ONLY where land/buildings/roads exist (never across rivers or voids)
     let seed_cells: Vec<(h3o::CellIndex, f32)> =
         cell_min_time.iter().map(|(&c, &t)| (c, t)).collect();
-    let walk_mps = 1.25f32;
     for (cell, base_t) in seed_cells {
         let c_ll = LatLng::from(cell);
         let c_xy = world.meta.proj.to_local(core_types::LonLat {
@@ -264,7 +319,7 @@ pub fn compute_isochrone(
             lat: c_ll.lat(),
         });
         for nb in cell.grid_disk::<Vec<_>>(1) {
-            if nb == cell {
+            if nb == cell || !valid_land_cells.contains(&nb) {
                 continue;
             }
             let nb_ll = LatLng::from(nb);

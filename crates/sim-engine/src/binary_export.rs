@@ -143,12 +143,18 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
         }
     }
 
-    // Append scheduled transit vehicle runs (Metro trains, Trams, Buses)
+    // Append scheduled transit vehicle runs (Metro trains, Trams, Buses) within strict URTR vertex cap
+    const MAX_URTR_VERTICES: usize = 2_500_000;
     for dt in &sim.transit_trajectories {
         if dt.points_xy.len() < 2 || dt.points_xy.len() != dt.timestamps_s.len() {
             continue;
         }
-        let start_v = timestamps.len() as u32;
+        if timestamps.len().saturating_add(dt.points_xy.len()) > MAX_URTR_VERTICES {
+            break;
+        }
+        let Ok(start_v) = u32::try_from(timestamps.len()) else {
+            break;
+        };
         for (pt, &ts) in dt.points_xy.iter().zip(dt.timestamps_s.iter()) {
             positions.push(pt.x);
             positions.push(pt.y);
@@ -160,7 +166,8 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
 
     let num_trips = modes.len();
     let num_vertices = timestamps.len();
-    offsets.push(num_vertices as u32);
+    let num_vertices_u32 = u32::try_from(num_vertices).expect("URTR vertex count fits in u32");
+    offsets.push(num_vertices_u32);
 
     let header_len = 32usize;
     let offsets_off = header_len;
@@ -172,15 +179,22 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
     let modes_off = align4(timestamps_off + timestamps_bytes);
     let total_bytes = align4(modes_off + num_trips);
 
+    let num_trips_u32 = u32::try_from(num_trips).expect("URTR trip count fits in u32");
+    let offsets_off_u32 = u32::try_from(offsets_off).expect("URTR offsets_off fits in u32");
+    let positions_off_u32 = u32::try_from(positions_off).expect("URTR positions_off fits in u32");
+    let timestamps_off_u32 =
+        u32::try_from(timestamps_off).expect("URTR timestamps_off fits in u32");
+    let modes_off_u32 = u32::try_from(modes_off).expect("URTR modes_off fits in u32");
+
     let mut buf = vec![0u8; total_bytes];
     buf[0..4].copy_from_slice(&TRIPS_BIN_MAGIC);
     buf[4..8].copy_from_slice(&TRIPS_BIN_VERSION.to_le_bytes());
-    buf[8..12].copy_from_slice(&(num_trips as u32).to_le_bytes());
-    buf[12..16].copy_from_slice(&(num_vertices as u32).to_le_bytes());
-    buf[16..20].copy_from_slice(&(offsets_off as u32).to_le_bytes());
-    buf[20..24].copy_from_slice(&(positions_off as u32).to_le_bytes());
-    buf[24..28].copy_from_slice(&(timestamps_off as u32).to_le_bytes());
-    buf[28..32].copy_from_slice(&(modes_off as u32).to_le_bytes());
+    buf[8..12].copy_from_slice(&num_trips_u32.to_le_bytes());
+    buf[12..16].copy_from_slice(&num_vertices_u32.to_le_bytes());
+    buf[16..20].copy_from_slice(&offsets_off_u32.to_le_bytes());
+    buf[20..24].copy_from_slice(&positions_off_u32.to_le_bytes());
+    buf[24..28].copy_from_slice(&timestamps_off_u32.to_le_bytes());
+    buf[28..32].copy_from_slice(&modes_off_u32.to_le_bytes());
 
     for (i, &off) in offsets.iter().enumerate() {
         let p = offsets_off + i * 4;

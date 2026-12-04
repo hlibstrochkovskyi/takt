@@ -8,10 +8,14 @@ pub mod validator;
 pub use error::TransitError;
 pub use gtfs_import::import_gtfs_zip;
 pub use metro_profile::{
-    solve_metro_vertical_profile, MetroVerticalProfile, ProfileSample, StationProfilePoint,
-    TunnelRegime,
+    segment_intersection_2d, solve_metro_vertical_profile,
+    solve_metro_vertical_profile_with_crossings, MetroVerticalProfile, ProfileSample,
+    StationProfilePoint, TunnelRegime,
 };
-pub use modes::{kinematic_segment_time_s, station_vertical_access_s, ModeSpec, TransitMode};
+pub use modes::{
+    kinematic_segment_time_s, station_vertical_access_s, station_vertical_egress_s, ModeSpec,
+    TransitMode, ESCALATOR_VERTICAL_SPEED_MPS,
+};
 pub use network::{
     estimate_depot_land_multiplier, route_surface_edges, snap_to_road_node, Depot, LockState,
     ServiceProfile, Station, TransferLink, TransitLine, TransitNetwork,
@@ -124,6 +128,70 @@ mod tests {
             mrep.issues
         );
         assert!(mrep.transfers_or_ic_ok(&mnet));
+    }
+
+    #[test]
+    fn regression_midspan_metro_crossing_and_sharp_deflection_curve() {
+        let grid = build_grid_city(10, 300.0);
+        let mut net = TransitNetwork::default();
+        net.add_depot(
+            &grid,
+            "Yard".into(),
+            TransitMode::Metro,
+            MetersXY::new(-1200.0, 1200.0),
+            30,
+        );
+        // M1 runs West->East along y=0 (stations at x=-1000 and x=+1000; NO station near x=0!)
+        net.add_line_from_waypoints(
+            &grid,
+            "M1".into(),
+            TransitMode::Metro,
+            &[MetersXY::new(-1000.0, 0.0), MetersXY::new(1000.0, 0.0)],
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        );
+        // M2 crosses M1 strictly MID-SPAN at (0, 0) (stations at y=-1000 and y=+1000)
+        net.add_line_from_waypoints(
+            &grid,
+            "M2".into(),
+            TransitMode::Metro,
+            &[MetersXY::new(0.0, -1000.0), MetersXY::new(0.0, 1000.0)],
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        );
+        let rep = validate_transit_network(&grid, &net);
+        assert!(
+            !rep.issues.iter().any(|i| i.code == "METRO_VERTICAL_CLASH"),
+            "mid-span crossing metro lines must auto-separate >= 7m: {:?}",
+            rep.issues
+        );
+
+        // Sharp 90-deg kink on short 300m chords gives R_max = 150m < 250m -> MUST trigger METRO_SHARP_CURVE
+        let mut kink_net = TransitNetwork::default();
+        kink_net.add_line_from_waypoints(
+            &grid,
+            "M-Kink".into(),
+            TransitMode::Metro,
+            &[
+                MetersXY::new(-300.0, 0.0),
+                MetersXY::new(0.0, 0.0),
+                MetersXY::new(0.0, 300.0),
+            ],
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        );
+        let krep = validate_transit_network(&grid, &kink_net);
+        assert!(
+            krep.issues.iter().any(|i| i.code == "METRO_SHARP_CURVE"),
+            "expected METRO_SHARP_CURVE on 90-deg 300m kink, got {:?}",
+            krep.issues
+        );
     }
 
     trait Helper {
