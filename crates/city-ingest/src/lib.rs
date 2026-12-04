@@ -166,7 +166,8 @@ fn compile_and_save(
 
     let t_graph = Instant::now();
     emit(&progress, IngestStage::BuildingGraph, 0.60, "Building directed CSR road graph and gateways");
-    let (graph, geometry, gateways) = build_road_graph(&raw, &proj, &dem, &opts.bbox)?;
+    let (graph, geometry, gateways) =
+        build_road_graph(&raw, &proj, &dem, &opts.bbox, &buffered_bbox)?;
     timings.push(StageTiming {
         stage: "build_graph".into(),
         duration_ms: t_graph.elapsed().as_secs_f64() * 1000.0,
@@ -191,6 +192,13 @@ fn compile_and_save(
         stage: "extract_water".into(),
         duration_ms: t_water.elapsed().as_secs_f64() * 1000.0,
     });
+
+    // Release raw OSM memory before serializing & compressing the compiled bundle
+    drop(raw);
+
+    if cancel.is_cancelled() {
+        return Err(IngestError::Cancelled);
+    }
 
     let world = CityWorld {
         meta: CityMeta {
@@ -258,51 +266,64 @@ mod tests {
     #[test]
     fn graph_builder_contracts_degree2_and_detects_gateways() {
         let bbox = BBox::new(14.40, 50.07, 14.42, 50.09).unwrap();
+        let buffered = bbox.expand_meters(600.0);
         let proj = LocalProj::from_origin(bbox.center());
         let dem = DemGrid::flat(-3000.0, -3000.0, 6000.0, 6000.0, 200.0);
 
         let mut raw = OsmRawData::default();
-        // A primary road crossing the west bbox border with a degree-2 bend node inside
-        raw.nodes.insert(1, LonLat::new(14.395, 50.08)); // outside bbox
+        raw.nodes.insert(1, LonLat::new(14.395, 50.08)); // outside user bbox, inside buffer
         raw.nodes.insert(2, LonLat::new(14.405, 50.08)); // inside bbox -> gateway!
-        raw.nodes.insert(3, LonLat::new(14.410, 50.081)); // degree-2 shape bend (should contract!)
+        raw.nodes.insert(3, LonLat::new(14.410, 50.081)); // degree-2 shape bend (contracts!)
         raw.nodes.insert(4, LonLat::new(14.415, 50.08)); // intersection
         raw.nodes.insert(5, LonLat::new(14.415, 50.085)); // cross street north
 
         raw.road_ways.push(OsmRoadWay {
             osm_id: 100,
+            run_idx: 0,
             node_ids: vec![1, 2, 3, 4],
             highway: "primary".into(),
             oneway: None,
             junction: None,
+            access: None,
+            motor_vehicle: None,
+            area_yes: false,
             lanes: Some(4),
+            lanes_forward: None,
+            lanes_backward: None,
             maxspeed_kmh: Some(50.0),
             width_m: None,
             layer: 0,
             is_bridge: false,
             is_tunnel: false,
             has_bus_lane: false,
+            oneway_bus_no: false,
             has_tram_track: false,
             name: Some("Main Ave".into()),
         });
         raw.road_ways.push(OsmRoadWay {
             osm_id: 101,
+            run_idx: 0,
             node_ids: vec![4, 5],
             highway: "secondary".into(),
             oneway: None,
             junction: None,
+            access: None,
+            motor_vehicle: None,
+            area_yes: false,
             lanes: Some(2),
+            lanes_forward: None,
+            lanes_backward: None,
             maxspeed_kmh: Some(40.0),
             width_m: None,
             layer: 0,
             is_bridge: false,
             is_tunnel: false,
             has_bus_lane: false,
+            oneway_bus_no: false,
             has_tram_track: false,
             name: Some("Cross St".into()),
         });
 
-        // Add a large warehouse building with generic `building=yes` to test Tier-3 heuristic
         raw.nodes.insert(10, LonLat::new(14.410, 50.075));
         raw.nodes.insert(11, LonLat::new(14.411, 50.075));
         raw.nodes.insert(12, LonLat::new(14.411, 50.0756));
@@ -314,20 +335,144 @@ mod tests {
             amenity: None,
             office: None,
             shop: None,
+            name: None,
             levels: None,
             height_m: None,
         });
 
-        let (graph, geom, gateways) = build_road_graph(&raw, &proj, &dem, &bbox).unwrap();
+        let (graph, geom, gateways) =
+            build_road_graph(&raw, &proj, &dem, &bbox, &buffered).unwrap();
         graph.validate_invariants(&geom).unwrap();
-        // Node 2 is preserved as boundary gateway; node 3 is contracted into edge 2 <-> 4
         assert_eq!(graph.num_nodes(), 4);
         assert_eq!(graph.num_edges(), 6);
         assert_eq!(gateways.len(), 1);
+        assert!(gateways[0].is_inbound && gateways[0].is_outbound);
 
         let (buildings, _) = extract_buildings_and_pois(&raw, &proj);
         assert_eq!(buildings.len(), 1);
         assert_eq!(buildings[0].use_type, BuildingUse::Industrial);
         assert_eq!(buildings[0].tier, InferenceTier::Heuristic);
+    }
+
+    #[test]
+    fn regression_bridge_flat_grade_oneway_walk_and_loops() {
+        use core_types::AccessMask;
+        let bbox = BBox::new(14.40, 50.07, 14.42, 50.09).unwrap();
+        let buffered = bbox.expand_meters(500.0);
+        let proj = LocalProj::from_origin(bbox.center());
+
+        // Valley DEM: 200m at x <= -150 and x >= 150, dropping to 160m at x = 0
+        let cols = 21u32;
+        let rows = 5u32;
+        let cell = 25.0f32;
+        let ox = -250.0f32;
+        let oy = -50.0f32;
+        let mut elevs = Vec::with_capacity((cols * rows) as usize);
+        for _r in 0..rows {
+            for c in 0..cols {
+                let x = ox + (c as f32) * cell;
+                let z = if x.abs() < 120.0 { 160.0 } else { 200.0 };
+                elevs.push(z);
+            }
+        }
+        let dem = DemGrid::new(ox, oy, cell, cols, rows, elevs).unwrap();
+
+        let mut raw = OsmRawData::default();
+        let ll = |x: f32, y: f32| proj.to_lon_lat(core_types::MetersXY::new(x, y));
+        // Bridge crossing the valley from (-200, 0) through (0, 0) to (+200, 0)
+        raw.nodes.insert(1, ll(-200.0, 0.0));
+        raw.nodes.insert(2, ll(0.0, 0.0));
+        raw.nodes.insert(3, ll(200.0, 0.0));
+        // Closed residential loop attached at node 3: 3 -> 4 -> 5 -> 3 (one-way!)
+        raw.nodes.insert(4, ll(250.0, 40.0));
+        raw.nodes.insert(5, ll(250.0, -40.0));
+
+        raw.road_ways.push(OsmRoadWay {
+            osm_id: 10,
+            run_idx: 0,
+            node_ids: vec![1, 2, 3],
+            highway: "primary".into(),
+            oneway: None,
+            junction: None,
+            access: None,
+            motor_vehicle: None,
+            area_yes: false,
+            lanes: Some(2),
+            lanes_forward: None,
+            lanes_backward: None,
+            maxspeed_kmh: Some(50.0),
+            width_m: None,
+            layer: 1,
+            is_bridge: true,
+            is_tunnel: false,
+            has_bus_lane: false,
+            oneway_bus_no: false,
+            has_tram_track: false,
+            name: Some("Valley Bridge".into()),
+        });
+        raw.road_ways.push(OsmRoadWay {
+            osm_id: 11,
+            run_idx: 0,
+            node_ids: vec![3, 4, 5, 3],
+            highway: "residential".into(),
+            oneway: Some("yes".into()),
+            junction: None,
+            access: None,
+            motor_vehicle: None,
+            area_yes: false,
+            lanes: Some(1),
+            lanes_forward: None,
+            lanes_backward: None,
+            maxspeed_kmh: Some(30.0),
+            width_m: None,
+            layer: 0,
+            is_bridge: false,
+            is_tunnel: false,
+            has_bus_lane: false,
+            oneway_bus_no: false,
+            has_tram_track: false,
+            name: Some("Cul-de-sac Loop".into()),
+        });
+
+        let (graph, geom, _) = build_road_graph(&raw, &proj, &dem, &bbox, &buffered).unwrap();
+        graph.validate_invariants(&geom).unwrap();
+
+        // Bridge edge must have ~0% grade (interpolated between 200m abutments, NOT 160m valley floor!)
+        let bridge_edges: Vec<usize> = (0..graph.num_edges())
+            .filter(|&e| geom.edge_name(core_types::EdgeId::new(e as u32)) == Some("Valley Bridge"))
+            .collect();
+        assert_eq!(bridge_edges.len(), 2);
+        for e in bridge_edges {
+            assert!(
+                graph.edge_max_grade_pct[e] < 0.5,
+                "bridge grade should be flat, got {}",
+                graph.edge_max_grade_pct[e]
+            );
+        }
+
+        // Closed one-way loop must NOT be dropped AND must have reverse WALK-only edges!
+        let loop_car_edges = (0..graph.num_edges())
+            .filter(|&e| {
+                geom.edge_name(core_types::EdgeId::new(e as u32)) == Some("Cul-de-sac Loop")
+                    && graph.edge_access[e].contains(AccessMask::CAR)
+            })
+            .count();
+        let loop_walk_only_edges = (0..graph.num_edges())
+            .filter(|&e| {
+                geom.edge_name(core_types::EdgeId::new(e as u32)) == Some("Cul-de-sac Loop")
+                    && graph.edge_access[e] == AccessMask::WALK
+            })
+            .count();
+        assert_eq!(loop_car_edges, 2, "closed loop should split into 2 forward car edges");
+        assert_eq!(
+            loop_walk_only_edges, 2,
+            "one-way residential loop must retain reverse WALK-only edges"
+        );
+    }
+
+    #[test]
+    fn contiguous_run_clipping_does_not_fabricate_shortcuts() {
+        let runs = crate::osm_raw::split_contiguous_runs(&[1, 2, 99, 100, 3, 4], |id| id < 50);
+        assert_eq!(runs, vec![vec![1, 2], vec![3, 4]]);
     }
 }

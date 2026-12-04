@@ -75,6 +75,7 @@ pub fn build_grid_city(grid_n: usize, block_m: f32) -> CityWorld {
                     width_m: width,
                     name: Some(format!("Avenue {r}")),
                     pair_id: Some(pid),
+                    sort_key: (pid as i64, 0, 0),
                 });
                 raw_edges.push(RawDirectedEdge {
                     source: v,
@@ -90,6 +91,7 @@ pub fn build_grid_city(grid_n: usize, block_m: f32) -> CityWorld {
                     width_m: width,
                     name: Some(format!("Avenue {r}")),
                     pair_id: Some(pid),
+                    sort_key: (pid as i64, 0, 1),
                 });
             }
             // North edge pair
@@ -121,6 +123,7 @@ pub fn build_grid_city(grid_n: usize, block_m: f32) -> CityWorld {
                     width_m: width,
                     name: Some(format!("Street {c}")),
                     pair_id: Some(pid),
+                    sort_key: (pid as i64, 0, 0),
                 });
                 raw_edges.push(RawDirectedEdge {
                     source: v,
@@ -136,6 +139,7 @@ pub fn build_grid_city(grid_n: usize, block_m: f32) -> CityWorld {
                     width_m: width,
                     name: Some(format!("Street {c}")),
                     pair_id: Some(pid),
+                    sort_key: (pid as i64, 0, 1),
                 });
             }
         }
@@ -180,6 +184,8 @@ pub fn build_grid_city(grid_n: usize, block_m: f32) -> CityWorld {
                 xy: node_xy[idx],
                 road_class: RoadClass::Primary,
                 inflow_weight: 1.0,
+                is_inbound: true,
+                is_outbound: true,
             });
         }
     }

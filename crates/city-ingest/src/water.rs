@@ -2,13 +2,20 @@ use crate::osm_raw::OsmRawData;
 use core_types::{LocalProj, MetersXY, WaterBody, WaterId};
 
 /// Projects OSM water polygons into local ENU meters with precomputed AABBs.
+/// Skips incomplete polygons with missing nodes and orders deterministically by `osm_id`.
 pub fn extract_water_bodies(raw: &OsmRawData, proj: &LocalProj) -> Vec<WaterBody> {
-    let mut out = Vec::with_capacity(raw.water_polys.len());
-    for wp in &raw.water_polys {
+    let mut sorted: Vec<_> = raw.water_polys.iter().collect();
+    sorted.sort_by_key(|wp| wp.osm_id);
+
+    let mut out = Vec::with_capacity(sorted.len());
+    for wp in sorted {
+        if wp.node_ids.iter().any(|id| !raw.nodes.contains_key(id)) {
+            continue;
+        }
         let ring: Vec<MetersXY> = wp
             .node_ids
             .iter()
-            .filter_map(|id| raw.nodes.get(id).map(|&ll| proj.to_local(ll)))
+            .map(|id| proj.to_local(raw.nodes[id]))
             .collect();
         if ring.len() < 3 {
             continue;

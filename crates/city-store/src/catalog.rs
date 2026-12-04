@@ -37,6 +37,7 @@ impl CityCatalog {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(db_path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -93,6 +94,10 @@ impl CityCatalog {
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
+                min_lon = excluded.min_lon,
+                min_lat = excluded.min_lat,
+                max_lon = excluded.max_lon,
+                max_lat = excluded.max_lat,
                 area_km2 = excluded.area_km2,
                 num_nodes = excluded.num_nodes,
                 num_edges = excluded.num_edges,
@@ -146,7 +151,13 @@ impl CityCatalog {
         )?;
         let rows = stmt.query_map([], |row| {
             let id_str: String = row.get(0)?;
-            let id = Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::nil());
+            let id = Uuid::parse_str(&id_str).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
             Ok(CachedCitySummary {
                 id,
                 name: row.get(1)?,

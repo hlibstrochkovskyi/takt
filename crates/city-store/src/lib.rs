@@ -55,11 +55,27 @@ impl CityStore {
         self.root.join("cities").join(format!("{city_id}.city"))
     }
 
+    fn new_generation_bundle_path(&self, city_id: Uuid) -> PathBuf {
+        let gen = Uuid::new_v4().simple();
+        self.root
+            .join("cities")
+            .join(format!("{city_id}.{gen}.city"))
+    }
+
     pub fn save_city(&self, world: &CityWorld) -> Result<CachedCitySummary, StoreError> {
-        let path = self.bundle_path_for(world.meta.id);
-        let size = save_city_bundle(&path, world)?;
         let catalog = self.catalog()?;
-        catalog.upsert_city(world, &path, size)?;
+        let previous_path = catalog.get_bundle_path(world.meta.id).ok();
+        let new_path = self.new_generation_bundle_path(world.meta.id);
+        let size = save_city_bundle(&new_path, world)?;
+        if let Err(err) = catalog.upsert_city(world, &new_path, size) {
+            let _ = fs::remove_file(&new_path);
+            return Err(err);
+        }
+        if let Some(old_path) = previous_path {
+            if old_path != new_path {
+                let _ = fs::remove_file(old_path);
+            }
+        }
         Ok(CachedCitySummary {
             id: world.meta.id,
             name: world.meta.name.clone(),
@@ -76,7 +92,7 @@ impl CityStore {
             format_version: BUNDLE_FORMAT_VERSION,
             source: world.meta.source.clone(),
             created_unix_s: world.meta.created_unix_s,
-            bundle_path: path.to_string_lossy().to_string(),
+            bundle_path: new_path.to_string_lossy().to_string(),
         })
     }
 
@@ -118,7 +134,8 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, city.meta.id);
 
-        let meta_only = load_city_meta(&store.bundle_path_for(city.meta.id)).unwrap();
+        let bundle_path = PathBuf::from(&summary.bundle_path);
+        let meta_only = load_city_meta(&bundle_path).unwrap();
         assert_eq!(meta_only.name, city.meta.name);
 
         let loaded = store.load_city(city.meta.id).unwrap();
@@ -127,7 +144,6 @@ mod tests {
         assert_eq!(loaded.dem.elevations_m, city.dem.elevations_m);
 
         // Corrupt a byte in the payload and verify checksum catches it
-        let bundle_path = store.bundle_path_for(city.meta.id);
         let mut bytes = fs::read(&bundle_path).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 0xFF;

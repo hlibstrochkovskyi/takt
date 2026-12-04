@@ -7,7 +7,7 @@ use crate::progress::CancelFlag;
 use city_store::{fnv1a64, TileCache};
 use core_types::{BBox, LonLat};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 const OVERPASS_MIRRORS: &[&str] = &[
@@ -19,7 +19,19 @@ const OVERPASS_MIRRORS: &[&str] = &[
 #[derive(Debug, Deserialize)]
 struct OverpassResponse {
     #[serde(default)]
+    remark: Option<String>,
+    #[serde(default)]
     elements: Vec<OverpassElement>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OverpassMember {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(rename = "ref")]
+    ref_id: i64,
+    #[serde(default)]
+    role: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -32,7 +44,21 @@ struct OverpassElement {
     #[serde(default)]
     nodes: Vec<i64>,
     #[serde(default)]
+    members: Vec<OverpassMember>,
+    #[serde(default)]
     tags: BTreeMap<String, String>,
+}
+
+fn validate_overpass_json(bytes: &[u8], label: &str) -> Result<OverpassResponse, String> {
+    let resp: OverpassResponse = serde_json::from_slice(bytes)
+        .map_err(|e| format!("invalid JSON ({label}): {e}"))?;
+    if let Some(ref remark) = resp.remark {
+        let lower = remark.to_ascii_lowercase();
+        if lower.contains("error") || lower.contains("timeout") || lower.contains("memory") {
+            return Err(format!("Overpass runtime remark ({label}): {remark}"));
+        }
+    }
+    Ok(resp)
 }
 
 fn query_overpass_cached(
@@ -47,54 +73,61 @@ fn query_overpass_cached(
     }
 
     let key = format!("{label}_{:016x}", fnv1a64(query.as_bytes()));
-    let json_bytes = if let Some(cached) = cache.read_overpass(&key) {
-        tracing::info!("overpass cache hit for {label}");
-        cached
-    } else {
-        let mut last_err = String::new();
-        let mut fetched = None;
-        for &mirror in OVERPASS_MIRRORS {
-            if cancel.is_cancelled() {
-                return Err(IngestError::Cancelled);
+    if let Some(cached) = cache.read_overpass(&key) {
+        match validate_overpass_json(&cached, label) {
+            Ok(parsed) => {
+                tracing::info!("overpass cache hit for {label}");
+                return Ok(parsed);
             }
-            tracing::info!("querying Overpass ({label}) via {mirror}");
-            match client
-                .post(mirror)
-                .form(&[("data", query)])
-                .send()
-            {
-                Ok(resp) if resp.status().is_success() => match resp.bytes() {
-                    Ok(b) if !b.is_empty() => {
-                        let bytes = b.to_vec();
-                        let _ = cache.write_overpass(&key, &bytes);
-                        fetched = Some(bytes);
-                        break;
-                    }
-                    Ok(_) => last_err = format!("{mirror}: empty response"),
-                    Err(e) => last_err = format!("{mirror}: body read failed: {e}"),
-                },
-                Ok(resp) => {
-                    last_err = format!("{mirror}: HTTP {}", resp.status());
-                }
-                Err(e) => {
-                    last_err = format!("{mirror}: {e}");
-                }
+            Err(err) => {
+                tracing::warn!("Evicting poisoned Overpass cache ({label}): {err}");
+                cache.remove_overpass(&key);
             }
-            std::thread::sleep(Duration::from_millis(600));
         }
-        fetched.ok_or_else(|| IngestError::Overpass(last_err))?
-    };
+    }
 
-    serde_json::from_slice(&json_bytes)
-        .map_err(|e| IngestError::Overpass(format!("failed to parse Overpass JSON ({label}): {e}")))
+    let mut last_err = String::new();
+    for &mirror in OVERPASS_MIRRORS {
+        if cancel.is_cancelled() {
+            return Err(IngestError::Cancelled);
+        }
+        tracing::info!("querying Overpass ({label}) via {mirror}");
+        match client.post(mirror).form(&[("data", query)]).send() {
+            Ok(resp) if resp.status().is_success() => match resp.bytes() {
+                Ok(b) if !b.is_empty() => match validate_overpass_json(&b, label) {
+                    Ok(parsed) => {
+                        let _ = cache.write_overpass(&key, &b);
+                        return Ok(parsed);
+                    }
+                    Err(err) => {
+                        last_err = format!("{mirror}: {err}");
+                    }
+                },
+                Ok(_) => last_err = format!("{mirror}: empty response"),
+                Err(e) => last_err = format!("{mirror}: body read failed: {e}"),
+            },
+            Ok(resp) => {
+                last_err = format!("{mirror}: HTTP {}", resp.status());
+            }
+            Err(e) => {
+                last_err = format!("{mirror}: {e}");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(800));
+    }
+
+    Err(IngestError::Overpass(last_err))
 }
 
 fn format_bbox(b: &BBox) -> String {
-    format!("{:.6},{:.6},{:.6},{:.6}", b.min_lat, b.min_lon, b.max_lat, b.max_lon)
+    format!(
+        "{:.6},{:.6},{:.6},{:.6}",
+        b.min_lat, b.min_lon, b.max_lat, b.max_lon
+    )
 }
 
-/// Fetches OSM roads, traffic signals, water bodies, landuse, POIs, and buildings
-/// in layered queries with disk caching and mirror fallback.
+/// Fetches OSM roads, traffic signals, water ways/relations, landuse, POIs, and buildings
+/// with strict JSON+remark validation before caching, deduplication, and mirror fallback.
 pub fn fetch_overpass(
     buffered_bbox: &BBox,
     cache: &TileCache,
@@ -102,55 +135,96 @@ pub fn fetch_overpass(
     include_buildings: bool,
 ) -> Result<OsmRawData, IngestError> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(90))
+        .timeout(Duration::from_secs(120))
         .user_agent("urban-sim/0.1 (open urban mobility simulator)")
         .build()
         .map_err(|e| IngestError::Network(e.to_string()))?;
 
     let bb = format_bbox(buffered_bbox);
 
-    // Layer 1: Roads, traffic signals, water, landuse, and POIs
     let infra_query = format!(
-        "[out:json][timeout:60];(\
+        "[out:json][timeout:90][maxsize:268435456];(\
             way[\"highway\"]({bb});\
             node[\"highway\"=\"traffic_signals\"]({bb});\
             way[\"natural\"=\"water\"]({bb});\
+            relation[\"natural\"=\"water\"]({bb});\
             way[\"waterway\"=\"riverbank\"]({bb});\
             way[\"landuse\"]({bb});\
-            node[\"amenity\"]({bb});\
+            node[\"amenity\"~\"university|college|school|kindergarten|hospital|clinic|bus_station|ferry_terminal|marketplace|theatre|cinema|townhall\"]({bb});\
             node[\"railway\"~\"station|halt|subway_entrance\"]({bb});\
+            node[\"aeroway\"~\"terminal|aerodrome\"]({bb});\
+            node[\"leisure\"~\"stadium|sports_centre|park\"]({bb});\
             node[\"shop\"~\"mall|department_store|supermarket\"]({bb});\
             node[\"office\"]({bb});\
         );(._;>;);out body;"
     );
 
     let mut raw = OsmRawData::default();
-    let infra = query_overpass_cached(&client, cache, cancel, &infra_query, "infra")?;
-    ingest_overpass_elements(&mut raw, infra.elements);
+    let mut seen_poi_nodes: BTreeSet<i64> = BTreeSet::new();
+    let mut seen_road_ways: BTreeSet<i64> = BTreeSet::new();
+    let mut seen_building_ways: BTreeSet<i64> = BTreeSet::new();
+    let mut seen_water_ways: BTreeSet<i64> = BTreeSet::new();
+    let mut seen_landuse_ways: BTreeSet<i64> = BTreeSet::new();
+    let mut all_way_nodes: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    let mut water_relations: Vec<(i64, bool, Vec<i64>)> = Vec::new();
 
-    // Layer 2: Buildings (fetched separately so large zones don't timeout road queries)
+    let infra = query_overpass_cached(&client, cache, cancel, &infra_query, "infra")?;
+    ingest_elements(
+        &mut raw,
+        infra.elements,
+        &mut seen_poi_nodes,
+        &mut seen_road_ways,
+        &mut seen_building_ways,
+        &mut seen_water_ways,
+        &mut seen_landuse_ways,
+        &mut all_way_nodes,
+        &mut water_relations,
+    );
+
+    // Assemble multipolygon water relation outer rings (captures major rivers like Vltava/Thames)
+    assemble_water_relations(&mut raw, &all_way_nodes, water_relations);
+
     if include_buildings {
         if cancel.is_cancelled() {
             return Err(IngestError::Cancelled);
         }
+        // Polite delay between sequential Overpass queries to avoid burst 429 rate-limits
+        std::thread::sleep(Duration::from_millis(1200));
         let bldg_query = format!(
-            "[out:json][timeout:60];(\
+            "[out:json][timeout:90][maxsize:268435456];(\
                 way[\"building\"]({bb});\
             );(._;>;);out body;"
         );
-        match query_overpass_cached(&client, cache, cancel, &bldg_query, "buildings") {
-            Ok(resp) => ingest_overpass_elements(&mut raw, resp.elements),
-            Err(IngestError::Cancelled) => return Err(IngestError::Cancelled),
-            Err(err) => {
-                tracing::warn!("Building Overpass layer failed ({err}); continuing with roads/POIs only");
-            }
-        }
+        let resp = query_overpass_cached(&client, cache, cancel, &bldg_query, "buildings")?;
+        let mut unused_rels = Vec::new();
+        ingest_elements(
+            &mut raw,
+            resp.elements,
+            &mut seen_poi_nodes,
+            &mut seen_road_ways,
+            &mut seen_building_ways,
+            &mut seen_water_ways,
+            &mut seen_landuse_ways,
+            &mut all_way_nodes,
+            &mut unused_rels,
+        );
     }
 
     Ok(raw)
 }
 
-fn ingest_overpass_elements(raw: &mut OsmRawData, elements: Vec<OverpassElement>) {
+#[allow(clippy::too_many_arguments)]
+fn ingest_elements(
+    raw: &mut OsmRawData,
+    elements: Vec<OverpassElement>,
+    seen_poi_nodes: &mut BTreeSet<i64>,
+    seen_road_ways: &mut BTreeSet<i64>,
+    seen_building_ways: &mut BTreeSet<i64>,
+    seen_water_ways: &mut BTreeSet<i64>,
+    seen_landuse_ways: &mut BTreeSet<i64>,
+    all_way_nodes: &mut BTreeMap<i64, Vec<i64>>,
+    water_relations: &mut Vec<(i64, bool, Vec<i64>)>,
+) {
     for el in elements {
         match el.kind.as_str() {
             "node" => {
@@ -160,20 +234,24 @@ fn ingest_overpass_elements(raw: &mut OsmRawData, elements: Vec<OverpassElement>
                     if el.tags.get("highway").map(String::as_str) == Some("traffic_signals") {
                         raw.signal_nodes.insert(el.id);
                     }
-                    if let Some((kind, weight)) = classify_poi_tags(
-                        el.tags.get("amenity").map(String::as_str),
-                        el.tags.get("shop").map(String::as_str),
-                        el.tags.get("office").map(String::as_str),
-                        el.tags.get("railway").map(String::as_str),
-                        el.tags.get("aeroway").map(String::as_str),
-                        el.tags.get("leisure").map(String::as_str),
-                    ) {
-                        raw.pois.push(OsmPoi {
-                            coord,
-                            kind,
-                            weight,
-                            name: el.tags.get("name").cloned(),
-                        });
+                    if !seen_poi_nodes.contains(&el.id) {
+                        if let Some((kind, weight)) = classify_poi_tags(
+                            el.tags.get("amenity").map(String::as_str),
+                            el.tags.get("shop").map(String::as_str),
+                            el.tags.get("office").map(String::as_str),
+                            el.tags.get("railway").map(String::as_str),
+                            el.tags.get("aeroway").map(String::as_str),
+                            el.tags.get("leisure").map(String::as_str),
+                        ) {
+                            seen_poi_nodes.insert(el.id);
+                            raw.pois.push(OsmPoi {
+                                osm_id: el.id,
+                                coord,
+                                kind,
+                                weight,
+                                name: el.tags.get("name").cloned(),
+                            });
+                        }
                     }
                 }
             }
@@ -181,12 +259,27 @@ fn ingest_overpass_elements(raw: &mut OsmRawData, elements: Vec<OverpassElement>
                 if el.nodes.len() < 2 {
                     continue;
                 }
+                all_way_nodes.entry(el.id).or_insert_with(|| el.nodes.clone());
+
                 if let Some(hw) = el.tags.get("highway") {
+                    if !seen_road_ways.insert(el.id) {
+                        continue;
+                    }
                     let lanes = el
                         .tags
                         .get("lanes")
                         .and_then(|s| s.parse::<u8>().ok())
                         .filter(|&v| v > 0 && v <= 16);
+                    let lanes_forward = el
+                        .tags
+                        .get("lanes:forward")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .filter(|&v| v > 0 && v <= 12);
+                    let lanes_backward = el
+                        .tags
+                        .get("lanes:backward")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .filter(|&v| v > 0 && v <= 12);
                     let maxspeed_kmh = el.tags.get("maxspeed").and_then(|s| parse_maxspeed_kmh(s));
                     let width_m = el.tags.get("width").and_then(|s| parse_meters(s));
                     let layer = el
@@ -208,27 +301,37 @@ fn ingest_overpass_elements(raw: &mut OsmRawData, elements: Vec<OverpassElement>
                         || el.tags.contains_key("bus:lanes:forward")
                         || el.tags.contains_key("bus:lanes:backward")
                         || el.tags.get("psv").map(String::as_str) == Some("designated");
+                    let oneway_bus_no = el.tags.get("oneway:bus").map(String::as_str) == Some("no")
+                        || el.tags.get("oneway:psv").map(String::as_str) == Some("no");
                     let has_tram_track =
                         el.tags.get("embedded_rails").map(String::as_str) == Some("tram");
+                    let area_yes = el.tags.get("area").map(String::as_str) == Some("yes");
 
                     raw.road_ways.push(OsmRoadWay {
                         osm_id: el.id,
+                        run_idx: 0,
                         node_ids: el.nodes,
                         highway: hw.clone(),
                         oneway: el.tags.get("oneway").cloned(),
                         junction: el.tags.get("junction").cloned(),
+                        access: el.tags.get("access").cloned(),
+                        motor_vehicle: el.tags.get("motor_vehicle").cloned(),
+                        area_yes,
                         lanes,
+                        lanes_forward,
+                        lanes_backward,
                         maxspeed_kmh,
                         width_m,
                         layer,
                         is_bridge,
                         is_tunnel,
                         has_bus_lane,
+                        oneway_bus_no,
                         has_tram_track,
                         name: el.tags.get("name").cloned(),
                     });
                 } else if let Some(bldg) = el.tags.get("building") {
-                    if bldg != "no" && el.nodes.len() >= 3 {
+                    if bldg != "no" && el.nodes.len() >= 3 && seen_building_ways.insert(el.id) {
                         let levels = el
                             .tags
                             .get("building:levels")
@@ -242,6 +345,7 @@ fn ingest_overpass_elements(raw: &mut OsmRawData, elements: Vec<OverpassElement>
                             amenity: el.tags.get("amenity").cloned(),
                             office: el.tags.get("office").cloned(),
                             shop: el.tags.get("shop").cloned(),
+                            name: el.tags.get("name").cloned(),
                             levels,
                             height_m,
                         });
@@ -249,25 +353,82 @@ fn ingest_overpass_elements(raw: &mut OsmRawData, elements: Vec<OverpassElement>
                 } else if el.tags.get("natural").map(String::as_str) == Some("water")
                     || el.tags.get("waterway").map(String::as_str) == Some("riverbank")
                 {
-                    if el.nodes.len() >= 3 {
+                    if el.nodes.len() >= 3 && seen_water_ways.insert(el.id) {
                         let is_river =
                             el.tags.get("waterway").map(String::as_str) == Some("riverbank")
                                 || el.tags.get("water").map(String::as_str) == Some("river");
                         raw.water_polys.push(OsmWaterPoly {
+                            osm_id: el.id,
                             node_ids: el.nodes,
                             is_river,
                         });
                     }
                 } else if let Some(lu) = el.tags.get("landuse") {
-                    if el.nodes.len() >= 3 {
+                    if el.nodes.len() >= 3 && seen_landuse_ways.insert(el.id) {
                         raw.landuse_polys.push(OsmLandusePoly {
+                            osm_id: el.id,
                             node_ids: el.nodes,
                             landuse: lu.clone(),
                         });
                     }
                 }
             }
+            "relation" => {
+                if el.tags.get("natural").map(String::as_str) == Some("water") {
+                    let is_river = el.tags.get("water").map(String::as_str) == Some("river")
+                        || el.tags.get("water").map(String::as_str) == Some("canal");
+                    let outer_way_ids: Vec<i64> = el
+                        .members
+                        .iter()
+                        .filter(|m| m.kind == "way" && (m.role == "outer" || m.role.is_empty()))
+                        .map(|m| m.ref_id)
+                        .collect();
+                    if !outer_way_ids.is_empty() {
+                        water_relations.push((el.id, is_river, outer_way_ids));
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+}
+
+/// Chains outer member ways of OSM water multipolygon relations into closed rings.
+pub(crate) fn assemble_water_relations(
+    raw: &mut OsmRawData,
+    all_way_nodes: &BTreeMap<i64, Vec<i64>>,
+    relations: Vec<(i64, bool, Vec<i64>)>,
+) {
+    for (rel_id, is_river, way_ids) in relations {
+        let mut segments: Vec<Vec<i64>> = way_ids
+            .iter()
+            .filter_map(|wid| all_way_nodes.get(wid).cloned())
+            .filter(|v| v.len() >= 2)
+            .collect();
+
+        while let Some(mut ring) = segments.pop() {
+            loop {
+                let Some(&end_node) = ring.last() else { break };
+                if ring.len() >= 4 && ring.first() == Some(&end_node) {
+                    break;
+                }
+                let next_pos = segments.iter().position(|seg| {
+                    seg.first() == Some(&end_node) || seg.last() == Some(&end_node)
+                });
+                let Some(idx) = next_pos else { break };
+                let mut seg = segments.swap_remove(idx);
+                if seg.last() == Some(&end_node) {
+                    seg.reverse();
+                }
+                ring.extend_from_slice(&seg[1..]);
+            }
+            if ring.len() >= 3 {
+                raw.water_polys.push(OsmWaterPoly {
+                    osm_id: -rel_id,
+                    node_ids: ring,
+                    is_river,
+                });
+            }
         }
     }
 }

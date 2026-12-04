@@ -264,10 +264,26 @@ impl RoadGraph {
                 n + 1
             )));
         }
+        if self.node_offsets[0] != 0 {
+            return Err(CoreError::GraphInvariant(format!(
+                "node_offsets[0] must be 0, got {}",
+                self.node_offsets[0]
+            )));
+        }
         if self.node_elev_m.len() != n || self.node_flags.len() != n {
             return Err(CoreError::GraphInvariant(
                 "node attribute arrays length mismatch".into(),
             ));
+        }
+        for i in 0..n {
+            if !self.node_xy[i].x.is_finite()
+                || !self.node_xy[i].y.is_finite()
+                || !self.node_elev_m[i].is_finite()
+            {
+                return Err(CoreError::GraphInvariant(format!(
+                    "node {i} has non-finite coordinates or elevation"
+                )));
+            }
         }
         if *self.node_offsets.last().unwrap_or(&0) as usize != m {
             return Err(CoreError::GraphInvariant(format!(
@@ -300,6 +316,12 @@ impl RoadGraph {
             return Err(CoreError::GraphInvariant(
                 "EdgeGeometry offsets/names length mismatch".into(),
             ));
+        }
+        if geom.point_offsets[0] != 0 {
+            return Err(CoreError::GraphInvariant(format!(
+                "point_offsets[0] must be 0, got {}",
+                geom.point_offsets[0]
+            )));
         }
         if geom.points_xy.len() != geom.points_elev_m.len() {
             return Err(CoreError::GraphInvariant(
@@ -342,15 +364,19 @@ impl RoadGraph {
                 }
                 let twin = self.edge_twins[e];
                 if twin.is_valid() {
-                    if twin.as_usize() >= m {
+                    let ti = twin.as_usize();
+                    if ti >= m {
                         return Err(CoreError::GraphInvariant(format!(
                             "edge {e} twin {} out of bounds",
                             twin.0
                         )));
                     }
-                    if self.edge_twins[twin.as_usize()] != EdgeId::new(e as u32) {
+                    if self.edge_twins[ti] != EdgeId::new(e as u32)
+                        || self.edge_sources[ti] != self.edge_targets[e]
+                        || self.edge_targets[ti] != self.edge_sources[e]
+                    {
                         return Err(CoreError::GraphInvariant(format!(
-                            "asymmetric twin pair ({e}, {})",
+                            "asymmetric or mismatched twin pair ({e}, {})",
                             twin.0
                         )));
                     }
@@ -358,7 +384,7 @@ impl RoadGraph {
             }
         }
 
-        // Verify geometry slice bounds
+        // Verify geometry slice bounds and name indices
         for e in 0..m {
             let p0 = geom.point_offsets[e] as usize;
             let p1 = geom.point_offsets[e + 1] as usize;
@@ -367,6 +393,27 @@ impl RoadGraph {
                     "edge {e} geometry must have >= 2 points (got {}..{})",
                     p0, p1
                 )));
+            }
+            let nidx = geom.edge_name_idx[e];
+            if nidx != u32::MAX && (nidx as usize) >= geom.name_table.len() {
+                return Err(CoreError::GraphInvariant(format!(
+                    "edge {e} name_idx {nidx} out of bounds ({})",
+                    geom.name_table.len()
+                )));
+            }
+        }
+
+        // Verify turn_restrictions are sorted and reference valid edges
+        for (i, tr) in self.turn_restrictions.iter().enumerate() {
+            if tr.from_edge.as_usize() >= m || tr.to_edge.as_usize() >= m {
+                return Err(CoreError::GraphInvariant(format!(
+                    "turn restriction {i} references out-of-bounds edge"
+                )));
+            }
+            if i > 0 && self.turn_restrictions[i - 1] > *tr {
+                return Err(CoreError::GraphInvariant(
+                    "turn_restrictions must be sorted".into(),
+                ));
             }
         }
 
@@ -433,6 +480,38 @@ pub struct RawDirectedEdge {
     pub name: Option<String>,
     /// Optional pairing key used during CSR build to link opposite twin edges.
     pub pair_id: Option<u64>,
+    /// Canonical tie-breaker `(source_way_id, segment_ordinal, direction)` for deterministic EdgeIds.
+    pub sort_key: (i64, u32, u8),
+}
+
+/// Direction-independent smoothed maximum absolute segment grade in percent.
+/// Computes the max grade over >=10m windows scanning both forward and backward so
+/// opposite directions of the same physical street always agree.
+fn compute_symmetric_max_grade(pts: &[MetersXY], elevs: &[f32], avg_grade: f32) -> f32 {
+    let scan = |rev: bool| -> f32 {
+        let mut best = avg_grade.abs();
+        let n = pts.len();
+        let mut accum_len = 0.0f32;
+        let idx = |k: usize| if rev { n - 1 - k } else { k };
+        let mut seg_start_elev = elevs[idx(0)];
+        for k in 1..n {
+            let prev = idx(k - 1);
+            let curr = idx(k);
+            accum_len += pts[prev].distance_to(pts[curr]);
+            if accum_len >= 10.0 || k == n - 1 {
+                if accum_len >= 1.0 {
+                    let g = ((elevs[curr] - seg_start_elev) / accum_len * 100.0).abs();
+                    if g > best {
+                        best = g;
+                    }
+                }
+                accum_len = 0.0;
+                seg_start_elev = elevs[curr];
+            }
+        }
+        best
+    };
+    scan(false).max(scan(true))
 }
 
 /// Builds a validated Hot/Cold CSR `RoadGraph` and `EdgeGeometry` from nodes and raw edges.
@@ -444,18 +523,24 @@ pub fn build_csr_graph(
     mut raw_edges: Vec<RawDirectedEdge>,
 ) -> Result<(RoadGraph, EdgeGeometry), CoreError> {
     let num_nodes = node_xy.len();
+    if num_nodes > u32::MAX as usize - 1 || raw_edges.len() > u32::MAX as usize - 1 {
+        return Err(CoreError::GraphInvariant(
+            "graph exceeds u32 index capacity".into(),
+        ));
+    }
     if node_elev_m.len() != num_nodes || node_flags.len() != num_nodes {
         return Err(CoreError::GraphInvariant(
             "node arrays length mismatch in build_csr_graph".into(),
         ));
     }
 
-    // Deterministic sort by (source, target, road_class, pair_id)
+    // Deterministic sort by (source, target, road_class, canonical sort_key, pair_id)
     raw_edges.sort_by(|a, b| {
         a.source
             .cmp(&b.source)
             .then_with(|| a.target.cmp(&b.target))
             .then_with(|| a.road_class.cmp(&b.road_class))
+            .then_with(|| a.sort_key.cmp(&b.sort_key))
             .then_with(|| a.pair_id.cmp(&b.pair_id))
     });
 
@@ -467,10 +552,14 @@ pub fn build_csr_graph(
                 "raw edge references out-of-bounds node".into(),
             ));
         }
-        node_offsets[e.source.as_usize() + 1] += 1;
+        node_offsets[e.source.as_usize() + 1] = node_offsets[e.source.as_usize() + 1]
+            .checked_add(1)
+            .ok_or_else(|| CoreError::GraphInvariant("node_offsets overflow".into()))?;
     }
     for i in 1..=num_nodes {
-        node_offsets[i] += node_offsets[i - 1];
+        node_offsets[i] = node_offsets[i]
+            .checked_add(node_offsets[i - 1])
+            .ok_or_else(|| CoreError::GraphInvariant("node_offsets prefix sum overflow".into()))?;
     }
 
     let mut edge_sources = Vec::with_capacity(num_edges);
@@ -500,44 +589,28 @@ pub fn build_csr_graph(
 
     for (idx, e) in raw_edges.into_iter().enumerate() {
         let edge_id = EdgeId::new(idx as u32);
-        let pts = if e.points_xy.len() >= 2 {
-            e.points_xy
+        let (pts, elevs) = if e.points_xy.is_empty() && e.points_elev_m.is_empty() {
+            (
+                vec![node_xy[e.source.as_usize()], node_xy[e.target.as_usize()]],
+                vec![
+                    node_elev_m[e.source.as_usize()],
+                    node_elev_m[e.target.as_usize()],
+                ],
+            )
+        } else if e.points_xy.len() < 2 || e.points_xy.len() != e.points_elev_m.len() {
+            return Err(CoreError::GraphInvariant(format!(
+                "edge {idx} mismatched polyline points ({}) vs elevations ({})",
+                e.points_xy.len(),
+                e.points_elev_m.len()
+            )));
         } else {
-            vec![node_xy[e.source.as_usize()], node_xy[e.target.as_usize()]]
-        };
-        let elevs = if e.points_elev_m.len() == pts.len() {
-            e.points_elev_m
-        } else {
-            vec![
-                node_elev_m[e.source.as_usize()],
-                node_elev_m[e.target.as_usize()],
-            ]
+            (e.points_xy, e.points_elev_m)
         };
 
         let len = polyline_length(&pts).max(0.5);
         let dz = elevs[elevs.len() - 1] - elevs[0];
-        let avg_grade = (dz / len) * 100.0;
-
-        // Compute maximum absolute segment grade (smoothed over >= 10m chunks to suppress DEM noise)
-        let mut max_grade = avg_grade.abs();
-        let mut accum_len = 0.0f32;
-        let mut seg_start_elev = elevs[0];
-        for i in 1..pts.len() {
-            accum_len += pts[i - 1].distance_to(pts[i]);
-            if accum_len >= 10.0 || i == pts.len() - 1 {
-                if accum_len >= 1.0 {
-                    let g = ((elevs[i] - seg_start_elev) / accum_len * 100.0).abs();
-                    if g > max_grade {
-                        max_grade = g;
-                    }
-                }
-                accum_len = 0.0;
-                seg_start_elev = elevs[i];
-            }
-        }
-        // Clamp extreme single-sample artifacts
-        let avg_grade = avg_grade.clamp(-35.0, 35.0);
-        let max_grade = max_grade.clamp(0.0, 35.0);
+        let avg_grade = ((dz / len) * 100.0).clamp(-35.0, 35.0);
+        let max_grade = compute_symmetric_max_grade(&pts, &elevs, avg_grade).clamp(0.0, 35.0);
 
         if let Some(pid) = e.pair_id {
             if let Some(other_id) = pair_map.remove(&pid) {
@@ -550,11 +623,6 @@ pub fn build_csr_graph(
             } else {
                 pair_map.insert(pid, edge_id);
             }
-        }
-
-        let mut flags = e.flags;
-        if node_flags[e.target.as_usize()].contains(NodeFlags::SIGNALIZED) {
-            flags.insert(EdgeFlags::SIGNALIZED_END);
         }
 
         let name_idx = match e.name {
@@ -571,7 +639,9 @@ pub fn build_csr_graph(
             _ => u32::MAX,
         };
 
-        point_offsets.push(points_xy.len() as u32);
+        let pt_off = u32::try_from(points_xy.len())
+            .map_err(|_| CoreError::GraphInvariant("points_xy exceeds u32 index capacity".into()))?;
+        point_offsets.push(pt_off);
         points_xy.extend_from_slice(&pts);
         points_elev_m.extend_from_slice(&elevs);
         edge_name_idx.push(name_idx);
@@ -586,18 +656,25 @@ pub fn build_csr_graph(
         edge_road_class.push(e.road_class);
         edge_access.push(e.access);
         edge_osm_layer.push(e.osm_layer);
-        edge_flags.push(flags);
+        edge_flags.push(e.flags);
         edge_width_m.push(e.width_m.max(1.0));
     }
-    point_offsets.push(points_xy.len() as u32);
+    let final_pt_off = u32::try_from(points_xy.len())
+        .map_err(|_| CoreError::GraphInvariant("points_xy exceeds u32 index capacity".into()))?;
+    point_offsets.push(final_pt_off);
 
-    // Compute intersection green-time ratios for signalized and major junctions
+    // Compute intersection green-time ratios: decide signalization per intersection node FIRST,
+    // then apply green split consistently to ALL incoming car approaches of that junction.
     let mut incoming_car_weight = vec![0.0f32; num_nodes];
     let mut incoming_car_count = vec![0u16; num_nodes];
+    let mut has_major_incoming = vec![false; num_nodes];
     for e in 0..num_edges {
         if edge_access[e].contains(AccessMask::CAR) {
             let t = edge_targets[e].as_usize();
             incoming_car_count[t] = incoming_car_count[t].saturating_add(1);
+            if edge_road_class[e].is_major() {
+                has_major_incoming[t] = true;
+            }
             let w = match edge_road_class[e] {
                 RoadClass::Motorway | RoadClass::Trunk => 3.0,
                 RoadClass::Primary => 2.5,
@@ -609,14 +686,20 @@ pub fn build_csr_graph(
         }
     }
 
+    let node_is_signalized_junction: Vec<bool> = (0..num_nodes)
+        .map(|u| {
+            incoming_car_count[u] >= 3
+                && (node_flags[u].contains(NodeFlags::SIGNALIZED)
+                    || (incoming_car_count[u] >= 4 && has_major_incoming[u]))
+        })
+        .collect();
+
     for e in 0..num_edges {
         if !edge_access[e].contains(AccessMask::CAR) {
             continue;
         }
         let t = edge_targets[e].as_usize();
-        let is_signal = node_flags[t].contains(NodeFlags::SIGNALIZED)
-            || (incoming_car_count[t] >= 4 && edge_road_class[e].is_major());
-        if is_signal && incoming_car_count[t] >= 3 {
+        if node_is_signalized_junction[t] {
             let w = match edge_road_class[e] {
                 RoadClass::Motorway | RoadClass::Trunk => 3.0,
                 RoadClass::Primary => 2.5,
@@ -624,9 +707,8 @@ pub fn build_csr_graph(
                 RoadClass::Tertiary => 1.4,
                 _ => 1.0,
             };
-            // Reserve ~12% all-red/clearance phase loss across phases; two opposite approaches share green
             let raw_share = (2.0 * w / incoming_car_weight[t].max(w)) * 0.88;
-            edge_green_ratio[e] = raw_share.clamp(0.20, 0.72);
+            edge_green_ratio[e] = raw_share.clamp(0.18, 0.72);
             edge_flags[e].insert(EdgeFlags::SIGNALIZED_END);
         }
     }

@@ -17,17 +17,24 @@ pub struct OsmRawData {
 #[derive(Debug, Clone)]
 pub struct OsmRoadWay {
     pub osm_id: i64,
+    pub run_idx: u16,
     pub node_ids: Vec<i64>,
     pub highway: String,
     pub oneway: Option<String>,
     pub junction: Option<String>,
+    pub access: Option<String>,
+    pub motor_vehicle: Option<String>,
+    pub area_yes: bool,
     pub lanes: Option<u8>,
+    pub lanes_forward: Option<u8>,
+    pub lanes_backward: Option<u8>,
     pub maxspeed_kmh: Option<f32>,
     pub width_m: Option<f32>,
     pub layer: i8,
     pub is_bridge: bool,
     pub is_tunnel: bool,
     pub has_bus_lane: bool,
+    pub oneway_bus_no: bool,
     pub has_tram_track: bool,
     pub name: Option<String>,
 }
@@ -40,35 +47,68 @@ pub struct OsmBuildingWay {
     pub amenity: Option<String>,
     pub office: Option<String>,
     pub shop: Option<String>,
+    pub name: Option<String>,
     pub levels: Option<f32>,
     pub height_m: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
 pub struct OsmLandusePoly {
+    pub osm_id: i64,
     pub node_ids: Vec<i64>,
     pub landuse: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct OsmWaterPoly {
+    pub osm_id: i64,
     pub node_ids: Vec<i64>,
     pub is_river: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct OsmPoi {
+    pub osm_id: i64,
     pub coord: LonLat,
     pub kind: PoiKind,
     pub weight: f32,
     pub name: Option<String>,
 }
 
-/// Parses OSM `maxspeed` strings (e.g. `"50"`, `"30 mph"`, `"RU:urban"`).
+/// Splits a sequence of node IDs into maximal contiguous runs whose nodes satisfy `pred`.
+/// Prevents clipping from bridging gaps (`inside -> outside -> inside`) with fabricated straight edges.
+pub fn split_contiguous_runs<F: Fn(i64) -> bool>(node_ids: &[i64], pred: F) -> Vec<Vec<i64>> {
+    let mut runs = Vec::new();
+    let mut current: Vec<i64> = Vec::new();
+    for &nid in node_ids {
+        if pred(nid) {
+            current.push(nid);
+        } else if current.len() >= 2 {
+            runs.push(std::mem::take(&mut current));
+        } else {
+            current.clear();
+        }
+    }
+    if current.len() >= 2 {
+        runs.push(current);
+    }
+    runs
+}
+
+/// Parses OSM `maxspeed` strings (e.g. `"50"`, `"30 mph"`, `"RU:urban"`, `"DE:zone30"`).
 pub fn parse_maxspeed_kmh(raw: &str) -> Option<f32> {
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() || s == "none" || s == "signals" || s == "variable" {
         return None;
+    }
+    if s.contains("zone30") || s.contains("zone:30") {
+        return Some(30.0);
+    }
+    if s.contains("zone20") || s.contains("zone:20") {
+        return Some(20.0);
+    }
+    if s.contains("living_street") {
+        return Some(15.0);
     }
     if s.contains("urban") {
         return Some(50.0);
@@ -82,7 +122,8 @@ pub fn parse_maxspeed_kmh(raw: &str) -> Option<f32> {
     let is_mph = s.contains("mph");
     let num_str: String = s
         .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+        .map(|c| if c == ',' { '.' } else { c })
         .collect();
     let val: f32 = num_str.parse().ok()?;
     if val <= 0.0 || val > 250.0 {
@@ -91,14 +132,19 @@ pub fn parse_maxspeed_kmh(raw: &str) -> Option<f32> {
     Some(if is_mph { val * 1.60934 } else { val })
 }
 
-/// Parses OSM numeric lengths/heights (e.g. `"12"`, `"12.5 m"`).
+/// Parses OSM numeric lengths/heights (e.g. `"12"`, `"12.5 m"`, `"3,5"`, `"12 ft"`).
 pub fn parse_meters(raw: &str) -> Option<f32> {
     let s = raw.trim().to_ascii_lowercase();
+    let is_feet = s.contains("ft") || s.contains('\'');
     let num_str: String = s
         .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+        .map(|c| if c == ',' { '.' } else { c })
         .collect();
-    let val: f32 = num_str.parse().ok()?;
+    let mut val: f32 = num_str.parse().ok()?;
+    if is_feet {
+        val *= 0.3048;
+    }
     if val > 0.0 && val < 1000.0 {
         Some(val)
     } else {

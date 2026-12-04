@@ -83,6 +83,6 @@ impl ScenarioId {
 
 impl Default for ScenarioId {
     fn default() -> Self {
-        Self::new()
+        Self(Uuid::nil())
     }
 }

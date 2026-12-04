@@ -209,6 +209,8 @@ pub struct GatewayPortal {
     pub xy: MetersXY,
     pub road_class: RoadClass,
     pub inflow_weight: f32,
+    pub is_inbound: bool,
+    pub is_outbound: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -243,11 +245,52 @@ pub struct CityWorld {
     pub gateways: Vec<GatewayPortal>,
 }
 
+impl DemGrid {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.cols < 2
+            || self.rows < 2
+            || !self.cell_size_m.is_finite()
+            || self.cell_size_m <= 0.0
+            || !self.origin_x.is_finite()
+            || !self.origin_y.is_finite()
+        {
+            return Err(CoreError::DemInvariant(format!(
+                "invalid DemGrid dimensions or origin: {}x{}, cell={}",
+                self.cols, self.rows, self.cell_size_m
+            )));
+        }
+        let expected = (self.cols as usize)
+            .checked_mul(self.rows as usize)
+            .ok_or_else(|| CoreError::DemInvariant("DemGrid dimensions overflow".into()))?;
+        if self.elevations_m.len() != expected {
+            return Err(CoreError::DemInvariant(format!(
+                "DemGrid data len {} != {}x{} ({expected})",
+                self.elevations_m.len(),
+                self.cols,
+                self.rows
+            )));
+        }
+        if !self.elevations_m.iter().all(|z| z.is_finite()) {
+            return Err(CoreError::DemInvariant(
+                "DemGrid contains non-finite elevation sample".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl CityWorld {
     pub fn validate(&self) -> Result<(), CoreError> {
         self.graph.validate_invariants(&self.geometry)?;
-        if self.dem.cols < 2 || self.dem.rows < 2 {
-            return Err(CoreError::DemInvariant("DEM grid too small".into()));
+        self.dem.validate()?;
+        let n = self.graph.num_nodes();
+        for gw in &self.gateways {
+            if gw.node.as_usize() >= n {
+                return Err(CoreError::GraphInvariant(format!(
+                    "gateway {} references out-of-bounds node {}",
+                    gw.id.0, gw.node.0
+                )));
+            }
         }
         Ok(())
     }
