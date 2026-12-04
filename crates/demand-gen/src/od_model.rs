@@ -296,11 +296,30 @@ pub fn synthesize_trips(
 
     let scale = agent_scale.max(1);
     let num_agents = (target_population / (scale as u32)).max(100);
-    let ext_share = if inbound_gws.is_empty() {
+    // Only generate external commuters when BOTH inbound and outbound gateways exist;
+    // pair each inbound gateway with its nearest outbound gateway (same corridor!).
+    let ext_share = if inbound_gws.is_empty() || outbound_gws.is_empty() {
         0.0
     } else {
         external_commuter_share.clamp(0.0, 0.45)
     };
+    let in_to_nearest_out: Vec<usize> = inbound_gws
+        .iter()
+        .map(|&(in_node, _)| {
+            let xy = world.graph.node_xy[in_node.as_usize()];
+            outbound_gws
+                .iter()
+                .enumerate()
+                .min_by(|(_, (a, _)), (_, (b, _))| {
+                    let da = xy.distance_sq(world.graph.node_xy[a.as_usize()]);
+                    let db = xy.distance_sq(world.graph.node_xy[b.as_usize()]);
+                    da.total_cmp(&db)
+                })
+                .map(|(idx, _)| idx)
+                .unwrap_or(0)
+        })
+        .collect();
+    let _ = out_gw_cdf;
     let num_ext_agents = ((num_agents as f32) * ext_share) as u32;
     let num_res_agents = num_agents.saturating_sub(num_ext_agents);
 
@@ -335,6 +354,10 @@ pub fn synthesize_trips(
                             // Morning peak: N(08:05, 42 min) clamped to 05:30..10:30
                             let dep_am = (8.08 * 3600.0 + rng.next_normal_f32() * 2520.0)
                                 .clamp(5.5 * 3600.0, 10.5 * 3600.0) as u32;
+                            // Evening peak: ~9h after AM departure + N(0, 45 min), strictly >= 15:30
+                            let dep_pm = ((dep_am as f32) + 9.0 * 3600.0 + rng.next_normal_f32() * 2700.0)
+                                .clamp(15.5 * 3600.0, 21.5 * 3600.0) as u32;
+
                             trips.push((
                                 agent_id,
                                 hn,
@@ -345,19 +368,20 @@ pub fn synthesize_trips(
                                 TripKind::HomeToWork,
                             ));
 
-                            // ~24% take a midday lunch/errand round-trip
+                            // ~24% take a midday lunch/errand round-trip strictly before evening departure
                             if rng.next_f32() < 0.24 {
                                 let ez = sample_cdf(&errand_cdfs[wz], rng.next_f64());
                                 let err_z = &zones[ez];
                                 if !err_z.errand_nodes.is_empty() {
                                     let en = err_z.errand_nodes
                                         [sample_cdf(&err_z.errand_cdf, rng.next_f64())];
-                                    if en != wn {
-                                        let dep_mid = (12.5 * 3600.0 + rng.next_normal_f32() * 2400.0)
-                                            .clamp(11.0 * 3600.0, 14.5 * 3600.0)
+                                    let latest_mid_ret = dep_pm.saturating_sub(2400);
+                                    if en != wn && latest_mid_ret > 11 * 3600 + 1800 {
+                                        let dep_mid = (12.5 * 3600.0 + rng.next_normal_f32() * 2100.0)
+                                            .clamp(11.0 * 3600.0, (latest_mid_ret - 1800) as f32)
                                             as u32;
-                                        let ret_mid = (dep_mid + 2400 + (rng.next_u64() % 1800) as u32)
-                                            .min(16 * 3600);
+                                        let ret_mid = (dep_mid + 2100 + (rng.next_u64() % 1500) as u32)
+                                            .min(latest_mid_ret);
                                         trips.push((
                                             agent_id,
                                             wn,
@@ -380,9 +404,6 @@ pub fn synthesize_trips(
                                 }
                             }
 
-                            // Evening peak: ~9h after AM departure + N(0, 45 min), clamped to 15:30..21:30
-                            let dep_pm = ((dep_am as f32) + 9.0 * 3600.0 + rng.next_normal_f32() * 2700.0)
-                                .clamp(15.5 * 3600.0, 21.5 * 3600.0) as u32;
                             trips.push((
                                 agent_id,
                                 wn,
@@ -460,7 +481,7 @@ pub fn synthesize_trips(
                             TripKind::ExternalInbound,
                         ));
                         if !outbound_gws.is_empty() {
-                            let out_i = sample_cdf(&out_gw_cdf, rng.next_f64());
+                            let out_i = in_to_nearest_out[gw_i];
                             let out_node = outbound_gws[out_i].0;
                             let out_z = out_gw_zones[out_i];
                             let dep_pm = ((dep_am as f32) + 9.2 * 3600.0 + rng.next_normal_f32() * 2400.0)

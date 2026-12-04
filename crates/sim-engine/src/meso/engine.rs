@@ -6,14 +6,28 @@ use crate::error::SimError;
 use crate::meso::road_queues::{
     run_spatial_fifo_queues, QueueRunResult, RoutedCarBatch, SampledTrajectory,
 };
-use crate::routing::{CarAltRouter, SearchScratch, WalkRouter};
+use crate::routing::{walk_edge_time_s, CarAltRouter, SearchScratch, WalkRouter};
 use core_types::{CityWorld, EdgeId, StageTiming};
 use demand_gen::{DemandModel, SplitMix64};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+
+thread_local! {
+    static THREAD_SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::new(0));
+}
+
+#[inline]
+fn with_thread_scratch<R, F: FnOnce(&mut SearchScratch) -> R>(num_nodes: usize, f: F) -> R {
+    THREAD_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.ensure_size(num_nodes);
+        f(&mut scratch)
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimProgress {
@@ -105,18 +119,15 @@ pub fn run_meso_simulation(
     emit(0, 0.12, "Computing walk catchments".into());
     let walk_options: Vec<Option<(f32, Vec<EdgeId>)>> = (0..num_trips)
         .into_par_iter()
-        .map_init(
-            || SearchScratch::new(num_nodes),
-            |scratch, ti| {
-                let on = demand.trips.origin_node[ti];
-                let dn = demand.trips.dest_node[ti];
-                let straight = graph.node_xy[on.as_usize()].distance_to(graph.node_xy[dn.as_usize()]);
-                if straight > config.max_walk_dist_m {
-                    return None;
-                }
-                walk_router.route(graph, on, dn, scratch)
-            },
-        )
+        .map(|ti| {
+            let on = demand.trips.origin_node[ti];
+            let dn = demand.trips.dest_node[ti];
+            let straight = graph.node_xy[on.as_usize()].distance_to(graph.node_xy[dn.as_usize()]);
+            if straight > config.max_walk_dist_m {
+                return None;
+            }
+            with_thread_scratch(num_nodes, |scratch| walk_router.route(graph, on, dn, scratch))
+        })
         .collect();
     timings.push(StageTiming {
         stage: "walk_routing".into(),
@@ -173,84 +184,121 @@ pub fn run_meso_simulation(
             ),
         );
 
-        // 2. Parallel deterministic replanning for selected fraction of trips
+        // 2. Tour-level Car/Walk mode consistency: evaluate tour mode per agent using the agent's
+        // first/primary trip so no agent walks to work and teleports a car for the return leg!
         let t_r = Instant::now();
         let period_tt_ref = &period_tt;
+
+        // Precompute primary trip index for every unique agent_id (trips are already grouped by agent)
+        let max_agent_id = demand
+            .trips
+            .agent_id
+            .iter()
+            .map(|a| a.as_usize())
+            .max()
+            .unwrap_or(0);
+        let mut primary_trip_of_agent = vec![u32::MAX; max_agent_id + 1];
+        for (ti, &aid) in demand.trips.agent_id.iter().enumerate() {
+            let slot = &mut primary_trip_of_agent[aid.as_usize()];
+            if *slot == u32::MAX {
+                *slot = ti as u32;
+            }
+        }
+
+        // Decide tour-level mode preference per agent for the replanning cohort
+        let tour_prefers_walk: Vec<Option<bool>> = (0..=max_agent_id)
+            .into_par_iter()
+            .map(|aid| {
+                let primary_ti = primary_trip_of_agent[aid];
+                if primary_ti == u32::MAX {
+                    return None;
+                }
+                let mut rng = SplitMix64::derived(
+                    config.seed,
+                    aid as u64,
+                    0x51A0_0000u64 ^ (iter as u64),
+                );
+                if iter > 0 && rng.next_f32() > replan_prob {
+                    return None;
+                }
+                let ti = primary_ti as usize;
+                let on = demand.trips.origin_node[ti];
+                let dn = demand.trips.dest_node[ti];
+                let period = routing_period(demand.trips.departure_s[ti]);
+                let car_opt = with_thread_scratch(num_nodes, |scratch| {
+                    car_router.route(graph, &period_tt_ref[period], on, dn, scratch)
+                });
+                let walk_opt = walk_options[ti].as_ref();
+                match (car_opt, walk_opt) {
+                    (Some((car_s, _)), Some((walk_s, _))) => {
+                        let c_car = car_generalized_cost_min(car_s, config);
+                        let c_walk = walk_generalized_cost_min(*walk_s, config);
+                        let p_walk = mnl_walk_probability(c_car, c_walk, config.mnl_theta_per_min);
+                        let mut mode_rng = SplitMix64::derived(
+                            config.seed,
+                            aid as u64,
+                            0xABCD_0000u64 ^ (iter as u64),
+                        );
+                        Some(mode_rng.next_f32() < p_walk)
+                    }
+                    (Some(_), None) => Some(false),
+                    (None, Some(_)) => Some(true),
+                    (None, None) => Some(false),
+                }
+            })
+            .collect();
+
         let updated: Vec<Option<TripPlan>> = (0..num_trips)
             .into_par_iter()
-            .map_init(
-                || SearchScratch::new(num_nodes),
-                |scratch, ti| {
-                    let mut rng = SplitMix64::derived(
-                        config.seed,
-                        demand.trips.agent_id[ti].0 as u64,
-                        0x51A0_0000u64 ^ (iter as u64),
-                    );
-                    if iter > 0 && rng.next_f32() > replan_prob {
-                        return None;
-                    }
+            .map(|ti| {
+                let aid = demand.trips.agent_id[ti].as_usize();
+                let prefers_walk = tour_prefers_walk[aid]?;
 
-                    let on = demand.trips.origin_node[ti];
-                    let dn = demand.trips.dest_node[ti];
-                    let dep = demand.trips.departure_s[ti];
-                    let period = routing_period(dep);
+                let on = demand.trips.origin_node[ti];
+                let dn = demand.trips.dest_node[ti];
+                let dep = demand.trips.departure_s[ti];
+                let period = routing_period(dep);
 
-                    let car_opt =
-                        car_router.route(graph, &period_tt_ref[period], on, dn, scratch);
-                    let walk_opt = walk_options[ti].as_ref();
-
-                    match (car_opt, walk_opt) {
-                        (Some((car_s, car_edges)), Some((walk_s, walk_edges))) => {
-                            let c_car = car_generalized_cost_min(car_s, config);
-                            let c_walk = walk_generalized_cost_min(*walk_s, config);
-                            let p_walk = mnl_walk_probability(c_car, c_walk, config.mnl_theta_per_min);
-                            let mut mode_rng = SplitMix64::derived(
-                                config.seed,
-                                ti as u64,
-                                0xABCD_0000u64 ^ (iter as u64),
-                            );
-                            if mode_rng.next_f32() < p_walk {
-                                Some(TripPlan {
-                                    mode: TravelMode::Walk,
-                                    reachable: true,
-                                    walk_time_s: *walk_s,
-                                    car_edges: Vec::new(),
-                                    walk_edges: walk_edges.clone(),
-                                })
-                            } else {
-                                Some(TripPlan {
-                                    mode: TravelMode::Car,
-                                    reachable: true,
-                                    walk_time_s: f32::INFINITY,
-                                    car_edges,
-                                    walk_edges: Vec::new(),
-                                })
-                            }
-                        }
-                        (Some((_, car_edges)), None) => Some(TripPlan {
-                            mode: TravelMode::Car,
-                            reachable: true,
-                            walk_time_s: f32::INFINITY,
-                            car_edges,
-                            walk_edges: Vec::new(),
-                        }),
-                        (None, Some((walk_s, walk_edges))) => Some(TripPlan {
+                if prefers_walk {
+                    if let Some((walk_s, walk_edges)) = walk_options[ti].as_ref() {
+                        return Some(TripPlan {
                             mode: TravelMode::Walk,
                             reachable: true,
                             walk_time_s: *walk_s,
                             car_edges: Vec::new(),
                             walk_edges: walk_edges.clone(),
-                        }),
-                        (None, None) => Some(TripPlan {
-                            mode: TravelMode::Car,
-                            reachable: false,
-                            walk_time_s: f32::INFINITY,
-                            car_edges: Vec::new(),
-                            walk_edges: Vec::new(),
-                        }),
+                        });
                     }
-                },
-            )
+                }
+
+                if let Some((_, car_edges)) = with_thread_scratch(num_nodes, |scratch| {
+                    car_router.route(graph, &period_tt_ref[period], on, dn, scratch)
+                }) {
+                    return Some(TripPlan {
+                        mode: TravelMode::Car,
+                        reachable: true,
+                        walk_time_s: f32::INFINITY,
+                        car_edges,
+                        walk_edges: Vec::new(),
+                    });
+                }
+                if let Some((walk_s, walk_edges)) = walk_options[ti].as_ref() {
+                    return Some(TripPlan {
+                        mode: TravelMode::Walk,
+                        reachable: true,
+                        walk_time_s: *walk_s,
+                        car_edges: Vec::new(),
+                        walk_edges: walk_edges.clone(),
+                    });
+                }
+                Some(TripPlan {
+                    mode: TravelMode::Car,
+                    reachable: false,
+                    walk_time_s: f32::INFINITY,
+                    car_edges: Vec::new(),
+                    walk_edges: Vec::new(),
+                })
+            })
             .collect();
 
         for (ti, maybe_plan) in updated.into_iter().enumerate() {
@@ -264,13 +312,14 @@ pub fn run_meso_simulation(
             return Err(SimError::Cancelled);
         }
 
-        // 3. Pack active CAR trips into flat RoutedCarBatch & run 24h Sparse FIFO queues
+        // 3. Pack active CAR trips into flat RoutedCarBatch (O(N) visual sampling counter)
         let t_q = Instant::now();
         let mut car_trip_indices = Vec::new();
         let mut car_dep_s = Vec::new();
         let mut path_offsets = Vec::new();
         let mut path_edges = Vec::new();
         let mut record_visual = Vec::new();
+        let mut recorded_visual_count = 0usize;
 
         for (ti, plan) in plans.iter().enumerate() {
             if !plan.reachable || plan.mode != TravelMode::Car {
@@ -278,12 +327,21 @@ pub fn run_meso_simulation(
             }
             car_trip_indices.push(ti as u32);
             car_dep_s.push(demand.trips.departure_s[ti]);
-            path_offsets.push(path_edges.len() as u32);
+            let p_off = u32::try_from(path_edges.len())
+                .map_err(|_| SimError::Invariant("packed path_edges exceeds u32 capacity".into()))?;
+            path_offsets.push(p_off);
             path_edges.extend_from_slice(&plan.car_edges);
-            let rec = is_last && (ti % visual_stride == 0) && record_visual.iter().filter(|&&b| b).count() < config.max_visual_trips;
+            let rec = is_last
+                && (ti % visual_stride == 0)
+                && recorded_visual_count < config.max_visual_trips;
+            if rec {
+                recorded_visual_count += 1;
+            }
             record_visual.push(rec);
         }
-        path_offsets.push(path_edges.len() as u32);
+        let final_off = u32::try_from(path_edges.len())
+            .map_err(|_| SimError::Invariant("packed path_edges exceeds u32 capacity".into()))?;
+        path_offsets.push(final_off);
 
         let batch = RoutedCarBatch {
             trip_indices: car_trip_indices,
@@ -408,7 +466,7 @@ pub fn run_meso_simulation(
             let mut cur_t = demand.trips.departure_s[ti] as f32;
             let mut edges = Vec::with_capacity(plan.walk_edges.len());
             for &e in &plan.walk_edges {
-                let dt = (graph.edge_length_m[e.as_usize()] / config.walk_speed_mps.max(0.5)).max(1.0);
+                let dt = walk_edge_time_s(graph, e.as_usize(), config.walk_speed_mps).max(1.0);
                 edges.push((e, cur_t, cur_t + dt));
                 cur_t += dt;
             }
@@ -525,7 +583,7 @@ pub fn run_meso_simulation(
         completed_car_trips: q_res.completed_count.saturating_mul(scale),
         active_at_midnight: q_res.active_at_midnight.saturating_mul(scale),
         unreachable_trips: unreachable_trips.saturating_mul(scale),
-        gridlock_releases: q_res.gridlock_releases,
+        gridlock_releases: q_res.gridlock_releases.saturating_mul(scale),
         car_share_pct: (car_trips as f32 / reachable_total) * 100.0,
         walk_share_pct: (walk_trips as f32 / reachable_total) * 100.0,
         transit_share_pct: 0.0,
@@ -534,7 +592,7 @@ pub fn run_meso_simulation(
         p90_travel_time_min: percentile(0.90),
         avg_car_time_min,
         avg_car_speed_kmh,
-        total_vkt_km: (car_dist_sum_m * (scale as f64)) / 1000.0,
+        total_vkt_km: (q_res.total_vkt_m * (scale as f64)) / 1000.0,
         congestion_index,
         hourly_departures,
         hourly_avg_speed_kmh,

@@ -201,6 +201,9 @@ pub fn compute_node_weights(
         let Some(nearest) = snap_tree.nearest_neighbor(&[poi.xy.x, poi.xy.y]) else {
             continue;
         };
+        if nearest.distance_2(&[poi.xy.x, poi.xy.y]) > 350.0 * 350.0 {
+            continue;
+        }
         let idx = nearest.node.as_usize();
         let w = (poi.weight as f64) * 500.0;
         match poi.kind {
@@ -219,12 +222,26 @@ pub fn compute_node_weights(
         }
     }
 
-    // 3. Fallback when OSM buildings are missing or very sparse (< 20 weighted nodes):
-    // synthesize plausible residential vs commercial distribution from road hierarchy + spatial centrality
-    let total_home: f64 = home_weight.iter().sum();
-    let total_work: f64 = work_weight.iter().sum();
+    // 3. Sparse-building coverage fallback: if <15% of car-routable nodes received building
+    // weights (e.g. only downtown is mapped in OSM), blend road-hierarchy weights onto unweighted nodes!
+    let car_node_count = routable_nodes
+        .iter()
+        .filter(|nid| is_car_node[nid.as_usize()])
+        .count()
+        .max(1);
+    let weighted_home_nodes = routable_nodes
+        .iter()
+        .filter(|nid| home_weight[nid.as_usize()] > 0.0)
+        .count();
+    let weighted_work_nodes = routable_nodes
+        .iter()
+        .filter(|nid| work_weight[nid.as_usize()] > 0.0)
+        .count();
+    let sparse_home = (weighted_home_nodes as f64 / car_node_count as f64) < 0.15;
+    let sparse_work = (weighted_work_nodes as f64 / car_node_count as f64) < 0.10;
 
-    if total_home < 1e-3 || total_work < 1e-3 {
+    if sparse_home || sparse_work {
+        let any_car_nodes = routable_nodes.iter().any(|nid| is_car_node[nid.as_usize()]);
         let mut max_r = 1.0f32;
         for &nid in &routable_nodes {
             let xy = world.graph.node_xy[nid.as_usize()];
@@ -233,26 +250,38 @@ pub fn compute_node_weights(
                 max_r = r;
             }
         }
+        // Scale fallback weights relative to median existing node weight so mapped downtown stays dominant
+        let mean_home = if weighted_home_nodes > 0 {
+            home_weight.iter().sum::<f64>() / (weighted_home_nodes as f64)
+        } else {
+            250.0
+        };
+        let mean_work = if weighted_work_nodes > 0 {
+            work_weight.iter().sum::<f64>() / (weighted_work_nodes as f64)
+        } else {
+            250.0
+        };
+        let fallback_home_unit = (mean_home * 0.35).clamp(50.0, 1500.0);
+        let fallback_work_unit = (mean_work * 0.30).clamp(50.0, 1500.0);
+
         for &nid in &routable_nodes {
             let idx = nid.as_usize();
-            if !is_car_node[idx] {
+            if any_car_nodes && !is_car_node[idx] {
                 continue;
             }
             let xy = world.graph.node_xy[idx];
             let norm_r = ((xy.x * xy.x + xy.y * xy.y).sqrt() / max_r).clamp(0.0, 1.0) as f64;
             let rc = node_best_class[idx];
-            if total_home < 1e-3 {
-                // Residential density stronger on residential/tertiary streets and mid-outer ring
+            if sparse_home && home_weight[idx] <= 0.0 {
                 let street_mult = match rc {
                     RoadClass::Residential | RoadClass::LivingStreet => 2.2,
                     RoadClass::Tertiary => 1.5,
                     RoadClass::Secondary => 1.0,
                     _ => 0.3,
                 };
-                home_weight[idx] += street_mult * (0.4 + 0.8 * norm_r) * 100.0;
+                home_weight[idx] += street_mult * (0.4 + 0.8 * norm_r) * fallback_home_unit;
             }
-            if total_work < 1e-3 {
-                // Workplaces stronger near urban center and primary/secondary arterials
+            if sparse_work && work_weight[idx] <= 0.0 {
                 let street_mult = match rc {
                     RoadClass::Primary => 2.5,
                     RoadClass::Secondary => 1.8,
@@ -260,9 +289,11 @@ pub fn compute_node_weights(
                     _ => 0.3,
                 };
                 let center_bias = (-2.2 * norm_r * norm_r).exp();
-                work_weight[idx] += street_mult * (0.25 + 1.5 * center_bias) * 100.0;
+                work_weight[idx] += street_mult * (0.25 + 1.5 * center_bias) * fallback_work_unit;
             }
-            errand_weight[idx] += 20.0;
+            if errand_weight[idx] <= 0.0 {
+                errand_weight[idx] += 20.0;
+            }
         }
     }
 
@@ -295,11 +326,11 @@ pub fn compute_node_weights(
         let sum_f: f64 = affected.iter().map(|&(_, f)| f).sum();
         for (idx, falloff) in affected {
             let share = falloff / sum_f;
-            if brush.residents_multiplier > 0.0 && (brush.residents_multiplier - 1.0).abs() > 1e-4 {
+            if brush.residents_multiplier >= 0.0 && (brush.residents_multiplier - 1.0).abs() > 1e-4 {
                 let m = 1.0 + ((brush.residents_multiplier as f64) - 1.0) * falloff;
                 home_weight[idx] *= m.max(0.0);
             }
-            if brush.jobs_multiplier > 0.0 && (brush.jobs_multiplier - 1.0).abs() > 1e-4 {
+            if brush.jobs_multiplier >= 0.0 && (brush.jobs_multiplier - 1.0).abs() > 1e-4 {
                 let m = 1.0 + ((brush.jobs_multiplier as f64) - 1.0) * falloff;
                 work_weight[idx] *= m.max(0.0);
             }

@@ -30,9 +30,11 @@ pub struct QueueRunResult {
     pub completed_count: u32,
     pub active_at_midnight: u32,
     pub gridlock_releases: u32,
-    /// Flat `[edge * NUM_TIME_BINS + bin]` sum of realized traversal times (seconds).
+    /// Total vehicle-meters traveled across all completed edge traversals (unscaled vehicles).
+    pub total_vkt_m: f64,
+    /// Flat `[edge * NUM_TIME_BINS + bin]` sum of realized/censored traversal times (seconds).
     pub edge_bin_tt_sum: Vec<f32>,
-    /// Flat `[edge * NUM_TIME_BINS + bin]` count of vehicle exits (unscaled simulated vehicles).
+    /// Flat `[edge * NUM_TIME_BINS + bin]` count of vehicle observations.
     pub edge_bin_count: Vec<u32>,
     /// Visually sampled car trajectories recorded during this run.
     pub sampled_trajectories: Vec<SampledTrajectory>,
@@ -41,14 +43,15 @@ pub struct QueueRunResult {
 #[derive(Debug, Clone, Copy)]
 struct QueuedVehicle {
     car_idx: u32,
-    path_pos: u16,
+    path_pos: u32,
     enter_t: u32,
     earliest_exit_t: u32,
     blocked_since_t: u32,
 }
 
 /// Runs a 24-hour (`0..86400` 1-second integer ticks) sparse active-edge spatial FIFO queue
-/// simulation with physical upstream spillback and anti-gridlock `stuck_time_s` timeout.
+/// simulation with physical upstream spillback, exact fractional discharge budgeting,
+/// bounded anti-gridlock recovery, and midnight censored congestion accounting.
 pub fn run_spatial_fifo_queues(
     graph: &RoadGraph,
     free_flow_s: &[f32],
@@ -61,7 +64,7 @@ pub fn run_spatial_fifo_queues(
     let num_cars = batch.trip_indices.len();
     let scale = (agent_scale.max(1)) as f32;
 
-    // Precompute edge storage capacity (vehicles) and outflow capacity (vehicles / second)
+    // Precompute edge storage capacity (vehicles) and exact outflow rate (sim-vehicles / second)
     let mut storage_cap = vec![1u32; num_edges];
     let mut flow_cap_vps = vec![0.0f32; num_edges];
     let mut ff_ticks = vec![1u32; num_edges];
@@ -72,7 +75,7 @@ pub fn run_spatial_fifo_queues(
         storage_cap[e] = (cap_veh as u32).max(1);
 
         let vps = graph.edge_outflow_capacity_vps(EdgeId::new(e as u32)) / scale;
-        flow_cap_vps[e] = vps.max(0.05); // prevent zero-capacity permanent freeze
+        flow_cap_vps[e] = vps.max(1e-4);
         ff_ticks[e] = (free_flow_s[e].round() as u32).max(1);
     }
 
@@ -95,22 +98,42 @@ pub fn run_spatial_fifo_queues(
     }
 
     let mut queues: Vec<VecDeque<QueuedVehicle>> = vec![VecDeque::new(); num_edges];
-    let mut flow_budget = vec![0.0f32; num_edges];
+    let mut flow_budget = vec![1.0f32; num_edges];
+    let mut last_active_t = vec![0u32; num_edges];
     let mut in_active = vec![false; num_edges];
     let mut active_edges: Vec<usize> = Vec::with_capacity(4096);
     let mut next_active: Vec<usize> = Vec::with_capacity(4096);
+    let mut newly_activated: Vec<usize> = Vec::with_capacity(1024);
 
-    // Waiting buffer for vehicles whose very first edge is temporarily at storage capacity
-    let mut deferred_entry: VecDeque<(u32, u32)> = VecDeque::new(); // (car_idx, first_wait_t)
+    // Helper: reactivate an idle edge lazily crediting elapsed time so lone cars NEVER wait
+    // a fake headway on empty streets, while closely-spaced platoons strictly obey 1/cap!
+    let activate_edge = |e: usize,
+                         t: u32,
+                         in_active: &mut [bool],
+                         flow_budget: &mut [f32],
+                         last_active_t: &[u32],
+                         flow_cap_vps: &[f32],
+                         target_list: &mut Vec<usize>| {
+        if !in_active[e] {
+            let elapsed = t.saturating_sub(last_active_t[e]) as f32;
+            flow_budget[e] = (flow_budget[e] + elapsed * flow_cap_vps[e]).min(1.0);
+            in_active[e] = true;
+            target_list.push(e);
+        }
+    };
+
+    // Off-network origin holding queue: vehicles wait outside the road network until
+    // their first edge has physical storage capacity (never bypasses spillback!).
+    let mut deferred_entry: VecDeque<u32> = VecDeque::new();
 
     let mut arrival_s = vec![u32::MAX; num_cars];
     let mut completed_count = 0u32;
     let mut gridlock_releases = 0u32;
+    let mut total_vkt_m = 0.0f64;
 
     let mut edge_bin_tt_sum = vec![0.0f32; num_edges * NUM_TIME_BINS];
     let mut edge_bin_count = vec![0u32; num_edges * NUM_TIME_BINS];
 
-    // Map car_idx -> slot in sampled_trajectories when capture_visual is enabled
     let mut visual_slot = vec![u32::MAX; if capture_visual { num_cars } else { 0 }];
     let mut sampled_trajectories: Vec<SampledTrajectory> = Vec::new();
     if capture_visual {
@@ -130,11 +153,11 @@ pub fn run_spatial_fifo_queues(
     }
 
     for t in 0..SECONDS_PER_DAY {
-        // 1. Try injecting deferred origin departures first (FIFO)
+        // 1. Admit deferred origin vehicles strictly when their first link has free storage
         let mut remaining_deferred = deferred_entry.len();
         while remaining_deferred > 0 {
             remaining_deferred -= 1;
-            let (ci, wait_since) = deferred_entry.pop_front().unwrap();
+            let ci = deferred_entry.pop_front().unwrap();
             let p0 = batch.path_offsets[ci as usize] as usize;
             let p1 = batch.path_offsets[ci as usize + 1] as usize;
             if p0 == p1 {
@@ -143,9 +166,7 @@ pub fn run_spatial_fifo_queues(
                 continue;
             }
             let first_e = batch.path_edges[p0].as_usize();
-            if (queues[first_e].len() as u32) < storage_cap[first_e]
-                || t.saturating_sub(wait_since) >= stuck_time_s
-            {
+            if (queues[first_e].len() as u32) < storage_cap[first_e] {
                 queues[first_e].push_back(QueuedVehicle {
                     car_idx: ci,
                     path_pos: 0,
@@ -153,12 +174,17 @@ pub fn run_spatial_fifo_queues(
                     earliest_exit_t: t + ff_ticks[first_e],
                     blocked_since_t: u32::MAX,
                 });
-                if !in_active[first_e] {
-                    in_active[first_e] = true;
-                    active_edges.push(first_e);
-                }
+                activate_edge(
+                    first_e,
+                    t,
+                    &mut in_active,
+                    &mut flow_budget,
+                    &last_active_t,
+                    &flow_cap_vps,
+                    &mut active_edges,
+                );
             } else {
-                deferred_entry.push_back((ci, wait_since));
+                deferred_entry.push_back(ci);
             }
         }
 
@@ -182,12 +208,17 @@ pub fn run_spatial_fifo_queues(
                     earliest_exit_t: t + ff_ticks[first_e],
                     blocked_since_t: u32::MAX,
                 });
-                if !in_active[first_e] {
-                    in_active[first_e] = true;
-                    active_edges.push(first_e);
-                }
+                activate_edge(
+                    first_e,
+                    t,
+                    &mut in_active,
+                    &mut flow_budget,
+                    &last_active_t,
+                    &flow_cap_vps,
+                    &mut active_edges,
+                );
             } else {
-                deferred_entry.push_back((ci, t));
+                deferred_entry.push_back(ci);
             }
         }
 
@@ -195,28 +226,33 @@ pub fn run_spatial_fifo_queues(
             continue;
         }
 
-        // 3. Step ONLY active edges (sparse stepping -> near-zero cost during off-peak/night)
-        // Sort active_edges by edge ID for 100% deterministic contention resolution at merges!
+        // 3. Step ONLY active edges with deterministic per-tick rotation so lower-ID approaches
+        // never permanently starve higher-ID approaches at merges!
         active_edges.sort_unstable();
+        let active_len = active_edges.len();
+        let rot = (t as usize) % active_len;
         next_active.clear();
+        newly_activated.clear();
 
-        let mut newly_activated: Vec<usize> = Vec::new();
-
-        for &e in &active_edges {
+        for step_idx in 0..active_len {
+            let e = active_edges[(rot + step_idx) % active_len];
             if queues[e].is_empty() {
                 in_active[e] = false;
-                flow_budget[e] = 0.0;
+                last_active_t[e] = t;
                 continue;
             }
 
+            // Retain exact fractional credit across ticks; cap idle banking cleanly at 1.0 + cap
             let cap = flow_cap_vps[e];
-            flow_budget[e] = (flow_budget[e] + cap).min(cap.max(1.0));
+            flow_budget[e] = (flow_budget[e] + cap).min(1.0 + cap);
+            let mut stuck_released_this_tick = false;
 
             while flow_budget[e] >= 1.0 {
                 let Some(&front) = queues[e].front() else {
                     break;
                 };
                 if t < front.earliest_exit_t {
+                    flow_budget[e] = flow_budget[e].min(1.0);
                     break;
                 }
 
@@ -226,7 +262,6 @@ pub fn run_spatial_fifo_queues(
                 let next_pos = (front.path_pos as usize) + 1;
 
                 if p0 + next_pos >= p1 {
-                    // Vehicle completes its trip at second `t`
                     let veh = queues[e].pop_front().unwrap();
                     flow_budget[e] -= 1.0;
 
@@ -235,6 +270,7 @@ pub fn run_spatial_fifo_queues(
                     let flat = e * NUM_TIME_BINS + bin;
                     edge_bin_tt_sum[flat] += tt;
                     edge_bin_count[flat] += 1;
+                    total_vkt_m += graph.edge_length_m[e] as f64;
 
                     if capture_visual {
                         let slot = visual_slot[ci];
@@ -252,7 +288,10 @@ pub fn run_spatial_fifo_queues(
                 } else {
                     let next_e = batch.path_edges[p0 + next_pos].as_usize();
                     let has_space = (queues[next_e].len() as u32) < storage_cap[next_e];
-                    let is_stuck = if has_space {
+                    // Scale effective stuck timeout cleanly with downstream headway at high agent_scale
+                    let eff_stuck_s = stuck_time_s
+                        .max(((2.0 / flow_cap_vps[next_e]).ceil() as u32).min(180));
+                    let is_stuck = if has_space || stuck_released_this_tick {
                         false
                     } else {
                         let blocked_since = if front.blocked_since_t == u32::MAX {
@@ -263,7 +302,7 @@ pub fn run_spatial_fifo_queues(
                         } else {
                             front.blocked_since_t
                         };
-                        t.saturating_sub(blocked_since) >= stuck_time_s
+                        t.saturating_sub(blocked_since) >= eff_stuck_s
                     };
 
                     if has_space || is_stuck {
@@ -271,6 +310,7 @@ pub fn run_spatial_fifo_queues(
                         flow_budget[e] -= 1.0;
                         if is_stuck {
                             gridlock_releases += 1;
+                            stuck_released_this_tick = true;
                         }
 
                         let bin = ((veh.enter_t / BIN_SECONDS) as usize).min(NUM_TIME_BINS - 1);
@@ -278,6 +318,7 @@ pub fn run_spatial_fifo_queues(
                         let flat = e * NUM_TIME_BINS + bin;
                         edge_bin_tt_sum[flat] += tt;
                         edge_bin_count[flat] += 1;
+                        total_vkt_m += graph.edge_length_m[e] as f64;
 
                         if capture_visual {
                             let slot = visual_slot[ci];
@@ -292,17 +333,22 @@ pub fn run_spatial_fifo_queues(
 
                         queues[next_e].push_back(QueuedVehicle {
                             car_idx: veh.car_idx,
-                            path_pos: next_pos as u16,
+                            path_pos: next_pos as u32,
                             enter_t: t,
                             earliest_exit_t: t + ff_ticks[next_e],
                             blocked_since_t: u32::MAX,
                         });
-                        if !in_active[next_e] {
-                            in_active[next_e] = true;
-                            newly_activated.push(next_e);
-                        }
+                        activate_edge(
+                            next_e,
+                            t,
+                            &mut in_active,
+                            &mut flow_budget,
+                            &last_active_t,
+                            &flow_cap_vps,
+                            &mut newly_activated,
+                        );
                     } else {
-                        // Head-of-line FIFO blocking: physical queue spillback!
+                        flow_budget[e] = flow_budget[e].min(1.0);
                         break;
                     }
                 }
@@ -312,7 +358,7 @@ pub fn run_spatial_fifo_queues(
                 next_active.push(e);
             } else {
                 in_active[e] = false;
-                flow_budget[e] = 0.0;
+                last_active_t[e] = t;
             }
         }
 
@@ -320,8 +366,22 @@ pub fn run_spatial_fifo_queues(
         std::mem::swap(&mut active_edges, &mut next_active);
     }
 
-    // Count vehicles still en route at midnight (24:00) and verify strict mass conservation!
-    let in_queues: u32 = queues.iter().map(|q| q.len() as u32).sum();
+    // Record midnight-censored observations for vehicles still stuck in queues at 24:00 so
+    // completely jammed links with zero exits still report true congestion to MSA and URTL!
+    let mut in_queues = 0u32;
+    for (e, q) in queues.iter().enumerate() {
+        for veh in q {
+            in_queues += 1;
+            let bin = ((veh.enter_t / BIN_SECONDS) as usize).min(NUM_TIME_BINS - 1);
+            let censored_tt = SECONDS_PER_DAY
+                .saturating_sub(veh.enter_t)
+                .max(ff_ticks[e]) as f32;
+            let flat = e * NUM_TIME_BINS + bin;
+            edge_bin_tt_sum[flat] += censored_tt;
+            edge_bin_count[flat] += 1;
+        }
+    }
+
     let active_at_midnight = in_queues + (deferred_entry.len() as u32);
     if completed_count + active_at_midnight != num_cars as u32 {
         return Err(SimError::Invariant(format!(
@@ -334,6 +394,7 @@ pub fn run_spatial_fifo_queues(
         completed_count,
         active_at_midnight,
         gridlock_releases,
+        total_vkt_m,
         edge_bin_tt_sum,
         edge_bin_count,
         sampled_trajectories,

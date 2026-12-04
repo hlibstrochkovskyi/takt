@@ -69,6 +69,19 @@ impl SearchScratch {
         }
     }
 
+    pub fn ensure_size(&mut self, num_nodes: usize) {
+        if self.seen_f.len() < num_nodes {
+            self.seen_f.resize(num_nodes, 0);
+            self.dist_f.resize(num_nodes, f32::INFINITY);
+            self.parent_edge_f.resize(num_nodes, EdgeId::INVALID);
+            self.closed_f.resize(num_nodes, 0);
+            self.seen_b.resize(num_nodes, 0);
+            self.dist_b.resize(num_nodes, f32::INFINITY);
+            self.parent_edge_b.resize(num_nodes, EdgeId::INVALID);
+            self.closed_b.resize(num_nodes, 0);
+        }
+    }
+
     #[inline]
     fn next_gen(&mut self) -> u32 {
         self.gen = self.gen.wrapping_add(1);
@@ -92,16 +105,15 @@ impl SearchScratch {
 /// free-flow landmark triangle inequality remains a 100% admissible, consistent lower bound
 /// across all time periods and equilibrium iterations without recomputing landmarks!
 pub struct CarAltRouter {
-    num_nodes: usize,
     /// Reverse CSR adjacency over CAR edges for backward search.
     rev_offsets: Vec<u32>,
     rev_sources: Vec<NodeId>,
     rev_edge_ids: Vec<EdgeId>,
     /// Max speed in the network (for admissible Euclidean fallback).
     max_speed_mps: f32,
-    /// Forward distances from each landmark `L -> u` (length = num_landmarks * num_nodes).
+    /// Node-major forward distances `[u * num_landmarks + k]` (`L_k -> u`) for L1 cache locality.
     dist_from_lm: Vec<f32>,
-    /// Backward distances to each landmark `u -> L` (length = num_landmarks * num_nodes).
+    /// Node-major backward distances `[u * num_landmarks + k]` (`u -> L_k`) for L1 cache locality.
     dist_to_lm: Vec<f32>,
     num_landmarks: usize,
 }
@@ -140,35 +152,81 @@ impl CarAltRouter {
             }
         }
 
-        // Select deterministic farthest-point landmarks on the CAR network
+        // Select deterministic farthest-point landmarks strictly from mutually reachable
+        // nodes in the main CAR SCC (avoids getting stuck on one-way sinks!)
+        let mut landmarks: Vec<usize> = Vec::with_capacity(NUM_LANDMARKS);
         let first_car_node = (0..n).find(|&u| {
-            graph
+            let has_out = graph
                 .outgoing_edge_range(NodeId::new(u as u32))
-                .any(|e| graph.edge_access[e].contains(AccessMask::CAR))
+                .any(|e| graph.edge_access[e].contains(AccessMask::CAR));
+            let has_in = rev_offsets[u + 1] > rev_offsets[u];
+            has_out && has_in
         });
 
-        let mut landmarks: Vec<usize> = Vec::with_capacity(NUM_LANDMARKS);
         if let Some(seed_node) = first_car_node {
-            // Find an extremal node first by running 1 Dijkstra from seed_node
-            let d0 = full_forward_dijkstra(graph, free_flow_s, seed_node);
-            let start_lm = farthest_finite(&d0).unwrap_or(seed_node);
+            let fwd0 = full_forward_dijkstra(graph, free_flow_s, seed_node);
+            let bwd0 = full_backward_dijkstra(
+                n,
+                &rev_offsets,
+                &rev_sources,
+                &rev_edge_ids,
+                free_flow_s,
+                seed_node,
+            );
+            let mutual: Vec<bool> = (0..n)
+                .map(|i| fwd0[i].is_finite() && bwd0[i].is_finite())
+                .collect();
+
+            let start_lm = (0..n)
+                .filter(|&i| mutual[i])
+                .max_by(|&a, &b| fwd0[a].min(bwd0[a]).total_cmp(&fwd0[b].min(bwd0[b])))
+                .unwrap_or(seed_node);
             landmarks.push(start_lm);
 
-            let mut min_dist_to_any = full_forward_dijkstra(graph, free_flow_s, start_lm);
-            while landmarks.len() < NUM_LANDMARKS {
-                let Some(next_lm) = farthest_finite(&min_dist_to_any) else {
-                    break;
-                };
-                if landmarks.contains(&next_lm) {
-                    break;
-                }
-                landmarks.push(next_lm);
-                let d_new = full_forward_dijkstra(graph, free_flow_s, next_lm);
+            let mut min_dist_to_any = vec![f32::INFINITY; n];
+            let update_min = |min_d: &mut [f32], fwd: &[f32], bwd: &[f32]| {
                 for i in 0..n {
-                    if d_new[i] < min_dist_to_any[i] {
-                        min_dist_to_any[i] = d_new[i];
+                    if mutual[i] {
+                        let d = fwd[i].min(bwd[i]);
+                        if d < min_d[i] {
+                            min_d[i] = d;
+                        }
                     }
                 }
+            };
+            let f_start = full_forward_dijkstra(graph, free_flow_s, start_lm);
+            let b_start = full_backward_dijkstra(
+                n,
+                &rev_offsets,
+                &rev_sources,
+                &rev_edge_ids,
+                free_flow_s,
+                start_lm,
+            );
+            update_min(&mut min_dist_to_any, &f_start, &b_start);
+
+            while landmarks.len() < NUM_LANDMARKS {
+                let next_lm = (0..n)
+                    .filter(|&i| mutual[i] && min_dist_to_any[i].is_finite() && !landmarks.contains(&i))
+                    .max_by(|&a, &b| {
+                        min_dist_to_any[a]
+                            .total_cmp(&min_dist_to_any[b])
+                            .then_with(|| b.cmp(&a))
+                    });
+                let Some(next_lm) = next_lm else {
+                    break;
+                };
+                landmarks.push(next_lm);
+                let d_fwd = full_forward_dijkstra(graph, free_flow_s, next_lm);
+                let d_bwd = full_backward_dijkstra(
+                    n,
+                    &rev_offsets,
+                    &rev_sources,
+                    &rev_edge_ids,
+                    free_flow_s,
+                    next_lm,
+                );
+                update_min(&mut min_dist_to_any, &d_fwd, &d_bwd);
             }
         }
 
@@ -183,15 +241,18 @@ impl CarAltRouter {
             })
             .collect();
 
-        let mut dist_from_lm = vec![f32::INFINITY; num_landmarks * n];
-        let mut dist_to_lm = vec![f32::INFINITY; num_landmarks * n];
+        // Transpose into node-major `[u * num_landmarks + k]` layout so every potential lookup
+        // reads contiguous L1 cache lines instead of striding across all nodes!
+        let mut dist_from_lm = vec![f32::INFINITY; n * num_landmarks];
+        let mut dist_to_lm = vec![f32::INFINITY; n * num_landmarks];
         for (k, (fwd, bwd)) in lm_tables.into_iter().enumerate() {
-            dist_from_lm[k * n..(k + 1) * n].copy_from_slice(&fwd);
-            dist_to_lm[k * n..(k + 1) * n].copy_from_slice(&bwd);
+            for u in 0..n {
+                dist_from_lm[u * num_landmarks + k] = fwd[u];
+                dist_to_lm[u * num_landmarks + k] = bwd[u];
+            }
         }
 
         Self {
-            num_nodes: n,
             rev_offsets,
             rev_sources,
             rev_edge_ids,
@@ -202,23 +263,28 @@ impl CarAltRouter {
         }
     }
 
-    /// Admissible consistent lower bound on travel time from `u` to `t`.
+    /// Admissible consistent lower bound on travel time from `u` to `t` using node-major slices.
     #[inline]
     fn lower_bound(&self, graph: &RoadGraph, u: usize, t: usize) -> f32 {
         let mut lb = graph.node_xy[u].distance_to(graph.node_xy[t]) / self.max_speed_mps;
-        let n = self.num_nodes;
-        for k in 0..self.num_landmarks {
-            let off = k * n;
-            let d_lu = self.dist_from_lm[off + u];
-            let d_lt = self.dist_from_lm[off + t];
+        let nl = self.num_landmarks;
+        let u_off = u * nl;
+        let t_off = t * nl;
+        let from_u = &self.dist_from_lm[u_off..u_off + nl];
+        let from_t = &self.dist_from_lm[t_off..t_off + nl];
+        let to_u = &self.dist_to_lm[u_off..u_off + nl];
+        let to_t = &self.dist_to_lm[t_off..t_off + nl];
+        for k in 0..nl {
+            let d_lu = from_u[k];
+            let d_lt = from_t[k];
             if d_lu.is_finite() && d_lt.is_finite() {
                 let diff = d_lt - d_lu;
                 if diff > lb {
                     lb = diff;
                 }
             }
-            let d_ul = self.dist_to_lm[off + u];
-            let d_tl = self.dist_to_lm[off + t];
+            let d_ul = to_u[k];
+            let d_tl = to_t[k];
             if d_ul.is_finite() && d_tl.is_finite() {
                 let diff = d_ul - d_tl;
                 if diff > lb {
@@ -280,9 +346,9 @@ impl CarAltRouter {
         let mut meeting_node = usize::MAX;
 
         while let (Some(&top_f), Some(&top_b)) = (scratch.heap_f.peek(), scratch.heap_b.peek()) {
-            // Exact bidirectional stopping criterion for consistent average potential:
-            // any remaining path has cost >= top_f.key + top_b.key
-            if top_f.key + top_b.key >= best_mu {
+            // Exact bidirectional stopping criterion for consistent average potential, with tiny
+            // f32 tolerance so floating-point subtraction never stops prematurely on near-ties
+            if top_f.key + top_b.key >= best_mu + 1e-3 {
                 break;
             }
 
@@ -396,6 +462,18 @@ impl CarAltRouter {
     }
 }
 
+/// Shared per-edge pedestrian walk time in seconds (Tobler-style uphill grade penalty).
+#[inline]
+pub fn walk_edge_time_s(graph: &RoadGraph, edge_idx: usize, walk_speed_mps: f32) -> f32 {
+    let grade = graph.edge_grade_pct[edge_idx];
+    let grade_mult = if grade > 2.0 {
+        1.0 + 0.06 * (grade - 2.0)
+    } else {
+        1.0
+    };
+    (graph.edge_length_m[edge_idx] / walk_speed_mps.max(0.5)) * grade_mult
+}
+
 /// Fast Euclidean A* pedestrian router bounded by `max_walk_dist_m`.
 pub struct WalkRouter {
     walk_speed_mps: f32,
@@ -465,14 +543,7 @@ impl WalkRouter {
                     continue;
                 }
                 let v = graph.edge_targets[e].as_usize();
-                let grade = graph.edge_grade_pct[e];
-                // Tobler-style gentle uphill walking penalty
-                let grade_mult = if grade > 2.0 {
-                    1.0 + 0.06 * (grade - 2.0)
-                } else {
-                    1.0
-                };
-                let w = (graph.edge_length_m[e] / self.walk_speed_mps) * grade_mult;
+                let w = walk_edge_time_s(graph, e, self.walk_speed_mps);
                 let cand = du + w;
                 let cur_v = if scratch.seen_f[v] == gen {
                     scratch.dist_f[v]
@@ -495,18 +566,6 @@ impl WalkRouter {
         }
         None
     }
-}
-
-fn farthest_finite(dist: &[f32]) -> Option<usize> {
-    let mut best_i = None;
-    let mut best_d = -1.0f32;
-    for (i, &d) in dist.iter().enumerate() {
-        if d.is_finite() && d > best_d {
-            best_d = d;
-            best_i = Some(i);
-        }
-    }
-    best_i
 }
 
 pub(crate) fn full_forward_dijkstra(

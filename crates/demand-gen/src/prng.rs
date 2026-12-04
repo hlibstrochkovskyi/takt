@@ -58,6 +58,7 @@ impl SplitMix64 {
 }
 
 /// Samples an index from a strictly non-decreasing cumulative weight slice (`cdf`) using `u in [0, 1)`.
+/// Skips any leading zero-weight entries by finding the first cumulative sum strictly greater than `target`.
 #[inline]
 pub fn sample_cdf(cdf: &[f64], u: f64) -> usize {
     if cdf.is_empty() {
@@ -68,6 +69,6 @@ pub fn sample_cdf(cdf: &[f64], u: f64) -> usize {
         return 0;
     }
     let target = (u.clamp(0.0, 0.999_999_999)) * total;
-    let idx = cdf.partition_point(|&v| v < target);
+    let idx = cdf.partition_point(|&v| v <= target);
     idx.min(cdf.len() - 1)
 }

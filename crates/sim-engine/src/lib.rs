@@ -121,4 +121,39 @@ mod tests {
         assert_eq!(trips_bin.len() % 4, 0);
         assert!(!out1.sampled_trajectories.is_empty());
     }
+
+    #[test]
+    fn lone_car_has_zero_fake_headway_delay_at_high_agent_scale() {
+        use crate::meso::road_queues::{run_spatial_fifo_queues, RoutedCarBatch};
+        let city = build_grid_city(4, 150.0);
+        let g = &city.graph;
+        let ff: Vec<f32> = (0..g.num_edges())
+            .map(|e| g.free_flow_time_s(EdgeId::new(e as u32)).max(0.5))
+            .collect();
+        let router = CarAltRouter::build(g, &ff);
+        let mut scratch = SearchScratch::new(g.num_nodes());
+        let (_, path) = router
+            .route(g, &ff, NodeId::new(0), NodeId::new(15), &mut scratch)
+            .unwrap();
+        let expected_ticks: u32 = path
+            .iter()
+            .map(|e| (ff[e.as_usize()].round() as u32).max(1))
+            .sum();
+
+        let dep = 28_800u32;
+        let batch = RoutedCarBatch {
+            trip_indices: vec![0],
+            departure_s: vec![dep],
+            path_offsets: vec![0, path.len() as u32],
+            path_edges: path,
+            record_visual: vec![false],
+        };
+        let res = run_spatial_fifo_queues(g, &ff, &batch, 4, 25, false).unwrap();
+        assert_eq!(res.completed_count, 1);
+        let actual_ticks = res.arrival_s[0] - dep;
+        assert_eq!(
+            actual_ticks, expected_ticks,
+            "lone car must exit at exact free-flow ticks without fake headway delay"
+        );
+    }
 }
