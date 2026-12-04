@@ -5,6 +5,7 @@ members = [
     "crates/city-store",
     "crates/city-ingest",
     "tools/cli",
+    "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
