@@ -31,6 +31,64 @@ export function App() {
     };
   }, [refreshCities, setIngestProgress, setSimProgress, setOptProgress]);
 
+  // Global keyboard shortcuts for effortless urban design & simulation playback
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      const target = ev.target as HTMLElement | null;
+      const isEditingText =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+      if (isEditingText) return;
+
+      const s = useAppStore.getState();
+
+      if (ev.key === "Escape") {
+        if (s.selectionMode) {
+          s.setSelectionMode(false);
+          s.setDraftBbox(null);
+        } else if (s.editorTool !== "inspect") {
+          s.clearDraftWaypoints();
+          s.setEditorTool("inspect");
+        } else if (s.error) {
+          s.clearError();
+        }
+        return;
+      }
+
+      if (ev.key === "Enter" && s.editorTool.startsWith("draw_") && s.draftWaypoints.length >= 2) {
+        ev.preventDefault();
+        void s.commitDraftLine();
+        return;
+      }
+
+      if (
+        (ev.key === "Backspace" || ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "z")) &&
+        s.editorTool.startsWith("draw_") &&
+        s.draftWaypoints.length > 0
+      ) {
+        ev.preventDefault();
+        s.undoDraftWaypoint();
+        return;
+      }
+
+      if (ev.code === "Space" && s.simResult) {
+        ev.preventDefault();
+        s.setIsPlaying(!s.isPlaying);
+        return;
+      }
+
+      if (ev.key.toLowerCase() === "x" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        s.toggleLayer("xray");
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   return (
     <main className="relative h-screen w-screen overflow-hidden bg-zinc-950">
       <MapCanvas />

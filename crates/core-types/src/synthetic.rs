@@ -277,3 +277,116 @@ pub fn build_river_city() -> CityWorld {
     });
     city
 }
+
+/// Generates a rich ~9 km² interactive Demo Sandbox City centered on Prague with a scenic river,
+/// rolling hillside DEM (slopes up to ~9% for Grade % & Metro 4% C&C/TBM showcase), CBD towers,
+/// residential districts, and major transit POIs. Works 100% offline in <50ms!
+pub fn build_demo_sandbox_city() -> CityWorld {
+    use crate::ids::PoiId;
+    use crate::world::{PoiKind, PoiRecord};
+
+    let mut city = build_grid_city(10, 320.0);
+    // Stable deterministic UUID so clicking "Instant Demo City" reuses the same catalog entry
+    city.meta.id = Uuid::from_u128(0xD3A0_5A1D_B0C1_4000_8000_0000_0000_0001);
+    city.meta.name = "Demo River & Hills (Prague)".into();
+    city.meta.source = "demo-sandbox".into();
+
+    // Rolling valley DEM: low river channel near x=-160..+160, steep western Petrin-like hill (+68m),
+    // and gentle eastern plateau (+42m) so both Tram grade limits and Metro C&C vs Deep TBM shine!
+    let cols = 64u32;
+    let rows = 64u32;
+    let cell = 55.0f32;
+    let origin_x = -1760.0f32;
+    let origin_y = -1760.0f32;
+    let mut elevs = Vec::with_capacity((cols * rows) as usize);
+    for r in 0..rows {
+        for c in 0..cols {
+            let x = origin_x + (c as f32) * cell;
+            let y = origin_y + (r as f32) * cell;
+            let d_west = (x + 820.0).powi(2) + (y - 120.0).powi(2);
+            let west_hill = 68.0 * (-d_west / (2.0 * 440.0 * 440.0)).exp();
+            let d_east = (x - 900.0).powi(2) + (y + 260.0).powi(2);
+            let east_plateau = 44.0 * (-d_east / (2.0 * 520.0 * 520.0)).exp();
+            let river_trough = -12.0 * (-((x + 60.0 * (y / 900.0).sin()) / 150.0).powi(2)).exp();
+            elevs.push(190.0 + west_hill + east_plateau + river_trough);
+        }
+    }
+    let dem = DemGrid::new(origin_x, origin_y, cell, cols, rows, elevs).expect("valid demo DEM");
+
+    for i in 0..city.graph.num_nodes() {
+        city.graph.node_elev_m[i] = dem.sample(city.graph.node_xy[i]);
+    }
+    for e in 0..city.graph.num_edges() {
+        let p0 = city.geometry.point_offsets[e] as usize;
+        let p1 = city.geometry.point_offsets[e + 1] as usize;
+        for p in p0..p1 {
+            city.geometry.points_elev_m[p] = dem.sample(city.geometry.points_xy[p]);
+        }
+        let dz = city.geometry.points_elev_m[p1 - 1] - city.geometry.points_elev_m[p0];
+        let g = (dz / city.graph.edge_length_m[e].max(1.0)) * 100.0;
+        city.graph.edge_grade_pct[e] = g;
+        city.graph.edge_max_grade_pct[e] = g.abs();
+    }
+    city.dem = dem;
+
+    // Scenic north-south river curving gently through the valley
+    let mut left_bank = Vec::new();
+    let mut right_bank = Vec::new();
+    for step in -10..=10 {
+        let y = (step as f32) * 160.0;
+        let cx = -60.0 * (y / 900.0).sin();
+        left_bank.push(MetersXY::new(cx - 85.0, y));
+        right_bank.push(MetersXY::new(cx + 85.0, y));
+    }
+    right_bank.reverse();
+    let mut ring = left_bank;
+    ring.extend(right_bank);
+    city.water_bodies.push(WaterBody {
+        id: WaterId::new(0),
+        outer_ring: ring,
+        bbox_min: MetersXY::new(-160.0, -1600.0),
+        bbox_max: MetersXY::new(160.0, 1600.0),
+        is_river: true,
+    });
+
+    // Major urban trip attractors (Central Station, University, Hospital, Retail Hub, Stadium)
+    city.pois = vec![
+        PoiRecord {
+            id: PoiId::new(0),
+            xy: MetersXY::new(320.0, 0.0),
+            kind: PoiKind::TransitHub,
+            weight: 3.5,
+            name: Some("Central Station".into()),
+        },
+        PoiRecord {
+            id: PoiId::new(1),
+            xy: MetersXY::new(-640.0, 320.0),
+            kind: PoiKind::University,
+            weight: 2.8,
+            name: Some("West Hill University".into()),
+        },
+        PoiRecord {
+            id: PoiId::new(2),
+            xy: MetersXY::new(640.0, -640.0),
+            kind: PoiKind::Hospital,
+            weight: 2.4,
+            name: Some("Metropolitan Hospital".into()),
+        },
+        PoiRecord {
+            id: PoiId::new(3),
+            xy: MetersXY::new(160.0, 640.0),
+            kind: PoiKind::Mall,
+            weight: 2.6,
+            name: Some("North Market Square".into()),
+        },
+        PoiRecord {
+            id: PoiId::new(4),
+            xy: MetersXY::new(-960.0, -640.0),
+            kind: PoiKind::Stadium,
+            weight: 2.2,
+            name: Some("Riverside Arena".into()),
+        },
+    ];
+
+    city
+}

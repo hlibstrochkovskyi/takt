@@ -25,6 +25,7 @@ pub fn run() {
             commands::cancel_ingest,
             commands::fetch_city_bbox,
             commands::import_city_pbf,
+            commands::load_demo_city,
             commands::get_roads_bin,
             commands::run_simulation,
             commands::cancel_simulation,

@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 const OVERPASS_MIRRORS: &[&str] = &[
+    "https://overpass.openstreetmap.fr/api/interpreter",
     "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 ];
@@ -86,7 +88,7 @@ fn query_overpass_cached(
         }
     }
 
-    let mut last_err = String::new();
+    let mut errs = Vec::new();
     for &mirror in OVERPASS_MIRRORS {
         if cancel.is_cancelled() {
             return Err(IngestError::Cancelled);
@@ -100,23 +102,31 @@ fn query_overpass_cached(
                         return Ok(parsed);
                     }
                     Err(err) => {
-                        last_err = format!("{mirror}: {err}");
+                        tracing::warn!("Overpass mirror error ({mirror}): {err}");
+                        errs.push(format!("{mirror}: {err}"));
                     }
                 },
-                Ok(_) => last_err = format!("{mirror}: empty response"),
-                Err(e) => last_err = format!("{mirror}: body read failed: {e}"),
+                Ok(_) => errs.push(format!("{mirror}: empty response")),
+                Err(e) => errs.push(format!("{mirror}: body read failed: {e}")),
             },
             Ok(resp) => {
-                last_err = format!("{mirror}: HTTP {}", resp.status());
+                let status = resp.status();
+                tracing::warn!("Overpass mirror HTTP {status} ({mirror})");
+                errs.push(format!("{mirror}: HTTP {status}"));
             }
             Err(e) => {
-                last_err = format!("{mirror}: {e}");
+                tracing::warn!("Overpass mirror request failed ({mirror}): {e}");
+                errs.push(format!("{mirror}: {e}"));
             }
         }
-        std::thread::sleep(Duration::from_millis(800));
+        std::thread::sleep(Duration::from_millis(600));
     }
 
-    Err(IngestError::Overpass(last_err))
+    Err(IngestError::Overpass(format!(
+        "All {} Overpass mirrors failed (last: {}). Try a smaller zone, import a local .osm.pbf, or load the Instant Demo City.",
+        errs.len(),
+        errs.last().map(|s| s.as_str()).unwrap_or("unknown error")
+    )))
 }
 
 fn format_bbox(b: &BBox) -> String {

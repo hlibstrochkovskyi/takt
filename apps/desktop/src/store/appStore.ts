@@ -100,6 +100,21 @@ interface AppStoreState {
   loadedPolicy: PolicySummary | null;
   useRlPolicy: boolean;
 
+  // UX & Layout ergonomics
+  isBrowserPreview: boolean;
+  leftPanelOpen: boolean;
+  rightPanelOpen: boolean;
+  simStale: boolean;
+  draftBbox: BBox | null;
+  mapCenter: { lon: number; lat: number };
+  hoveredEntity: {
+    title: string;
+    subtitle: string;
+    detail?: string;
+    x: number;
+    y: number;
+  } | null;
+
   selectionMode: boolean;
   selectedBbox: BBox | null;
   cityNameInput: string;
@@ -116,11 +131,20 @@ interface AppStoreState {
   cameraJumpTarget: { lon: number; lat: number; zoom: number; nonce: number } | null;
 
   refreshCities: () => Promise<void>;
+  loadInstantDemoCity: () => Promise<void>;
   loadCachedCity: (cityId: string) => Promise<void>;
   deleteCachedCity: (cityId: string) => Promise<void>;
   runOverpassIngest: () => Promise<void>;
   runPbfIngest: () => Promise<void>;
   cancelCurrentIngest: () => Promise<void>;
+  selectCurrentViewportBox: (halfKm?: number) => void;
+  setLeftPanelOpen: (open: boolean) => void;
+  setRightPanelOpen: (open: boolean) => void;
+  setDraftBbox: (bbox: BBox | null) => void;
+  setMapCenter: (lon: number, lat: number) => void;
+  setHoveredEntity: (
+    entity: { title: string; subtitle: string; detail?: string; x: number; y: number } | null,
+  ) => void;
 
   run24hSimulation: () => Promise<void>;
   cancelCurrentSimulation: () => Promise<void>;
@@ -256,6 +280,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   loadedPolicy: null,
   useRlPolicy: true,
 
+  isBrowserPreview: !api.isTauriRuntime(),
+  leftPanelOpen: true,
+  rightPanelOpen: true,
+  simStale: false,
+  draftBbox: null,
+  mapCenter: { lon: 14.42076, lat: 50.08804 },
+  hoveredEntity: null,
+
   selectionMode: false,
   selectedBbox: null,
   cityNameInput: "Selected Zone",
@@ -283,13 +315,106 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   cameraJumpTarget: null,
 
   refreshCities: async () => {
+    if (!api.isTauriRuntime()) {
+      set({ isBrowserPreview: true, cachedCities: [] });
+      return;
+    }
     try {
       const cities = await api.listCities();
-      set({ cachedCities: cities });
+      set({ isBrowserPreview: false, cachedCities: cities });
     } catch (err) {
       set({ error: String(err) });
     }
   },
+
+  loadInstantDemoCity: async () => {
+    if (!api.isTauriRuntime()) {
+      set({
+        error: "Desktop Rust engine unavailable in pure browser preview. Launch with `npm run tauri dev`.",
+      });
+      return;
+    }
+    set({
+      error: null,
+      isIngesting: true,
+      ingestProgress: {
+        stage: "Preparing",
+        fraction: 0.4,
+        message: "Synthesizing Demo River & Hills city...",
+      },
+    });
+    try {
+      const payload = await api.loadDemoCity();
+      const [roadBuffers, transitSnapshot] = await Promise.all([
+        api.getRoadsBinary(),
+        api.getTransitNetwork(),
+      ]);
+      const c = payload.meta.bbox;
+      set({
+        activeCity: payload,
+        roadBuffers,
+        transitSnapshot,
+        selectedLineId: null,
+        selectedLineProfile: null,
+        draftWaypoints: [],
+        editorTool: "inspect",
+        isochroneResult: null,
+        isochroneOriginLonLat: null,
+        gtfsStatusMessage: null,
+        economicsSummary: null,
+        isOptimizing: false,
+        optProgress: null,
+        optResult: null,
+        appliedParetoId: null,
+        pinnedBaselineName: null,
+        scenarioDiff: null,
+        simResult: null,
+        simStale: false,
+        edgeLoads: null,
+        trajectories: null,
+        isPlaying: false,
+        colorMode: "grade",
+        selectedBbox: c,
+        draftBbox: null,
+        selectionMode: false,
+        isIngesting: false,
+        ingestProgress: null,
+        cameraJumpTarget: {
+          lon: (c.min_lon + c.max_lon) * 0.5,
+          lat: (c.min_lat + c.max_lat) * 0.5,
+          zoom: 13.4,
+          nonce: Date.now(),
+        },
+      });
+      await get().refreshCities();
+    } catch (err) {
+      set({ error: String(err), isIngesting: false, ingestProgress: null });
+    }
+  },
+
+  selectCurrentViewportBox: (halfKm = 1.0) => {
+    const { mapCenter } = get();
+    const dLat = halfKm / 111.32;
+    const cosLat = Math.max(0.2, Math.cos((mapCenter.lat * Math.PI) / 180));
+    const dLon = halfKm / (111.32 * cosLat);
+    set({
+      selectedBbox: {
+        min_lon: mapCenter.lon - dLon,
+        min_lat: mapCenter.lat - dLat,
+        max_lon: mapCenter.lon + dLon,
+        max_lat: mapCenter.lat + dLat,
+      },
+      draftBbox: null,
+      selectionMode: false,
+      error: null,
+    });
+  },
+
+  setLeftPanelOpen: (open) => set({ leftPanelOpen: open }),
+  setRightPanelOpen: (open) => set({ rightPanelOpen: open }),
+  setDraftBbox: (bbox) => set({ draftBbox: bbox }),
+  setMapCenter: (lon, lat) => set({ mapCenter: { lon, lat } }),
+  setHoveredEntity: (entity) => set({ hoveredEntity: entity }),
 
   loadCachedCity: async (cityId: string) => {
     set({
@@ -323,6 +448,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         pinnedBaselineName: null,
         scenarioDiff: null,
         simResult: null,
+        simStale: false,
         edgeLoads: null,
         trajectories: null,
         isPlaying: false,
@@ -381,17 +507,46 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         fetchDem,
         includeBuildings,
       });
-      const roadBuffers = await api.getRoadsBinary();
+      const [roadBuffers, transitSnapshot] = await Promise.all([
+        api.getRoadsBinary(),
+        api.getTransitNetwork(),
+      ]);
+      const c = payload.meta.bbox;
       set({
         activeCity: payload,
         roadBuffers,
+        transitSnapshot,
+        selectedLineId: null,
+        selectedLineProfile: null,
+        draftWaypoints: [],
+        editorTool: "inspect",
+        isochroneResult: null,
+        isochroneOriginLonLat: null,
+        gtfsStatusMessage: null,
+        economicsSummary: null,
+        isOptimizing: false,
+        optProgress: null,
+        optResult: null,
+        appliedParetoId: null,
+        pinnedBaselineName: null,
+        scenarioDiff: null,
         simResult: null,
+        simStale: false,
         edgeLoads: null,
         trajectories: null,
         isPlaying: false,
+        colorMode: "roadClass",
+        selectedBbox: c,
+        draftBbox: null,
         selectionMode: false,
         isIngesting: false,
         ingestProgress: null,
+        cameraJumpTarget: {
+          lon: (c.min_lon + c.max_lon) * 0.5,
+          lat: (c.min_lat + c.max_lat) * 0.5,
+          zoom: 13.0,
+          nonce: Date.now(),
+        },
       });
       await get().refreshCities();
     } catch (err) {
@@ -420,17 +575,46 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         bbox: selectedBbox,
         fetchDem,
       });
-      const roadBuffers = await api.getRoadsBinary();
+      const [roadBuffers, transitSnapshot] = await Promise.all([
+        api.getRoadsBinary(),
+        api.getTransitNetwork(),
+      ]);
+      const c = payload.meta.bbox;
       set({
         activeCity: payload,
         roadBuffers,
+        transitSnapshot,
+        selectedLineId: null,
+        selectedLineProfile: null,
+        draftWaypoints: [],
+        editorTool: "inspect",
+        isochroneResult: null,
+        isochroneOriginLonLat: null,
+        gtfsStatusMessage: null,
+        economicsSummary: null,
+        isOptimizing: false,
+        optProgress: null,
+        optResult: null,
+        appliedParetoId: null,
+        pinnedBaselineName: null,
+        scenarioDiff: null,
         simResult: null,
+        simStale: false,
         edgeLoads: null,
         trajectories: null,
         isPlaying: false,
+        colorMode: "roadClass",
+        selectedBbox: c,
+        draftBbox: null,
         selectionMode: false,
         isIngesting: false,
         ingestProgress: null,
+        cameraJumpTarget: {
+          lon: (c.min_lon + c.max_lon) * 0.5,
+          lat: (c.min_lat + c.max_lat) * 0.5,
+          zoom: 13.0,
+          nonce: Date.now(),
+        },
       });
       await get().refreshCities();
     } catch (err) {
@@ -473,6 +657,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       ]);
       set({
         simResult: result,
+        simStale: false,
         edgeLoads,
         trajectories,
         isSimulating: false,
@@ -536,9 +721,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (!mode) return;
 
     const prefix = mode === "Metro" ? "M" : mode === "Tram" ? "T" : mode === "Brt" ? "BRT" : "B";
-    const countOfMode =
-      (transitSnapshot?.lines.filter((l) => l.mode === mode).length ?? 0) + 1;
-    const name = `${prefix}${countOfMode}`;
+    const existingNums = (transitSnapshot?.lines ?? [])
+      .filter((l) => l.mode === mode)
+      .map((l) => {
+        const m = l.name.match(/(\d+)$/);
+        return m ? Number(m[1]) : 0;
+      });
+    const nextNum = Math.max(0, ...existingNums) + 1;
+    const name = `${prefix}${nextNum}`;
 
     try {
       const snap = await api.addTransitLine({
@@ -550,11 +740,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         locked: draftLocked,
       });
       const created = snap.lines[snap.lines.length - 1];
-      set({
+      set((s) => ({
         transitSnapshot: snap,
         draftWaypoints: [],
+        simStale: s.simResult !== null,
         error: null,
-      });
+      }));
       void get().refreshEconomics();
       if (created) {
         void get().selectLineForProfile(created.id);
@@ -578,6 +769,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         capacityVehicles: cap,
       });
       set({ transitSnapshot: snap, error: null });
+      void get().refreshEconomics();
     } catch (err) {
       set({ error: String(err) });
     }
@@ -599,7 +791,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         peakHeadwayS,
         offpeakHeadwayS: Math.round(peakHeadwayS * 1.5),
       });
-      set({ transitSnapshot: snap, error: null });
+      set((s) => ({
+        transitSnapshot: snap,
+        simStale: s.simResult !== null,
+        error: null,
+      }));
+      void get().refreshEconomics();
     } catch (err) {
       set({ error: String(err) });
     }
@@ -608,7 +805,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   toggleLineDedicated: async (lineId, dedicated) => {
     try {
       const snap = await api.updateTransitLine({ lineId, dedicatedLane: dedicated });
-      set({ transitSnapshot: snap, error: null });
+      set((s) => ({
+        transitSnapshot: snap,
+        simStale: s.simResult !== null,
+        error: null,
+      }));
+      void get().refreshEconomics();
     } catch (err) {
       set({ error: String(err) });
     }
@@ -618,12 +820,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     try {
       const snap = await api.deleteTransitLine(lineId);
       const sel = get().selectedLineId === lineId ? null : get().selectedLineId;
-      set({
+      set((s) => ({
         transitSnapshot: snap,
         selectedLineId: sel,
-        selectedLineProfile: sel === null ? null : get().selectedLineProfile,
+        selectedLineProfile: sel === null ? null : s.selectedLineProfile,
+        simStale: s.simResult !== null,
         error: null,
-      });
+      }));
+      void get().refreshEconomics();
     } catch (err) {
       set({ error: String(err) });
     }
@@ -633,6 +837,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     try {
       const snap = await api.deleteDepot(depotId);
       set({ transitSnapshot: snap, error: null });
+      void get().refreshEconomics();
     } catch (err) {
       set({ error: String(err) });
     }
@@ -641,13 +846,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   clearTransitNetwork: async () => {
     try {
       const snap = await api.clearTransit();
-      set({
+      set((s) => ({
         transitSnapshot: snap,
         selectedLineId: null,
         selectedLineProfile: null,
         gtfsStatusMessage: null,
+        simStale: s.simResult !== null,
         error: null,
-      });
+      }));
+      void get().refreshEconomics();
     } catch (err) {
       set({ error: String(err) });
     }
@@ -663,13 +870,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (!path) return;
     try {
       const res = await api.importGtfsZip(path);
-      set({
+      set((s) => ({
         transitSnapshot: res.snapshot,
         selectedLineId: null,
         selectedLineProfile: null,
+        simStale: s.simResult !== null,
         gtfsStatusMessage: `Imported ${res.imported_lines} lines (${res.imported_stops} stops, ${res.skipped_routes} skipped)`,
         error: null,
-      });
+      }));
+      void get().refreshEconomics();
     } catch (err) {
       set({ error: String(err) });
     }
@@ -718,7 +927,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   clearIsochrone: () => set({ isochroneResult: null, isochroneOriginLonLat: null }),
 
-  setOptimizerOpen: (open) => set({ optimizerOpen: open }),
+  setOptimizerOpen: (open) =>
+    set((s) => ({
+      optimizerOpen: open,
+      rightPanelOpen: open ? true : s.rightPanelOpen,
+    })),
   updateEconParams: (patch) => {
     set((s) => ({ econParams: { ...s.econParams, ...patch } }));
     void get().refreshEconomics();
@@ -815,14 +1028,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   applyParetoAlt: async (solutionId) => {
     try {
       const res = await api.applyParetoSolution(solutionId);
-      set({
+      set((s) => ({
         transitSnapshot: res.snapshot,
         economicsSummary: res.economics,
         appliedParetoId: solutionId,
         selectedLineId: null,
         selectedLineProfile: null,
+        simStale: s.simResult !== null,
         error: null,
-      });
+      }));
     } catch (err) {
       set({ error: String(err) });
     }

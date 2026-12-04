@@ -251,6 +251,29 @@ pub async fn import_city_pbf(
 }
 
 #[tauri::command]
+pub async fn load_demo_city(state: State<'_, AppState>) -> Result<LoadedCityPayload, String> {
+    let store = state.store.clone();
+    let (world, elapsed_ms) = tokio::task::spawn_blocking(move || {
+        let t0 = std::time::Instant::now();
+        let demo = core_types::synthetic::build_demo_sandbox_city();
+        let _ = store.save_city(&demo);
+        Ok::<_, String>((demo, t0.elapsed().as_secs_f64() * 1000.0))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let arc_world = Arc::new(world);
+    state.set_world(Arc::clone(&arc_world));
+    Ok(build_payload(
+        &arc_world,
+        vec![StageTiming {
+            stage: "load_demo_city".into(),
+            duration_ms: elapsed_ms,
+        }],
+    ))
+}
+
+#[tauri::command]
 pub fn get_roads_bin(state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
     let world = state
         .current_world()

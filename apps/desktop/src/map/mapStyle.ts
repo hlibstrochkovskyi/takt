@@ -2,12 +2,13 @@ import type { StyleSpecification } from "maplibre-gl";
 
 /**
  * Custom dark urban-analytics vector map style backed by free OpenFreeMap planet tiles.
- * Supports toggling 3D building extrusion and translucent X-Ray surface mode.
+ * Includes crisp district, river, and street labels plus translucent X-Ray surface mode.
  */
 export function buildDarkUrbanStyle(): StyleSpecification {
   return {
     version: 8,
     name: "UrbanSim Dark",
+    glyphs: "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
     sources: {
       openmaptiles: {
         type: "vector",
@@ -108,6 +109,76 @@ export function buildDarkUrbanStyle(): StyleSpecification {
           "line-dasharray": [3, 2],
           "line-width": 1,
           "line-opacity": 0.45,
+        },
+      },
+      {
+        id: "label-water",
+        type: "symbol",
+        source: "openmaptiles",
+        "source-layer": "water_name",
+        minzoom: 11,
+        layout: {
+          "text-field": ["coalesce", ["get", "name:en"], ["get", "name"]],
+          "text-font": ["Noto Sans Regular"],
+          "text-size": 11,
+          "symbol-placement": "line",
+        },
+        paint: {
+          "text-color": "#38bdf8",
+          "text-opacity": 0.55,
+          "text-halo-color": "#090a0f",
+          "text-halo-width": 1.4,
+        },
+      },
+      {
+        id: "label-streets",
+        type: "symbol",
+        source: "openmaptiles",
+        "source-layer": "transportation_name",
+        minzoom: 13.2,
+        layout: {
+          "text-field": ["coalesce", ["get", "name:en"], ["get", "name"]],
+          "text-font": ["Noto Sans Regular"],
+          "text-size": ["interpolate", ["linear"], ["zoom"], 13, 9.5, 16, 11.5],
+          "symbol-placement": "line",
+          "text-max-angle": 30,
+        },
+        paint: {
+          "text-color": "#94a3b8",
+          "text-opacity": 0.72,
+          "text-halo-color": "#090a0f",
+          "text-halo-width": 1.6,
+        },
+      },
+      {
+        id: "label-places",
+        type: "symbol",
+        source: "openmaptiles",
+        "source-layer": "place",
+        filter: ["in", "class", "city", "town", "suburb", "neighbourhood", "quarter"],
+        minzoom: 10,
+        layout: {
+          "text-field": ["coalesce", ["get", "name:en"], ["get", "name"]],
+          "text-font": ["Noto Sans Regular"],
+          "text-size": [
+            "match",
+            ["get", "class"],
+            "city",
+            14,
+            "town",
+            12.5,
+            "suburb",
+            11,
+            10,
+          ],
+          "text-transform": "uppercase",
+          "text-letter-spacing": 0.08,
+        },
+        paint: {
+          "text-color": "#cbd5e1",
+          "text-opacity": 0.78,
+          "text-halo-color": "#090a0f",
+          "text-halo-width": 2.0,
         },
       },
     ],

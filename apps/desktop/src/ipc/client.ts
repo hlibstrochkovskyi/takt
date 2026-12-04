@@ -33,8 +33,16 @@ import type {
   TransitNetworkSnapshotDto,
 } from "./types";
 
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
 export async function listCities(): Promise<CachedCitySummary[]> {
   return invoke<CachedCitySummary[]>("list_cities");
+}
+
+export async function loadDemoCity(): Promise<LoadedCityPayload> {
+  return invoke<LoadedCityPayload>("load_demo_city");
 }
 
 export async function loadCity(cityId: string): Promise<LoadedCityPayload> {
@@ -258,18 +266,21 @@ export async function computeIsochrone(params: {
 export async function onIngestProgress(
   handler: (progress: IngestProgress) => void,
 ): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
   return listen<IngestProgress>("ingest:progress", (ev) => handler(ev.payload));
 }
 
 export async function onSimProgress(
   handler: (progress: SimProgress) => void,
 ): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
   return listen<SimProgress>("sim:progress", (ev) => handler(ev.payload));
 }
 
 export async function onOptProgress(
   handler: (progress: OptimizerProgress) => void,
 ): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
   return listen<OptimizerProgress>("opt:progress", (ev) => handler(ev.payload));
 }
 

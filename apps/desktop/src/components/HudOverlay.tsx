@@ -1,19 +1,28 @@
+import { useState } from "react";
 import {
   Activity,
   AlertTriangle,
   BoxSelect,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Coins,
   Compass,
+  Crosshair,
   Database,
   Download,
   Eye,
   FileUp,
   GitCompare,
+  Info,
   Layers,
   Lock,
   MapPin,
   Mountain,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Pin,
   Play,
   Route,
@@ -24,6 +33,7 @@ import {
   Unlock,
   Warehouse,
   X,
+  Zap,
 } from "lucide-react";
 import type { EditorTool, TransitMode } from "../ipc/types";
 import { estimateBboxAreaKm2, useAppStore } from "../store/appStore";
@@ -104,6 +114,7 @@ export function HudOverlay() {
     cachedCities,
     activeCity,
     simResult,
+    simStale,
     isSimulating,
     simProgress,
     simPopulation,
@@ -125,6 +136,11 @@ export function HudOverlay() {
     optimizerOpen,
     pinnedBaselineName,
     scenarioDiff,
+    isBrowserPreview,
+    leftPanelOpen,
+    rightPanelOpen,
+    draftBbox,
+    hoveredEntity,
     selectionMode,
     selectedBbox,
     cityNameInput,
@@ -161,6 +177,10 @@ export function HudOverlay() {
     setCityNameInput,
     setFetchDem,
     setIncludeBuildings,
+    loadInstantDemoCity,
+    selectCurrentViewportBox,
+    setLeftPanelOpen,
+    setRightPanelOpen,
     runOverpassIngest,
     runPbfIngest,
     cancelCurrentIngest,
@@ -177,30 +197,61 @@ export function HudOverlay() {
     jumpTo,
   } = useAppStore();
 
-  const selectedAreaKm2 = selectedBbox ? estimateBboxAreaKm2(selectedBbox) : 0;
+  const [ingestionExpanded, setIngestionExpanded] = useState(false);
+  const showIngestionBody = !activeCity || ingestionExpanded || isIngesting || selectionMode;
+  const activeBoxForArea = draftBbox ?? selectedBbox;
+  const selectedAreaKm2 = activeBoxForArea ? estimateBboxAreaKm2(activeBoxForArea) : 0;
 
   return (
     <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-3">
-      {/* Top Bar */}
-      <div className="flex items-center justify-between gap-3">
-        <div className="pointer-events-auto flex items-center gap-2 rounded-xl border border-zinc-800/90 bg-zinc-950/85 px-3 py-2 backdrop-blur-md shadow-xl">
-          <Route className="h-4 w-4 text-sky-400" />
-          <span className="text-xs font-semibold tracking-wide text-zinc-100 uppercase">
-            Urban Mobility Engine
+      {/* Floating Map Entity Hover Tooltip */}
+      {hoveredEntity && (
+        <div
+          className="pointer-events-none fixed z-30 max-w-xs rounded-lg border border-zinc-700/90 bg-zinc-950/95 px-2.5 py-1.5 text-[11px] shadow-2xl backdrop-blur-md"
+          style={{
+            left: Math.min(hoveredEntity.x + 14, window.innerWidth - 260),
+            top: Math.max(56, hoveredEntity.y - 12),
+          }}
+        >
+          <div className="font-semibold text-zinc-100">{hoveredEntity.title}</div>
+          <div className="font-mono text-[10px] text-sky-300">{hoveredEntity.subtitle}</div>
+          {hoveredEntity.detail && (
+            <div className="mt-0.5 text-[10px] text-zinc-400">{hoveredEntity.detail}</div>
+          )}
+        </div>
+      )}
+
+      {/* Top Bar — clean single-row layout fitting 1024px–4K without overflow */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="pointer-events-auto flex items-center gap-2 rounded-xl border border-zinc-800/90 bg-zinc-950/88 px-2.5 py-1.5 backdrop-blur-md shadow-xl min-w-0">
+          <button
+            onClick={() => setLeftPanelOpen(!leftPanelOpen)}
+            className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white transition-colors"
+            title={leftPanelOpen ? "Collapse left panel" : "Expand left panel"}
+          >
+            {leftPanelOpen ? (
+              <PanelLeftClose className="h-4 w-4" />
+            ) : (
+              <PanelLeftOpen className="h-4 w-4" />
+            )}
+          </button>
+          <Route className="h-4 w-4 shrink-0 text-sky-400" />
+          <span className="text-xs font-semibold tracking-wide text-zinc-100 uppercase whitespace-nowrap">
+            Urban Mobility
           </span>
           <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono text-emerald-400">
             v1.0
           </span>
           {activeCity && (
-            <span className="ml-2 border-l border-zinc-800 pl-2 text-xs text-sky-300 font-medium">
-              {activeCity.meta.name} ({activeCity.meta.area_km2.toFixed(1)} km²)
+            <span className="ml-1 truncate border-l border-zinc-800 pl-2 text-xs text-sky-300 font-medium max-w-44">
+              {activeCity.meta.name}
             </span>
           )}
         </div>
 
         {/* Interactive Transit & Isochrone Tool Rail (when city is loaded) */}
         {activeCity && (
-          <div className="pointer-events-auto flex items-center gap-1 rounded-xl border border-zinc-800/90 bg-zinc-950/90 px-2 py-1.5 backdrop-blur-md shadow-xl">
+          <div className="pointer-events-auto flex items-center gap-0.5 rounded-xl border border-zinc-800/90 bg-zinc-950/90 px-1.5 py-1.5 backdrop-blur-md shadow-xl">
             {(
               [
                 ["inspect", "Inspect"],
@@ -215,7 +266,7 @@ export function HudOverlay() {
               <button
                 key={tool}
                 onClick={() => setEditorTool(tool)}
-                className={`rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
+                className={`rounded-lg px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
                   editorTool === tool
                     ? tool === "draw_metro"
                       ? "bg-violet-500 text-white"
@@ -237,39 +288,34 @@ export function HudOverlay() {
           </div>
         )}
 
-        <div className="pointer-events-auto flex items-center gap-1.5 rounded-xl border border-zinc-800/90 bg-zinc-950/85 px-2 py-1.5 backdrop-blur-md shadow-xl">
-          {QUICK_CITIES.map((c) => (
-            <button
-              key={c.name}
-              onClick={() => {
-                setCityNameInput(c.name);
-                jumpTo(c.lon, c.lat, 12.8);
-              }}
-              className="rounded-lg px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800 hover:text-white transition-colors"
-            >
-              {c.name}
-            </button>
-          ))}
-          <div className="mx-1 h-4 w-px bg-zinc-800" />
+        <div className="pointer-events-auto flex items-center gap-1.5 rounded-xl border border-zinc-800/90 bg-zinc-950/88 px-2 py-1.5 backdrop-blur-md shadow-xl shrink-0">
           <button
-            onClick={() => setSelectionMode(!selectionMode)}
-            className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+            onClick={() => {
+              const next = !selectionMode;
+              setSelectionMode(next);
+              if (next) {
+                setLeftPanelOpen(true);
+                setIngestionExpanded(true);
+              }
+            }}
+            className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
               selectionMode
                 ? "bg-sky-500 text-zinc-950"
                 : "bg-zinc-800/90 text-zinc-200 hover:bg-zinc-700"
             }`}
+            title="Drag a bounding box on the map (Esc to cancel)"
           >
             <BoxSelect className="h-3.5 w-3.5" />
-            {selectionMode ? "Drag on Map..." : "Select Zone"}
+            {selectionMode ? "Drag Box..." : "Select Zone"}
           </button>
           <button
             onClick={() => toggleLayer("xray")}
-            className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+            className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
               layers.xray
                 ? "bg-violet-500 text-white"
                 : "bg-zinc-800/90 text-zinc-200 hover:bg-zinc-700"
             }`}
-            title="Toggle translucent surface X-Ray mode"
+            title="Toggle translucent surface X-Ray mode (Shortcut: X)"
           >
             <Eye className="h-3.5 w-3.5" />
             X-Ray
@@ -278,12 +324,12 @@ export function HudOverlay() {
             <>
               <button
                 onClick={() => setOptimizerOpen(!optimizerOpen)}
-                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
+                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
                   optimizerOpen
                     ? "bg-amber-400 text-zinc-950"
                     : "bg-violet-600 text-white hover:bg-violet-500"
                 }`}
-                title="Open Lock & Optimize multi-objective Pareto studio"
+                title="Switch to Lock & Optimize Pareto studio"
               >
                 <Sparkles className="h-3.5 w-3.5" />
                 Optimize
@@ -293,7 +339,7 @@ export function HudOverlay() {
                 onClick={() =>
                   void (pinnedBaselineName ? clearBaselineA() : pinCurrentAsBaselineA())
                 }
-                className={`flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors disabled:opacity-35 ${
+                className={`flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors disabled:opacity-35 whitespace-nowrap ${
                   pinnedBaselineName
                     ? "bg-emerald-500/25 border border-emerald-500/50 text-emerald-200"
                     : "bg-zinc-800/90 text-zinc-200 hover:bg-zinc-700"
@@ -309,8 +355,50 @@ export function HudOverlay() {
               </button>
             </>
           )}
+          <button
+            onClick={() => setRightPanelOpen(!rightPanelOpen)}
+            className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white transition-colors"
+            title={rightPanelOpen ? "Collapse right panel" : "Expand right panel"}
+          >
+            {rightPanelOpen ? (
+              <PanelRightClose className="h-4 w-4" />
+            ) : (
+              <PanelRightOpen className="h-4 w-4" />
+            )}
+          </button>
         </div>
       </div>
+
+      {/* Global Floating Status / Error Toast (always visible above map, never hidden under scroll!) */}
+      {(error || isBrowserPreview) && (
+        <div className="mt-2 flex flex-col items-center gap-1.5">
+          {isBrowserPreview && (
+            <div className="pointer-events-auto flex items-center gap-2 rounded-xl border border-sky-500/40 bg-zinc-950/92 px-3.5 py-1.5 text-xs text-sky-200 backdrop-blur-md shadow-xl">
+              <Info className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+              <span>
+                Browser UI preview mode — launch via{" "}
+                <code className="rounded bg-zinc-800 px-1 py-0.5 font-mono text-[11px] text-emerald-300">
+                  npm run tauri dev
+                </code>{" "}
+                for the native Rust simulation engine.
+              </span>
+            </div>
+          )}
+          {error && (
+            <div className="pointer-events-auto flex max-w-xl items-start gap-2 rounded-xl border border-rose-500/50 bg-rose-950/92 px-3.5 py-2 text-xs text-rose-100 backdrop-blur-md shadow-2xl">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+              <span className="break-words">{error}</span>
+              <button
+                onClick={clearError}
+                className="ml-2 rounded p-0.5 text-rose-300 hover:bg-rose-900 hover:text-white shrink-0"
+                title="Dismiss (Esc)"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Active Drafting / Depot / Isochrone Floating Contextual Bar */}
       {activeCity && editorTool !== "inspect" && (
@@ -320,7 +408,10 @@ export function HudOverlay() {
               <>
                 <TrainFront className="h-3.5 w-3.5 text-sky-400" />
                 <span className="text-zinc-200 font-medium">
-                  Click map to add stations ({draftWaypoints.length} pts)
+                  Click map to place stops ({draftWaypoints.length} pts)
+                </span>
+                <span className="hidden xl:inline font-mono text-[10px] text-zinc-500">
+                  Enter: build · Backspace: undo · Esc: exit
                 </span>
                 {(editorTool === "draw_tram" || editorTool === "draw_brt") && (
                   <label className="flex items-center gap-1 text-[11px] text-zinc-300 cursor-pointer">
@@ -442,15 +533,23 @@ export function HudOverlay() {
 
       {/* Middle Row */}
       <div className="my-2.5 flex flex-1 items-start justify-between gap-3 overflow-hidden">
-        {/* Left Panel: Ingestion, Simulation Runner & Catalog */}
-        <div className="pointer-events-auto flex max-h-full w-80 flex-col gap-2.5 overflow-y-auto rounded-xl border border-zinc-800/90 bg-zinc-950/85 p-3 backdrop-blur-md shadow-xl">
-          {/* Simulation Runner Section */}
-          {activeCity && (
-            <div className="space-y-2 border-b border-zinc-800/80 pb-2.5">
-              <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-emerald-300">
-                <Activity className="h-3.5 w-3.5" />
-                24h Demand &amp; Traffic Sim
-              </h2>
+        {/* Left Panel: Simulation Runner, Transit Network & Collapsible Ingestion/Catalog */}
+        {leftPanelOpen ? (
+          <div className="pointer-events-auto flex max-h-full w-80 flex-col gap-2.5 overflow-y-auto rounded-xl border border-zinc-800/90 bg-zinc-950/88 p-3 backdrop-blur-md shadow-xl">
+            {/* Simulation Runner Section */}
+            {activeCity && (
+              <div className="space-y-2 border-b border-zinc-800/80 pb-2.5">
+                <div className="flex items-center justify-between">
+                  <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-emerald-300">
+                    <Activity className="h-3.5 w-3.5" />
+                    24h Demand &amp; Traffic Sim
+                  </h2>
+                  {simStale && (
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[9px] text-amber-300">
+                      Outdated
+                    </span>
+                  )}
+                </div>
 
               <div className="space-y-1.5 text-[11px]">
                 <div className="flex justify-between text-zinc-300">
@@ -487,10 +586,14 @@ export function HudOverlay() {
               <button
                 disabled={isSimulating || isIngesting}
                 onClick={() => void run24hSimulation()}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40 transition-colors"
+                className={`flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-zinc-950 disabled:opacity-40 transition-colors ${
+                  simStale
+                    ? "bg-amber-400 hover:bg-amber-300"
+                    : "bg-emerald-500 hover:bg-emerald-400"
+                }`}
               >
                 <Play className="h-3.5 w-3.5" />
-                Run 24h Equilibrium Simulation
+                {simStale ? "Re-run 24h Sim (Network Updated)" : "Run 24h Equilibrium Simulation"}
               </button>
 
               {isSimulating && simProgress && (
@@ -725,163 +828,237 @@ export function HudOverlay() {
             </div>
           )}
 
-          {/* City Ingestion Section */}
-          <div className="flex items-center justify-between">
+          {/* City Ingestion & Catalog Section (collapsible when a city is loaded) */}
+          <button
+            onClick={() => setIngestionExpanded(!showIngestionBody)}
+            className="flex w-full items-center justify-between text-left"
+          >
             <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-300">
+              {showIngestionBody ? (
+                <ChevronDown className="h-3.5 w-3.5 text-zinc-500" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 text-zinc-500" />
+              )}
               <Download className="h-3.5 w-3.5 text-sky-400" />
-              City Ingestion
+              City Ingestion &amp; Catalog ({cachedCities.length})
             </h2>
-            {selectedBbox && (
+            {activeBoxForArea && (
               <span className="font-mono text-[11px] text-sky-300">
                 {selectedAreaKm2.toFixed(2)} km²
               </span>
             )}
-          </div>
+          </button>
 
-          <input
-            type="text"
-            value={cityNameInput}
-            onChange={(e) => setCityNameInput(e.target.value)}
-            placeholder="Zone name..."
-            className="w-full rounded-lg border border-zinc-800 bg-zinc-900/90 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-sky-500 focus:outline-none"
-          />
+          {showIngestionBody && (
+            <div className="space-y-2">
+              {/* Zero-friction 1-click Instant Demo City (works 100% offline!) */}
+              <button
+                disabled={isIngesting || isSimulating || isBrowserPreview}
+                onClick={() => void loadInstantDemoCity()}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-950/50 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-900/60 disabled:opacity-40 transition-colors"
+                title="Instantly load a 9 km² river & hills demo city with zero network wait"
+              >
+                <Zap className="h-3.5 w-3.5 text-emerald-400" />
+                Load Instant Demo City (Offline)
+              </button>
 
-          <div className="flex items-center gap-4 text-[11px] text-zinc-300">
-            <label className="flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={fetchDem}
-                onChange={(e) => setFetchDem(e.target.checked)}
-                className="accent-sky-500"
-              />
-              DEM Elevation
-            </label>
-            <label className="flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={includeBuildings}
-                onChange={(e) => setIncludeBuildings(e.target.checked)}
-                className="accent-sky-500"
-              />
-              Buildings (OSM)
-            </label>
-          </div>
-
-          {selectedAreaKm2 > 40 && (
-            <div className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-200">
-              Zone is {selectedAreaKm2.toFixed(0)} km². Prefer local{" "}
-              <span className="font-mono">.osm.pbf</span> import for zones &gt;40 km².
-            </div>
-          )}
-
-          <div className="flex gap-2">
-            <button
-              disabled={!selectedBbox || isIngesting || isSimulating}
-              onClick={() => void runOverpassIngest()}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-40 transition-colors"
-            >
-              <Download className="h-3.5 w-3.5" />
-              Fetch Overpass
-            </button>
-            <button
-              disabled={!selectedBbox || isIngesting || isSimulating}
-              onClick={() => void runPbfIngest()}
-              className="flex items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 transition-colors"
-            >
-              <FileUp className="h-3.5 w-3.5" />
-              .PBF
-            </button>
-          </div>
-
-          {isIngesting && ingestProgress && (
-            <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-900/80 p-2">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="text-sky-300 font-medium">{ingestProgress.stage}</span>
+              {/* Quick city camera presets + 1-click 4km² viewport selection */}
+              <div className="flex flex-wrap items-center gap-1">
+                {QUICK_CITIES.map((c) => (
+                  <button
+                    key={c.name}
+                    onClick={() => {
+                      setCityNameInput(c.name);
+                      jumpTo(c.lon, c.lat, 13.0);
+                    }}
+                    className="rounded-md border border-zinc-800 bg-zinc-900/70 px-1.5 py-0.5 text-[10px] text-zinc-300 hover:border-sky-500/50 hover:text-white transition-colors"
+                  >
+                    {c.name}
+                  </button>
+                ))}
                 <button
-                  onClick={() => void cancelCurrentIngest()}
-                  className="text-rose-400 hover:text-rose-300 text-[10px] uppercase font-semibold"
+                  onClick={() => selectCurrentViewportBox(1.0)}
+                  className="ml-auto flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-950/40 px-1.5 py-0.5 text-[10px] font-medium text-sky-300 hover:bg-sky-900/50"
+                  title="Select a 2×2 km (4 km²) zone centered on your current map view"
                 >
-                  Cancel
+                  <Crosshair className="h-3 w-3" />
+                  Use View (4 km²)
                 </button>
               </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
-                <div
-                  className="h-full bg-sky-400 transition-all duration-200"
-                  style={{ width: `${Math.round(ingestProgress.fraction * 100)}%` }}
-                />
+
+              <input
+                type="text"
+                value={cityNameInput}
+                onChange={(e) => setCityNameInput(e.target.value)}
+                placeholder="Zone name..."
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900/90 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-sky-500 focus:outline-none"
+              />
+
+              <div className="flex items-center gap-4 text-[11px] text-zinc-300">
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={fetchDem}
+                    onChange={(e) => setFetchDem(e.target.checked)}
+                    className="accent-sky-500"
+                  />
+                  DEM Elevation
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeBuildings}
+                    onChange={(e) => setIncludeBuildings(e.target.checked)}
+                    className="accent-sky-500"
+                  />
+                  Buildings (OSM)
+                </label>
               </div>
-              <p className="text-[10px] text-zinc-400 truncate">{ingestProgress.message}</p>
-            </div>
-          )}
 
-          {error && (
-            <div className="flex items-start justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-950/40 p-2 text-[11px] text-rose-200">
-              <span className="break-words">{error}</span>
-              <button onClick={clearError} className="text-rose-300 hover:text-white shrink-0">
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          )}
+              {selectedAreaKm2 > 40 && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-200">
+                  Zone is {selectedAreaKm2.toFixed(0)} km². Prefer local{" "}
+                  <span className="font-mono">.osm.pbf</span> import for zones &gt;40 km².
+                </div>
+              )}
 
-          {/* Cached Cities Catalog */}
-          <div className="mt-1 border-t border-zinc-800/80 pt-2">
-            <h3 className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              <Database className="h-3 w-3" />
-              Cached Cities ({cachedCities.length})
-            </h3>
-            {cachedCities.length === 0 ? (
-              <p className="text-[11px] text-zinc-500">
-                Click &ldquo;Select Zone&rdquo;, drag a box over any city, and fetch OSM + DEM.
-              </p>
-            ) : (
-              <div className="space-y-1 max-h-44 overflow-y-auto pr-0.5">
-                {cachedCities.map((c) => {
-                  const isActive = activeCity?.meta.id === c.id;
-                  return (
-                    <div
-                      key={c.id}
-                      className={`group flex items-center justify-between rounded-lg border px-2 py-1.5 text-xs transition-colors ${
-                        isActive
-                          ? "border-sky-500/60 bg-sky-950/40 text-sky-100"
-                          : "border-zinc-800/80 bg-zinc-900/50 text-zinc-300 hover:border-zinc-700"
-                      }`}
+              <div className="flex gap-2">
+                <button
+                  disabled={!selectedBbox || isIngesting || isSimulating || isBrowserPreview}
+                  onClick={() => void runOverpassIngest()}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-40 transition-colors"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Fetch Overpass
+                </button>
+                <button
+                  disabled={!selectedBbox || isIngesting || isSimulating || isBrowserPreview}
+                  onClick={() => void runPbfIngest()}
+                  className="flex items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 transition-colors"
+                >
+                  <FileUp className="h-3.5 w-3.5" />
+                  .PBF
+                </button>
+              </div>
+
+              {isIngesting && ingestProgress && (
+                <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-900/80 p-2">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-sky-300 font-medium">{ingestProgress.stage}</span>
+                    <button
+                      onClick={() => void cancelCurrentIngest()}
+                      className="text-rose-400 hover:text-rose-300 text-[10px] uppercase font-semibold"
                     >
-                      <button
-                        onClick={() => void loadCachedCity(c.id)}
-                        className="flex-1 text-left truncate"
-                      >
-                        <div className="font-medium truncate">{c.name}</div>
-                        <div className="font-mono text-[10px] text-zinc-400">
-                          {c.area_km2.toFixed(1)} km² · {(c.num_edges / 1000).toFixed(1)}k edges ·{" "}
-                          {(c.file_size_bytes / (1024 * 1024)).toFixed(1)} MB
+                      Cancel
+                    </button>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                    <div
+                      className="h-full bg-sky-400 transition-all duration-200"
+                      style={{ width: `${Math.round(ingestProgress.fraction * 100)}%` }}
+                    />
+                  </div>
+                  <p className="text-[10px] text-zinc-400 truncate">{ingestProgress.message}</p>
+                </div>
+              )}
+
+              {/* Cached Cities Catalog */}
+              <div className="mt-1 border-t border-zinc-800/80 pt-2">
+                <h3 className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  <Database className="h-3 w-3" />
+                  Cached Cities ({cachedCities.length})
+                </h3>
+                {cachedCities.length === 0 ? (
+                  <p className="text-[11px] text-zinc-500">
+                    Click &ldquo;Load Instant Demo City&rdquo; above, or pick a city + &ldquo;Use View&rdquo; to fetch real OSM + DEM.
+                  </p>
+                ) : (
+                  <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
+                    {cachedCities.map((c) => {
+                      const isActive = activeCity?.meta.id === c.id;
+                      return (
+                        <div
+                          key={c.id}
+                          className={`group flex items-center justify-between rounded-lg border px-2 py-1.5 text-xs transition-colors ${
+                            isActive
+                              ? "border-sky-500/60 bg-sky-950/40 text-sky-100"
+                              : "border-zinc-800/80 bg-zinc-900/50 text-zinc-300 hover:border-zinc-700"
+                          }`}
+                        >
+                          <button
+                            onClick={() => void loadCachedCity(c.id)}
+                            className="flex-1 text-left truncate"
+                          >
+                            <div className="font-medium truncate">{c.name}</div>
+                            <div className="font-mono text-[10px] text-zinc-400">
+                              {c.area_km2.toFixed(1)} km² · {(c.num_edges / 1000).toFixed(1)}k edges ·{" "}
+                              {(c.file_size_bytes / (1024 * 1024)).toFixed(1)} MB
+                            </div>
+                          </button>
+                          <button
+                            onClick={() => void deleteCachedCity(c.id)}
+                            className="ml-1 rounded p-1 text-zinc-500 opacity-60 hover:bg-zinc-800 hover:text-rose-400 group-hover:opacity-100"
+                            title="Delete cached city"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
                         </div>
-                      </button>
-                      <button
-                        onClick={() => void deleteCachedCity(c.id)}
-                        className="ml-1 rounded p-1 text-zinc-500 opacity-60 hover:bg-zinc-800 hover:text-rose-400 group-hover:opacity-100"
-                        title="Delete cached city"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  );
-                })}
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+        ) : (
+          <div />
+        )}
+
+        {/* Right Panel: Tabbed Analytics / Optimize Studio (no 3-column pileup!) */}
+        {rightPanelOpen ? (
+          <div
+            className={`pointer-events-auto flex max-h-full flex-col gap-2.5 overflow-y-auto rounded-xl border bg-zinc-950/88 p-3 backdrop-blur-md shadow-xl transition-all ${
+              activeCity && optimizerOpen
+                ? "w-96 border-violet-500/45"
+                : "w-76 border-zinc-800/90"
+            }`}
+          >
+            {activeCity && (
+              <div className="grid grid-cols-2 gap-1 rounded-lg bg-zinc-900 p-1 text-[11px]">
+                <button
+                  onClick={() => setOptimizerOpen(false)}
+                  className={`flex items-center justify-center gap-1 rounded-md py-1 font-medium transition-colors ${
+                    !optimizerOpen
+                      ? "bg-zinc-700 text-white"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <Layers className="h-3 w-3" />
+                  Analytics
+                </button>
+                <button
+                  onClick={() => setOptimizerOpen(true)}
+                  className={`flex items-center justify-center gap-1 rounded-md py-1 font-semibold transition-colors ${
+                    optimizerOpen
+                      ? "bg-violet-600 text-white"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <Sparkles className="h-3 w-3" />
+                  Optimize
+                </button>
               </div>
             )}
-          </div>
-        </div>
 
-        {/* Center-Right Floating Optimizer & Pareto Studio Drawer */}
-        <div className="flex flex-1 justify-end overflow-hidden">
-          <OptimizerDock />
-        </div>
-
-        {/* Right Panel: Layers, KPIs & Telemetry */}
-        <div className="pointer-events-auto flex max-h-full w-76 flex-col gap-2.5 overflow-y-auto rounded-xl border border-zinc-800/90 bg-zinc-950/85 p-3 backdrop-blur-md shadow-xl">
-          <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-300">
-            <Layers className="h-3.5 w-3.5 text-sky-400" />
-            Layers &amp; Analytics
-          </h2>
+            {activeCity && optimizerOpen ? (
+              <OptimizerDock embedded />
+            ) : (
+              <>
+                <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                  <Layers className="h-3.5 w-3.5 text-sky-400" />
+                  Layers &amp; Analytics
+                </h2>
 
           <div className="grid grid-cols-3 gap-1 rounded-lg bg-zinc-900 p-1 text-[10px]">
             {(
@@ -1270,15 +1447,18 @@ export function HudOverlay() {
               </div>
             </div>
           )}
-        </div>
+              </>
+            )}
+          </div>
+        ) : null}
       </div>
 
-      {/* Bottom Row: Longitudinal Cross-Section + 24h Timeline + Elevation Readout */}
+      {/* Bottom Row: Longitudinal Cross-Section + 24h Timeline + Elevation Readout & Dynamic Legend */}
       <div className="flex flex-col gap-2">
         <CrossSectionPanel />
         <TimelineDock />
-        <div className="flex items-center justify-between">
-          <div className="pointer-events-auto flex items-center gap-3 rounded-lg border border-zinc-800/90 bg-zinc-950/85 px-3 py-1 font-mono text-[11px] text-zinc-400 backdrop-blur-md">
+        <div className="flex items-center justify-between gap-2 pr-10">
+          <div className="pointer-events-auto flex items-center gap-3 rounded-lg border border-zinc-800/90 bg-zinc-950/88 px-3 py-1 font-mono text-[11px] text-zinc-400 backdrop-blur-md">
             <MapPin className="h-3.5 w-3.5 text-sky-400" />
             {hoverInfo ? (
               <>
@@ -1297,9 +1477,62 @@ export function HudOverlay() {
                 </span>
               </>
             ) : (
-              <span>Load or ingest a city zone, then run 24h simulation to inspect flows &amp; jams</span>
+              <span>
+                {activeCity
+                  ? "Hover map for DEM elevation · Press Space to play/pause · X for X-Ray"
+                  : "Load Instant Demo City or pick a city zone to start simulating"}
+              </span>
             )}
           </div>
+
+          {/* Dynamic Color Legend */}
+          {activeCity && (
+            <div className="pointer-events-auto hidden md:flex items-center gap-2.5 rounded-lg border border-zinc-800/90 bg-zinc-950/88 px-2.5 py-1 font-mono text-[10px] text-zinc-300 backdrop-blur-md">
+              {colorMode === "congestion" ? (
+                <>
+                  <span className="text-zinc-500">Traffic:</span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-emerald-400" /> Free
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-amber-400" /> Slow
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-rose-500" /> Jam
+                  </span>
+                </>
+              ) : colorMode === "grade" ? (
+                <>
+                  <span className="text-zinc-500">Slope:</span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-emerald-400" /> &lt;3%
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-amber-400" /> 3–7%
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-rose-500" /> &gt;7% (Steep)
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="text-zinc-500">Transit:</span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-violet-500" /> Metro
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-rose-500" /> Tram
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-amber-400" /> BRT
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-sky-400" /> Bus
+                  </span>
+                </>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

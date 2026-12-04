@@ -11,9 +11,8 @@ import { MapboxOverlay } from "@deck.gl/mapbox";
 import maplibregl from "maplibre-gl";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { buildDeckPathBinary, buildDeckTripsBinary } from "../ipc/binary";
-import { sampleElevation } from "../ipc/client";
+import { isTauriRuntime, sampleElevation } from "../ipc/client";
 import type {
-  BBox,
   DepotDto,
   DesireLine,
   H3ZoneSummary,
@@ -31,7 +30,7 @@ export function MapCanvas() {
   const dragStartRef = useRef<{ lon: number; lat: number } | null>(null);
   const lastSampleTsRef = useRef<number>(0);
 
-  const [draftBbox, setDraftBbox] = useState<BBox | null>(null);
+  const [cursorLonLat, setCursorLonLat] = useState<[number, number] | null>(null);
 
   const activeCity = useAppStore((s) => s.activeCity);
   const roadBuffers = useAppStore((s) => s.roadBuffers);
@@ -47,6 +46,7 @@ export function MapCanvas() {
   const layers = useAppStore((s) => s.layers);
   const selectionMode = useAppStore((s) => s.selectionMode);
   const selectedBbox = useAppStore((s) => s.selectedBbox);
+  const draftBbox = useAppStore((s) => s.draftBbox);
   const editorTool = useAppStore((s) => s.editorTool);
   const draftWaypoints = useAppStore((s) => s.draftWaypoints);
   const transitSnapshot = useAppStore((s) => s.transitSnapshot);
@@ -54,6 +54,10 @@ export function MapCanvas() {
   const isochroneResult = useAppStore((s) => s.isochroneResult);
   const cameraJumpTarget = useAppStore((s) => s.cameraJumpTarget);
   const setSelectedBbox = useAppStore((s) => s.setSelectedBbox);
+  const setDraftBbox = useAppStore((s) => s.setDraftBbox);
+  const setSelectionMode = useAppStore((s) => s.setSelectionMode);
+  const setMapCenter = useAppStore((s) => s.setMapCenter);
+  const setHoveredEntity = useAppStore((s) => s.setHoveredEntity);
   const setHoverInfo = useAppStore((s) => s.setHoverInfo);
   const setSimTimeSec = useAppStore((s) => s.setSimTimeSec);
   const addDraftWaypoint = useAppStore((s) => s.addDraftWaypoint);
@@ -131,16 +135,23 @@ export function MapCanvas() {
     map.addControl(overlay as unknown as maplibregl.IControl);
     map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "bottom-right");
 
+    const onMoveEnd = () => {
+      const c = map.getCenter();
+      setMapCenter(c.lng, c.lat);
+    };
+    map.on("moveend", onMoveEnd);
+
     mapRef.current = map;
     overlayRef.current = overlay;
 
     return () => {
+      map.off("moveend", onMoveEnd);
       overlay.finalize();
       map.remove();
       mapRef.current = null;
       overlayRef.current = null;
     };
-  }, []);
+  }, [setMapCenter]);
 
   // Respond to camera jump requests
   useEffect(() => {
@@ -178,6 +189,11 @@ export function MapCanvas() {
       }
       if (map.getLayer("basemap-roads")) {
         map.setPaintProperty("basemap-roads", "line-opacity", layers.xray ? 0.18 : 0.65);
+      }
+      for (const lbl of ["label-places", "label-streets", "label-water"]) {
+        if (map.getLayer(lbl)) {
+          map.setPaintProperty(lbl, "text-opacity", layers.xray ? 0.2 : 0.75);
+        }
       }
     };
 
@@ -240,7 +256,13 @@ export function MapCanvas() {
         return;
       }
 
-      if (!activeCity) return;
+      if (editorTool.startsWith("draw_")) {
+        setCursorLonLat([ev.lngLat.lng, ev.lngLat.lat]);
+      } else {
+        setCursorLonLat(null);
+      }
+
+      if (!activeCity || !isTauriRuntime()) return;
       const now = performance.now();
       if (now - lastSampleTsRef.current < 80) return;
       lastSampleTsRef.current = now;
@@ -266,6 +288,8 @@ export function MapCanvas() {
       setDraftBbox(null);
       if (max_lon - min_lon > 1e-4 && max_lat - min_lat > 1e-4) {
         setSelectedBbox({ min_lon, min_lat, max_lon, max_lat });
+        // Auto-exit selection mode so user immediately regains map pan/zoom!
+        setSelectionMode(false);
       }
     };
 
@@ -285,6 +309,8 @@ export function MapCanvas() {
     editorTool,
     activeCity,
     setSelectedBbox,
+    setDraftBbox,
+    setSelectionMode,
     setHoverInfo,
     addDraftWaypoint,
     placeDepotAt,
@@ -466,6 +492,20 @@ export function MapCanvas() {
               coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
               coordinateOrigin: origin,
               pickable: true,
+              onHover: (info) => {
+                if (info.object) {
+                  const l = info.object;
+                  setHoveredEntity({
+                    title: `${l.name} (${l.mode})`,
+                    subtitle: `${l.length_km.toFixed(1)} km · ${l.stop_count} stops · ${Math.round(l.peak_headway_s / 60)}m headway`,
+                    detail: `Max grade ${l.max_grade_pct.toFixed(1)}% · ${l.total_fleet} veh · Click for profile`,
+                    x: info.x,
+                    y: info.y,
+                  });
+                } else {
+                  setHoveredEntity(null);
+                }
+              },
               onClick: (info) => {
                 if (info.object) {
                   void selectLineForProfile(info.object.id);
@@ -501,6 +541,20 @@ export function MapCanvas() {
               coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
               coordinateOrigin: origin,
               pickable: true,
+              onHover: (info) => {
+                if (info.object) {
+                  const l = info.object;
+                  setHoveredEntity({
+                    title: `${l.name} (${l.mode})`,
+                    subtitle: `${l.length_km.toFixed(1)} km · ${l.stop_count} stops · ${Math.round(l.peak_headway_s / 60)}m headway`,
+                    detail: `Max grade ${l.max_grade_pct.toFixed(1)}% · ${l.total_fleet} veh · Click for profile`,
+                    x: info.x,
+                    y: info.y,
+                  });
+                } else {
+                  setHoveredEntity(null);
+                }
+              },
               onClick: (info) => {
                 if (info.object) {
                   void selectLineForProfile(info.object.id);
@@ -557,6 +611,21 @@ export function MapCanvas() {
               data: transitSnapshot.stops,
               coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
               coordinateOrigin: origin,
+              pickable: true,
+              onHover: (info) => {
+                if (info.object) {
+                  const s = info.object;
+                  setHoveredEntity({
+                    title: s.name,
+                    subtitle: `${s.mode} Station${s.depth_m > 0.5 ? ` · Depth -${s.depth_m.toFixed(0)}m` : " · Street level"}`,
+                    detail: `Vertical access ${Math.round(s.vertical_access_s)}s`,
+                    x: info.x,
+                    y: info.y,
+                  });
+                } else {
+                  setHoveredEntity(null);
+                }
+              },
               getPosition: (d) => [
                 d.x,
                 d.y,
@@ -587,6 +656,21 @@ export function MapCanvas() {
               data: transitSnapshot.depots,
               coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
               coordinateOrigin: origin,
+              pickable: true,
+              onHover: (info) => {
+                if (info.object) {
+                  const d = info.object;
+                  setHoveredEntity({
+                    title: d.name,
+                    subtitle: `${d.mode} Depot · ${d.capacity_vehicles} vehicles`,
+                    detail: `Land cost multiplier ${d.land_cost_mult.toFixed(1)}x`,
+                    x: info.x,
+                    y: info.y,
+                  });
+                } else {
+                  setHoveredEntity(null);
+                }
+              },
               getPosition: (d) => [d.x, d.y, 14],
               getRadius: 55,
               radiusMinPixels: 7,
@@ -644,14 +728,18 @@ export function MapCanvas() {
     }
 
     if (draftWaypoints.length > 0) {
-      if (draftWaypoints.length >= 2) {
+      const previewPath =
+        cursorLonLat && editorTool.startsWith("draw_")
+          ? [...draftWaypoints, cursorLonLat]
+          : draftWaypoints;
+      if (previewPath.length >= 2) {
         deckLayers.push(
           new PathLayer({
             id: "transit-draft-path",
-            data: [{ path: draftWaypoints }],
+            data: [{ path: previewPath }],
             getPath: (d) => d.path,
-            getColor: [56, 189, 248, 245],
-            getWidth: 6,
+            getColor: [56, 189, 248, 235],
+            getWidth: 5,
             widthUnits: "pixels",
             capRounded: true,
             jointRounded: true,
@@ -692,7 +780,10 @@ export function MapCanvas() {
     selectedLineId,
     isochroneResult,
     draftWaypoints,
+    cursorLonLat,
+    editorTool,
     selectLineForProfile,
+    setHoveredEntity,
   ]);
 
   return <div ref={containerRef} className="w-full h-full" />;

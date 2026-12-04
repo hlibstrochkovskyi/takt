@@ -154,7 +154,7 @@ function ParetoFrontChart({
   );
 }
 
-export function OptimizerDock() {
+export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
   const {
     activeCity,
     optimizerOpen,
@@ -188,18 +188,24 @@ export function OptimizerDock() {
   } = useAppStore();
 
   useEffect(() => {
-    if (optimizerOpen) {
+    if (embedded || optimizerOpen) {
       void hydrateRlPolicyStatus();
     }
-  }, [optimizerOpen, hydrateRlPolicyStatus]);
+  }, [embedded, optimizerOpen, hydrateRlPolicyStatus]);
 
-  if (!activeCity || !optimizerOpen) return null;
+  if (!activeCity || (!embedded && !optimizerOpen)) return null;
 
   const lockedCount =
     transitSnapshot?.lines.filter((l) => l.locked).length ?? 0;
 
   return (
-    <div className="pointer-events-auto flex max-h-full w-96 flex-col gap-2.5 overflow-y-auto rounded-xl border border-violet-500/40 bg-zinc-950/94 p-3 backdrop-blur-md shadow-2xl">
+    <div
+      className={
+        embedded
+          ? "flex flex-col gap-2.5"
+          : "pointer-events-auto flex max-h-full w-96 flex-col gap-2.5 overflow-y-auto rounded-xl border border-violet-500/40 bg-zinc-950/94 p-3 backdrop-blur-md shadow-2xl"
+      }
+    >
       <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
         <div className="flex items-center gap-1.5">
           <Sparkles className="h-4 w-4 text-violet-400" />
@@ -212,12 +218,14 @@ export function OptimizerDock() {
             </span>
           )}
         </div>
-        <button
-          onClick={() => setOptimizerOpen(false)}
-          className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        {!embedded && (
+          <button
+            onClick={() => setOptimizerOpen(false)}
+            className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        )}
       </div>
 
       {/* Budget & Economics Mode */}
