@@ -401,6 +401,7 @@ export interface OptimizerProgress {
 export interface FastEvalMetrics {
   total_trips: number;
   transit_riders: number;
+  served_transit_riders: number;
   daily_boardings: number;
   car_share_pct: number;
   walk_share_pct: number;

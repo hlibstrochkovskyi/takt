@@ -7,7 +7,10 @@ pub use config::{
     ObjectiveWeights, OptError, OptProgressSink, OptimizationResult, OptimizerConfig,
     OptimizerProgress, ParetoAlternative, ScenarioDiff,
 };
-pub use corridors::{discover_candidate_corridors, find_best_depot_site, CandidateCorridor};
+pub use corridors::{
+    discover_candidate_corridors, find_best_depot_site, pick_depot_site_near,
+    precompute_depot_sites, CandidateCorridor,
+};
 pub use solver::optimize_transit_network;
 
 #[cfg(test)]
@@ -168,5 +171,130 @@ mod tests {
             );
             assert!(alt.economics.capex_total_m <= 120.01);
         }
+    }
+
+    #[test]
+    fn regression_existing_editable_retained_locked_depot_untouched_and_impossible_budget_rejected() {
+        let city = build_grid_city(8, 500.0);
+        let demand = generate_demand(
+            &city,
+            &DemandConfig {
+                population: 10_000,
+                seed: 55,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut base = TransitNetwork::default();
+        let locked_depot_id = base.add_depot_raw(
+            &city,
+            "Existing Metro Yard".into(),
+            TransitMode::Metro,
+            MetersXY::new(-1500.0, 1500.0),
+            20,
+            true, // Pre-existing depot -> $0 initial CAPEX!
+        );
+        let locked_m = base
+            .add_line_from_waypoints(
+                &city,
+                "M-Locked".into(),
+                TransitMode::Metro,
+                &[MetersXY::new(-1500.0, 0.0), MetersXY::new(1500.0, 0.0)],
+                false,
+                false,
+                LockState::ExistingLocked,
+                None,
+            )
+            .unwrap();
+        base.lines[0].depot_id = Some(locked_depot_id);
+
+        // Add an ExistingEditable GTFS-style bus line (must NOT be silently deleted!)
+        let bus_depot = base.add_depot_raw(
+            &city,
+            "Existing Bus Garage".into(),
+            TransitMode::Bus,
+            MetersXY::new(1500.0, -1500.0),
+            25,
+            true,
+        );
+        let editable_bus = base
+            .add_line_from_waypoints(
+                &city,
+                "B-Existing".into(),
+                TransitMode::Bus,
+                &[MetersXY::new(0.0, -1500.0), MetersXY::new(0.0, 1500.0)],
+                false,
+                false,
+                LockState::ExistingEditable,
+                None,
+            )
+            .unwrap();
+        base.lines[1].depot_id = Some(bus_depot);
+
+        let opt_cfg = OptimizerConfig {
+            econ: EconConfig::default(),
+            weights: ObjectiveWeights::default(),
+            allowed_modes: vec![TransitMode::Bus, TransitMode::Brt],
+            max_new_lines: 3,
+            max_iterations: 12,
+            pareto_count: 3,
+            seed: 123,
+        };
+        let res = optimize_transit_network(
+            &city,
+            &demand,
+            &base,
+            SimConfig::default(),
+            None,
+            &opt_cfg,
+            None,
+            None,
+        )
+        .unwrap();
+
+        for alt in &res.alternatives {
+            let m_line = alt.network.lines.iter().find(|l| l.id == locked_m).unwrap();
+            assert_eq!(
+                m_line.depot_id,
+                Some(locked_depot_id),
+                "locked line depot_id must NEVER be overwritten!"
+            );
+            assert!(
+                alt.network.lines.iter().any(|l| l.id == editable_bus),
+                "ExistingEditable line must NOT be silently deleted!"
+            );
+        }
+
+        // Impossible RealisticBudget ($0.01M annual OPEX cap with existing Metro+Bus) must return NoFeasibleSolution!
+        let impossible_cfg = OptimizerConfig {
+            econ: EconConfig {
+                budget_mode: BudgetMode::RealisticBudget {
+                    max_capex_m: 1.0,
+                    max_annual_opex_m: 0.01,
+                },
+                include_farebox_revenue: false,
+                ..Default::default()
+            },
+            max_new_lines: 2,
+            max_iterations: 8,
+            ..opt_cfg
+        };
+        let err = optimize_transit_network(
+            &city,
+            &demand,
+            &base,
+            SimConfig::default(),
+            None,
+            &impossible_cfg,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, OptError::NoFeasibleSolution(_)),
+            "expected NoFeasibleSolution under impossible budget, got {:?}",
+            err
+        );
     }
 }

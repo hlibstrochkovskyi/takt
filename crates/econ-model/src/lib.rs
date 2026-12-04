@@ -129,10 +129,13 @@ pub fn evaluate_economics(
     daily_car_vkt_saved_km: f64,
 ) -> EconomicsSummary {
     let reg = cfg.regional_cost_mult.clamp(0.25, 4.0);
+    let eff_horizon = cfg.horizon_years.max(1);
+    let eff_discount = cfg.discount_rate.clamp(0.0, 0.25);
     let mut capex_infra_m = 0.0f64;
     let mut capex_stations_m = 0.0f64;
     let mut capex_fleet_m = 0.0f64;
     let mut capex_depots_m = 0.0f64;
+    let mut renewal_npv_m = 0.0f64;
     let mut annual_opex_m = 0.0f64;
     let mut annual_transit_co2_tons = 0.0f64;
     let mut line_breakdowns = Vec::with_capacity(net.lines.len());
@@ -169,7 +172,8 @@ pub fn evaluate_economics(
                     if line.has_turnback_sidings {
                         infra += 18.0;
                     }
-                    // Station civil cost scales nonlinearly with depth!
+                    // Station civil cost ramps smoothly from shallow cut-and-cover ($55M <=15m)
+                    // through transition (15..20m) to deep TBM cavern ($110M + $2.4M/m >20m).
                     let mut st_cost = 0.0f64;
                     for &sid in &line.forward_stops {
                         let depth = net
@@ -177,10 +181,13 @@ pub fn evaluate_economics(
                             .get(sid.as_usize())
                             .map(|s| s.depth_m() as f64)
                             .unwrap_or(14.0);
-                        if depth < 16.0 {
+                        if depth <= 15.0 {
                             st_cost += 55.0;
+                        } else if depth < 20.0 {
+                            let t = (depth - 15.0) / 5.0;
+                            st_cost += 55.0 + t * 55.0;
                         } else {
-                            st_cost += 110.0 + (depth - 16.0).max(0.0) * 2.4;
+                            st_cost += 110.0 + (depth - 20.0) * 2.4;
                         }
                     }
                     let fleet = (total_fleet as f64) * 14.0; // 6-car heavy metro trainset
@@ -219,17 +226,33 @@ pub fn evaluate_economics(
             }
         };
 
+        // Discounted mid-life rolling stock renewal (12yr for Bus/BRT, 30yr for Tram/Metro)
+        if !is_existing && fleet_m > 0.0 {
+            let veh_life_yr = match line.mode {
+                TransitMode::Bus | TransitMode::Brt => 12u32,
+                TransitMode::Tram | TransitMode::Metro => 30u32,
+            };
+            let mut yr = veh_life_yr;
+            while yr < eff_horizon {
+                renewal_npv_m += fleet_m / (1.0 + eff_discount).powi(yr as i32);
+                yr += veh_life_yr;
+            }
+        }
+
         // Annualized 24h vehicle-km (both directions unless loop)
         let dir_mult = if line.is_loop { 1.0 } else { 2.0 };
         let daily_veh_km =
             (line.service.daily_departures_per_dir() as f64) * dir_mult * one_way_len_km;
         let annual_veh_km = daily_veh_km * ANNUAL_EQUIVALENT_DAYS;
 
-        // Operating cost per veh-km (crew + traction energy + rolling stock maint) + fixed infra/station maint
+        // Operating cost per veh-km (crew + traction energy + rolling stock maint) + fixed infra/station maint.
+        // Traction lifecycle CO2 calibrated to ~0.30 kg CO2/kWh European grid mix:
+        //   6-car Metro ~16 kWh/train-km -> 4.8 kg/km; Articulated Tram ~3.8 kWh/km -> 1.14 kg/km;
+        //   e-BRT ~1.4 kWh/km -> 0.42 kg/km; e-Bus ~1.15 kWh/km -> 0.35 kg/km.
         let (opex_per_vkm_usd, fixed_km_m, fixed_station_m, co2_kg_per_vkm) = match line.mode {
-            TransitMode::Metro => (14.5, 0.85, 0.55, 0.32), // Electric grid lifecycle CO2 per 6-car train-km
-            TransitMode::Tram => (9.2, 0.22, 0.04, 0.14),
-            TransitMode::Brt => (6.4, 0.09, 0.03, 0.28),
+            TransitMode::Metro => (14.5, 0.85, 0.55, 4.80),
+            TransitMode::Tram => (9.2, 0.22, 0.04, 1.14),
+            TransitMode::Brt => (6.4, 0.09, 0.03, 0.42),
             TransitMode::Bus => (5.1, 0.01, 0.005, 0.35),
         };
         let line_opex_m = (annual_veh_km * opex_per_vkm_usd) / 1_000_000.0
@@ -260,7 +283,7 @@ pub fn evaluate_economics(
         });
     }
 
-    // 2. Depot CAPEX & fixed stabling OPEX
+    // 2. Depot CAPEX (new depots only; existing depots incur $0 initial CAPEX) & fixed stabling OPEX
     for depot in &net.depots {
         let (base_capex_m, per_veh_capex_m, annual_maint_m) = match depot.mode {
             TransitMode::Metro => (95.0, 2.2, 2.4),
@@ -268,14 +291,18 @@ pub fn evaluate_economics(
             TransitMode::Brt => (12.0, 0.35, 0.45),
             TransitMode::Bus => (8.0, 0.25, 0.30),
         };
-        let land_m = depot.land_cost_mult.clamp(0.8, 5.0) as f64;
-        capex_depots_m += (base_capex_m * land_m + (depot.capacity_vehicles as f64) * per_veh_capex_m) * reg;
+        if !depot.is_existing {
+            let land_m = depot.land_cost_mult.clamp(0.8, 5.0) as f64;
+            capex_depots_m += (base_capex_m * land_m
+                + (depot.capacity_vehicles as f64) * per_veh_capex_m)
+                * reg;
+        }
         annual_opex_m += annual_maint_m;
     }
 
     let capex_total_m = capex_infra_m + capex_stations_m + capex_fleet_m + capex_depots_m;
 
-    // 3. Farebox Revenue & Discounted 20–30yr NPV
+    // 3. Farebox Revenue & Discounted 20–30yr NPV (including mid-life bus/BRT fleet renewals)
     let annual_boardings = (daily_boardings as f64) * ANNUAL_EQUIVALENT_DAYS;
     let annual_farebox_m = if cfg.include_farebox_revenue && cfg.fare_per_boarding_usd > 0.0 {
         (annual_boardings * cfg.fare_per_boarding_usd) / 1_000_000.0
@@ -284,9 +311,9 @@ pub fn evaluate_economics(
     };
     let net_annual_subsidy_m = annual_opex_m - annual_farebox_m;
 
-    let pv_factor = pv_annuity_factor(cfg.horizon_years, cfg.discount_rate);
-    let npv_gross_cost_m = capex_total_m + annual_opex_m * pv_factor;
-    let npv_net_cost_m = capex_total_m + net_annual_subsidy_m * pv_factor;
+    let pv_factor = pv_annuity_factor(eff_horizon, eff_discount);
+    let npv_gross_cost_m = capex_total_m + renewal_npv_m + annual_opex_m * pv_factor;
+    let npv_net_cost_m = capex_total_m + renewal_npv_m + net_annual_subsidy_m * pv_factor;
 
     let farebox_recovery_ratio = if annual_opex_m > 1e-6 {
         annual_farebox_m / annual_opex_m
@@ -294,7 +321,8 @@ pub fn evaluate_economics(
         0.0
     };
 
-    let annualized_net_cost_m = capex_total_m / pv_factor.max(1.0) + net_annual_subsidy_m;
+    let annualized_net_cost_m =
+        (capex_total_m + renewal_npv_m) / pv_factor.max(1e-6) + net_annual_subsidy_m;
     let cost_per_boarding_usd = if annual_boardings > 1.0 {
         (annualized_net_cost_m * 1_000_000.0) / annual_boardings
     } else {
@@ -339,8 +367,8 @@ pub fn evaluate_economics(
     let annual_co2_saved_tons = annual_car_co2_saved_tons - annual_transit_co2_tons;
 
     EconomicsSummary {
-        horizon_years: cfg.horizon_years,
-        discount_rate: cfg.discount_rate,
+        horizon_years: eff_horizon,
+        discount_rate: eff_discount,
         capex_infra_m,
         capex_stations_m,
         capex_fleet_m,

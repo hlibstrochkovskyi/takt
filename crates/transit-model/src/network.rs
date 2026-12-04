@@ -127,6 +127,9 @@ pub struct Depot {
     pub capacity_vehicles: u32,
     /// Relative land-acquisition cost multiplier (`1.0` = industrial/suburb, `3.5` = dense CBD).
     pub land_cost_mult: f32,
+    /// True if this depot already existed prior to new investment ($0 initial construction CAPEX).
+    #[serde(default)]
+    pub is_existing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -694,13 +697,15 @@ impl TransitNetwork {
         )
     }
 
-    pub fn add_depot(
+    /// Adds a depot without auto-modifying any existing/locked lines (used by the optimizer).
+    pub fn add_depot_raw(
         &mut self,
         world: &CityWorld,
         name: String,
         mode: TransitMode,
         xy: MetersXY,
         capacity_vehicles: u32,
+        is_existing: bool,
     ) -> DepotId {
         let next_raw = self
             .depots
@@ -717,10 +722,23 @@ impl TransitNetwork {
             xy,
             capacity_vehicles: capacity_vehicles.max(5),
             land_cost_mult,
+            is_existing,
         });
-        // Auto-assign unassigned lines of matching mode to this depot
+        id
+    }
+
+    pub fn add_depot(
+        &mut self,
+        world: &CityWorld,
+        name: String,
+        mode: TransitMode,
+        xy: MetersXY,
+        capacity_vehicles: u32,
+    ) -> DepotId {
+        let id = self.add_depot_raw(world, name, mode, xy, capacity_vehicles, false);
+        // Auto-assign unassigned unlocked lines of matching mode to this depot
         for line in &mut self.lines {
-            if line.mode == mode && line.depot_id.is_none() {
+            if line.mode == mode && line.depot_id.is_none() && !line.lock_state.is_locked() {
                 line.depot_id = Some(id);
             }
         }

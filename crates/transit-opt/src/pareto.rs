@@ -16,16 +16,20 @@ pub struct EvaluatedCandidate {
 }
 
 impl EvaluatedCandidate {
-    /// 3-objective minimization vector for NSGA-II non-dominated Pareto sorting:
-    ///   0: Net NPV Cost ($M) — lower is better
+    /// Full 5-objective minimization vector aligned with `ObjectiveWeights`:
+    ///   0: Signed Net NPV Cost ($M) — lower is better (preserves profitable negative NPV!)
     ///   1: Average Travel Time (min) — lower is better
-    ///   2: Negative Transit Share (-%) — lower is better (i.e. maximize transit share)
+    ///   2: Negative Transit Share (-%) — lower is better
+    ///   3: P90 Travel Time (min, spatial equity) — lower is better
+    ///   4: Negative Annual CO2 Saved (-tons/yr) — lower is better
     #[inline]
-    pub fn pareto_objectives(&self) -> [f64; 3] {
+    pub fn pareto_objectives(&self) -> [f64; 5] {
         [
-            self.economics.npv_net_cost_m.max(0.0),
+            self.economics.npv_net_cost_m,
             self.fast_metrics.avg_travel_time_min as f64,
             -(self.fast_metrics.transit_share_pct as f64),
+            self.fast_metrics.p90_travel_time_min as f64,
+            -self.economics.annual_co2_saved_tons,
         ]
     }
 }
@@ -41,13 +45,18 @@ pub fn compute_weighted_score(
     let w = weights.normalized();
     let base_t = baseline_avg_time_min.max(5.0) as f64;
 
-    // Normalize each objective into comparable ~[0..100] scale
     let time_gain = ((base_t - (metrics.avg_travel_time_min as f64)) / base_t) * 100.0;
-    let p90_score = ((base_t * 1.8 - (metrics.p90_travel_time_min as f64)) / (base_t * 1.8)) * 100.0;
+    let p90_score =
+        ((base_t * 1.8 - (metrics.p90_travel_time_min as f64)) / (base_t * 1.8)) * 100.0;
     let pt_share = metrics.transit_share_pct as f64;
-    // Cost term: log-compressed NPV penalty so $50M bus vs $800M metro trade off smoothly
-    let cost_pen = (econ.npv_net_cost_m.max(0.0) / 25.0).ln_1p() * 18.0;
-    let co2_gain = (econ.annual_co2_saved_tons / 1000.0).clamp(-20.0, 60.0);
+    // Linear + gently curved cost penalty so cost discipline never vanishes at high CAPEX
+    let signed_npv = econ.npv_net_cost_m;
+    let cost_pen = if signed_npv >= 0.0 {
+        signed_npv * 0.035 + (signed_npv / 30.0).ln_1p() * 10.0
+    } else {
+        signed_npv * 0.02
+    };
+    let co2_gain = (econ.annual_co2_saved_tons / 1000.0).clamp(-30.0, 80.0);
 
     let mut score = w.travel_time * time_gain
         + w.transit_share * pt_share
@@ -55,9 +64,9 @@ pub fn compute_weighted_score(
         + w.co2_reduction * co2_gain
         - w.npv_cost * cost_pen;
 
-    // Soft operational penalty for severe crowding / denied boardings
+    // Operational penalty for severe crowding / denied boardings
     if metrics.peak_crowding_ratio > 1.05 {
-        score -= ((metrics.peak_crowding_ratio - 1.05) as f64).min(2.0) * 12.0;
+        score -= ((metrics.peak_crowding_ratio - 1.05) as f64).min(2.5) * 14.0;
     }
 
     // Hard engineering & budget feasibility penalties so valid networks ALWAYS outrank invalid ones
@@ -73,9 +82,9 @@ pub fn compute_weighted_score(
     score
 }
 
-fn dominates(a: &[f64; 3], b: &[f64; 3]) -> bool {
+fn dominates(a: &[f64; 5], b: &[f64; 5]) -> bool {
     let mut strictly_better = false;
-    for k in 0..3 {
+    for k in 0..5 {
         if a[k] > b[k] + 1e-6 {
             return false;
         }
@@ -86,144 +95,164 @@ fn dominates(a: &[f64; 3], b: &[f64; 3]) -> bool {
     strictly_better
 }
 
-/// Selects `target_count` (3–5) diverse Pareto-optimal solutions from all evaluated candidates,
-/// strictly preferring engineering-feasible + within-budget networks whenever any exist.
+/// Computes normalized NSGA-II crowding distance across all 5 objectives for `front_indices`.
+fn crowding_distances(pool: &[EvaluatedCandidate], front: &[usize]) -> Vec<f64> {
+    let m = front.len();
+    let mut dist = vec![0.0f64; m];
+    if m <= 2 {
+        dist.fill(f64::INFINITY);
+        return dist;
+    }
+    let objs: Vec<[f64; 5]> = front.iter().map(|&i| pool[i].pareto_objectives()).collect();
+    let mut order: Vec<usize> = (0..m).collect();
+    for k in 0..5 {
+        order.sort_by(|&a, &b| objs[a][k].total_cmp(&objs[b][k]));
+        dist[order[0]] = f64::INFINITY;
+        dist[order[m - 1]] = f64::INFINITY;
+        let span = objs[order[m - 1]][k] - objs[order[0]][k];
+        if span <= 1e-9 {
+            continue;
+        }
+        for pos in 1..(m - 1) {
+            if dist[order[pos]].is_finite() {
+                dist[order[pos]] += (objs[order[pos + 1]][k] - objs[order[pos - 1]][k]) / span;
+            }
+        }
+    }
+    dist
+}
+
+/// Selects up to `target_count` diverse, strictly feasible, within-budget, non-dominated
+/// Pareto-optimal solutions. Returns empty `Vec` if NO strictly feasible within-budget candidate exists!
 pub fn select_pareto_alternatives(
     all_candidates: Vec<EvaluatedCandidate>,
     target_count: usize,
 ) -> Vec<ParetoAlternative> {
-    if all_candidates.is_empty() {
-        return Vec::new();
-    }
     let k_target = target_count.clamp(1, 8);
 
-    // Filter to strictly valid (engineering feasible + within budget) if any exist
-    let valid_pool: Vec<EvaluatedCandidate> = all_candidates
-        .iter()
+    // Strictly retain engineering-feasible AND within-budget candidates only!
+    let pool: Vec<EvaluatedCandidate> = all_candidates
+        .into_iter()
         .filter(|c| c.is_feasible && c.within_budget)
-        .cloned()
         .collect();
-    let pool = if !valid_pool.is_empty() {
-        valid_pool
-    } else {
-        // Fallback: prefer at least engineering-feasible, else best available (e.g. locked lines exceed budget)
-        let eng_ok: Vec<EvaluatedCandidate> = all_candidates
-            .iter()
-            .filter(|c| c.is_feasible)
-            .cloned()
-            .collect();
-        if !eng_ok.is_empty() {
-            eng_ok
-        } else {
-            all_candidates
-        }
-    };
+    if pool.is_empty() {
+        return Vec::new();
+    }
 
-    // Deduplicate near-identical objective signatures
-    let mut deduped: Vec<EvaluatedCandidate> = Vec::new();
-    for cand in pool {
-        let obj = cand.pareto_objectives();
-        let exists = deduped.iter().any(|d| {
-            let o = d.pareto_objectives();
+    // 1. Run exact 5-objective non-dominated Pareto sorting FIRST (never discard a dominating candidate!)
+    let mut non_dominated: Vec<usize> = Vec::new();
+    for i in 0..pool.len() {
+        let oi = pool[i].pareto_objectives();
+        let is_dom = (0..pool.len()).any(|j| i != j && dominates(&pool[j].pareto_objectives(), &oi));
+        if !is_dom {
+            non_dominated.push(i);
+        }
+    }
+
+    // 2. Deduplicate near-identical points on the Pareto front, keeping the highest-scoring one!
+    non_dominated.sort_by(|&a, &b| pool[b].score.total_cmp(&pool[a].score));
+    let mut front_indices: Vec<usize> = Vec::new();
+    for idx in non_dominated {
+        let obj = pool[idx].pareto_objectives();
+        let dup = front_indices.iter().any(|&kept| {
+            let o = pool[kept].pareto_objectives();
             (o[0] - obj[0]).abs() < 1.5
                 && (o[1] - obj[1]).abs() < 0.05
                 && (o[2] - obj[2]).abs() < 0.25
         });
-        if !exists {
-            deduped.push(cand);
+        if !dup {
+            front_indices.push(idx);
         }
     }
 
-    // Extract non-dominated Pareto front (Rank 0)
-    let mut front_indices = Vec::new();
-    for i in 0..deduped.len() {
-        let oi = deduped[i].pareto_objectives();
-        let is_dominated = (0..deduped.len()).any(|j| i != j && dominates(&deduped[j].pareto_objectives(), &oi));
-        if !is_dominated {
-            front_indices.push(i);
-        }
-    }
+    // 3. If the non-dominated front exceeds `k_target`, thin using anchors + NSGA-II crowding distance
+    let chosen_indices: Vec<usize> = if front_indices.len() <= k_target {
+        front_indices
+    } else {
+        let cd = crowding_distances(&pool, &front_indices);
+        let mut picked: Vec<usize> = Vec::with_capacity(k_target);
 
-    // If front has fewer than k_target solutions, supplement with highest-scoring distinct candidates
-    let mut chosen_indices = front_indices;
-    if chosen_indices.len() < k_target {
-        let mut rest: Vec<usize> = (0..deduped.len())
-            .filter(|i| !chosen_indices.contains(i))
-            .collect();
-        rest.sort_by(|&a, &b| deduped[b].score.total_cmp(&deduped[a].score));
-        for idx in rest {
-            if chosen_indices.len() >= k_target {
-                break;
-            }
-            chosen_indices.push(idx);
-        }
-    }
-
-    // If front has MORE than k_target solutions, pick diverse span across NPV cost + best weighted score!
-    if chosen_indices.len() > k_target {
-        chosen_indices.sort_by(|&a, &b| {
-            deduped[a]
-                .economics
-                .npv_net_cost_m
-                .total_cmp(&deduped[b].economics.npv_net_cost_m)
-        });
-        let mut picked = Vec::with_capacity(k_target);
-        // Always include lowest-cost, highest-score, and highest-transit-share anchors
-        picked.push(chosen_indices[0]);
-        if let Some(&best_score_idx) = chosen_indices
+        // Anchor 1: Highest weighted score (Recommended)
+        if let Some(&best_idx) = front_indices
             .iter()
-            .max_by(|&&a, &&b| deduped[a].score.total_cmp(&deduped[b].score))
+            .max_by(|&&a, &&b| pool[a].score.total_cmp(&pool[b].score))
         {
-            if !picked.contains(&best_score_idx) {
-                picked.push(best_score_idx);
+            picked.push(best_idx);
+        }
+        // Anchor 2: Lowest Net NPV cost (if room)
+        if picked.len() < k_target {
+            if let Some(&min_npv_idx) = front_indices
+                .iter()
+                .min_by(|&&a, &&b| pool[a].economics.npv_net_cost_m.total_cmp(&pool[b].economics.npv_net_cost_m))
+            {
+                if !picked.contains(&min_npv_idx) {
+                    picked.push(min_npv_idx);
+                }
             }
         }
-        let last_idx = *chosen_indices.last().unwrap();
-        if !picked.contains(&last_idx) && picked.len() < k_target {
-            picked.push(last_idx);
+        // Anchor 3: Highest Transit Share (if room)
+        if picked.len() < k_target {
+            if let Some(&max_pt_idx) = front_indices
+                .iter()
+                .max_by(|&&a, &&b| {
+                    pool[a]
+                        .fast_metrics
+                        .transit_share_pct
+                        .total_cmp(&pool[b].fast_metrics.transit_share_pct)
+                })
+            {
+                if !picked.contains(&max_pt_idx) {
+                    picked.push(max_pt_idx);
+                }
+            }
         }
-        // Fill remaining slots evenly along the sorted NPV frontier
-        let m = chosen_indices.len();
-        for step in 1..m {
+        // Remaining slots: largest 5-objective NSGA-II crowding distance
+        let mut by_crowd: Vec<(usize, f64)> = front_indices
+            .iter()
+            .enumerate()
+            .map(|(pos, &idx)| (idx, cd[pos]))
+            .collect();
+        by_crowd.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| pool[b.0].score.total_cmp(&pool[a.0].score))
+        });
+        for (idx, _) in by_crowd {
             if picked.len() >= k_target {
                 break;
             }
-            let pos = (step * (m - 1)) / k_target;
-            let idx = chosen_indices[pos.min(m - 1)];
             if !picked.contains(&idx) {
                 picked.push(idx);
             }
         }
-        for idx in chosen_indices {
-            if picked.len() >= k_target {
-                break;
-            }
-            if !picked.contains(&idx) {
-                picked.push(idx);
-            }
-        }
-        chosen_indices = picked;
-    }
+        picked
+    };
 
-    // Sort final alternatives by increasing Net NPV Cost so the UI presents a clean Budget -> Premium ladder
-    chosen_indices.sort_by(|&a, &b| {
-        deduped[a]
+    // Sort final non-dominated alternatives by increasing Net NPV Cost for a crisp Budget -> Premium ladder
+    let mut final_indices = chosen_indices;
+    final_indices.sort_by(|&a, &b| {
+        pool[a]
             .economics
             .npv_net_cost_m
-            .total_cmp(&deduped[b].economics.npv_net_cost_m)
+            .total_cmp(&pool[b].economics.npv_net_cost_m)
     });
 
-    let best_score_overall = chosen_indices
+    let best_score_idx = final_indices
         .iter()
-        .map(|&i| deduped[i].score)
-        .fold(f64::NEG_INFINITY, f64::max);
+        .copied()
+        .max_by(|&a, &b| pool[a].score.total_cmp(&pool[b].score));
+    let max_ridership_idx = final_indices.iter().copied().max_by(|&a, &b| {
+        pool[a]
+            .fast_metrics
+            .transit_share_pct
+            .total_cmp(&pool[b].fast_metrics.transit_share_pct)
+    });
+    let min_cost_idx = final_indices.first().copied();
 
-    let total_out = chosen_indices.len();
-    chosen_indices
+    final_indices
         .into_iter()
         .enumerate()
         .map(|(rank, idx)| {
-            let c = deduped[idx].clone();
+            let c = pool[idx].clone();
             let has_metro = c
                 .network
                 .lines
@@ -248,16 +277,18 @@ pub fn select_pareto_alternatives(
                 "Tram Network"
             } else if has_brt {
                 "BRT + Bus"
-            } else {
+            } else if !c.network.lines.is_empty() {
                 "Bus Network"
+            } else {
+                "Baseline"
             };
 
-            let tier = if (c.score - best_score_overall).abs() < 1e-6 {
+            let tier = if Some(idx) == best_score_idx {
                 "Recommended"
-            } else if rank == 0 {
-                "Low-Cost ROI"
-            } else if rank + 1 == total_out {
+            } else if Some(idx) == max_ridership_idx {
                 "Max Ridership"
+            } else if Some(idx) == min_cost_idx {
+                "Low-Cost ROI"
             } else {
                 "Balanced"
             };

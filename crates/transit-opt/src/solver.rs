@@ -1,11 +1,13 @@
 use crate::config::{
     OptError, OptProgressSink, OptimizationResult, OptimizerConfig, OptimizerProgress,
 };
-use crate::corridors::{discover_candidate_corridors, find_best_depot_site, CandidateCorridor};
+use crate::corridors::{
+    discover_candidate_corridors, pick_depot_site_near, precompute_depot_sites, CandidateCorridor,
+};
 use crate::pareto::{
     compute_weighted_score, select_pareto_alternatives, EvaluatedCandidate,
 };
-use core_types::{CityWorld, LineId, StopId};
+use core_types::{CityWorld, DepotId, LineId, MetersXY, StopId};
 use demand_gen::{DemandModel, SplitMix64};
 use econ_model::evaluate_economics;
 use sim_engine::{FastEvalContext, SimConfig};
@@ -13,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use transit_model::{
-    validate_transit_network, LockState, ServiceProfile, TransitMode, TransitNetwork,
+    validate_transit_network, LockState, ServiceProfile, TransferLink, TransitMode, TransitNetwork,
 };
 
 /// Compact editable specification for one newly proposed (unlocked) transit line.
@@ -26,64 +28,79 @@ struct UnlockedLineSpec {
     peak_headway_s: u32,
 }
 
-/// Extracts a clean base `TransitNetwork` containing ONLY locked lines (`lock_state.is_locked()`)
-/// and all existing depots, re-indexing retained stops densely so `check_consistency` always passes.
-fn extract_locked_base(base: &TransitNetwork) -> TransitNetwork {
+#[derive(Debug, Clone, PartialEq)]
+struct LockedLineSnapshot {
+    id: LineId,
+    mode: TransitMode,
+    forward_stops: Vec<StopId>,
+    reverse_stops: Vec<StopId>,
+    service: ServiceProfile,
+    depot_id: Option<DepotId>,
+}
+
+#[inline]
+fn rng_index(rng: &mut SplitMix64, len: usize) -> usize {
+    if len <= 1 {
+        0
+    } else {
+        (rng.next_u64() % (len as u64)) as usize
+    }
+}
+
+/// Retains ALL locked lines (`ExistingLocked`, `ManualLocked`) AND ALL `ExistingEditable` lines,
+/// preserving exact `StopId`s, authored `transfers`, and baseline `depots` without renumbering!
+fn extract_retained_base(base: &TransitNetwork) -> TransitNetwork {
     let mut out = TransitNetwork {
-        stops: Vec::new(),
-        lines: Vec::new(),
+        stops: base.stops.clone(),
+        lines: base
+            .lines
+            .iter()
+            .filter(|l| l.lock_state.is_locked() || l.lock_state == LockState::ExistingEditable)
+            .cloned()
+            .collect(),
         depots: base.depots.clone(),
-        transfers: Vec::new(),
+        transfers: base.transfers.clone(),
         bike_access_enabled: base.bike_access_enabled,
         park_and_ride_enabled: base.park_and_ride_enabled,
     };
-
-    let mut stop_remap: BTreeMap<u32, StopId> = BTreeMap::new();
-    let mut map_stop = |old_id: StopId, out: &mut TransitNetwork| -> Option<StopId> {
-        if let Some(&new_id) = stop_remap.get(&old_id.0) {
-            return Some(new_id);
+    // Ensure pre-existing baseline depots are never double-charged as brand-new CAPEX if they belong to existing lines
+    let has_existing_lines = out.lines.iter().any(|l| {
+        matches!(
+            l.lock_state,
+            LockState::ExistingLocked | LockState::ExistingEditable
+        )
+    });
+    if has_existing_lines {
+        for d in &mut out.depots {
+            if out.lines.iter().any(|l| {
+                l.depot_id == Some(d.id)
+                    && matches!(
+                        l.lock_state,
+                        LockState::ExistingLocked | LockState::ExistingEditable
+                    )
+            }) {
+                d.is_existing = true;
+            }
         }
-        let orig = base.stops.get(old_id.as_usize())?;
-        let new_id = StopId::new(out.stops.len() as u32);
-        let mut cloned = orig.clone();
-        cloned.id = new_id;
-        out.stops.push(cloned);
-        stop_remap.insert(old_id.0, new_id);
-        Some(new_id)
-    };
-
-    for line in &base.lines {
-        if !line.lock_state.is_locked() {
-            continue;
-        }
-        let mut cloned = line.clone();
-        cloned.forward_stops = line
-            .forward_stops
-            .iter()
-            .filter_map(|&sid| map_stop(sid, &mut out))
-            .collect();
-        cloned.reverse_stops = line
-            .reverse_stops
-            .iter()
-            .filter_map(|&sid| map_stop(sid, &mut out))
-            .collect();
-        out.lines.push(cloned);
     }
-
-    out.rebuild_transfers();
     out
 }
 
-/// Materializes `locked_base + unlocked_specs` into a complete, engineering-consistent `TransitNetwork`,
-/// automatically sizing & siting any needed mode depots in low-land-cost peripheral zones!
+/// Materializes `retained_base + unlocked_specs` into a complete, engineering-consistent `TransitNetwork`:
+/// - NEVER mutates locked lines (stops, edges, service, or `depot_id`)!
+/// - Preserves ALL authored transfer links from `retained_base`!
+/// - Bin-packs ONLY newly proposed lines across individual depots' residual capacities and sizes
+///   new depots strictly for remaining proposed fleet using precomputed dry peripheral sites!
 fn materialize_network(
     world: &CityWorld,
-    demand: &DemandModel,
-    locked_base: &TransitNetwork,
+    retained_base: &TransitNetwork,
     corridors: &[CandidateCorridor],
+    depot_sites: &[(f32, MetersXY)],
     specs: &[UnlockedLineSpec],
 ) -> TransitNetwork {
-    let mut net = locked_base.clone();
+    let mut net = retained_base.clone();
+    let base_line_count = net.lines.len();
+    let authored_transfers: Vec<TransferLink> = retained_base.transfers.clone();
 
     let mut mode_counts = [0usize; 4];
     for l in &net.lines {
@@ -135,19 +152,53 @@ fn materialize_network(
                         Some(1800)
                     },
                 };
+                // Clear naive auto-assignment so bin-packer assigns cleanly below
+                line.depot_id = None;
             }
         }
     }
 
-    // Ensure every active mode has sufficient stabling depot capacity (without deleting locked depots!)
-    let mut fleet_needed = [0u32; 4];
-    for line in &net.lines {
-        let ow = line.free_flow_one_way_time_s(world, &net.stops);
-        let (_, total_fleet) = line.fleet_requirement(ow);
-        fleet_needed[line.mode as usize] =
-            fleet_needed[line.mode as usize].saturating_add(total_fleet);
+    // Bin-pack ONLY newly proposed lines (`idx >= base_line_count`) against individual depot residual capacities!
+    // Step 1: Reserve capacity already consumed by retained/locked lines without touching their `depot_id`.
+    let mut rem_cap: BTreeMap<u16, u32> = net
+        .depots
+        .iter()
+        .map(|d| (d.id.0, d.capacity_vehicles))
+        .collect();
+    for line in &net.lines[..base_line_count] {
+        if let Some(did) = line.depot_id {
+            let ow = line.free_flow_one_way_time_s(world, &net.stops);
+            let (_, tf) = line.fleet_requirement(ow);
+            if let Some(r) = rem_cap.get_mut(&did.0) {
+                *r = r.saturating_sub(tf);
+            }
+        }
     }
 
+    // Step 2: Assign each newly proposed line to an existing matching-mode depot with enough residual capacity;
+    // collect any proposed lines that still need a new depot.
+    let mut overflow_by_mode: [Vec<(usize, u32)>; 4] = Default::default();
+    for idx in base_line_count..net.lines.len() {
+        let mode = net.lines[idx].mode;
+        let ow = net.lines[idx].free_flow_one_way_time_s(world, &net.stops);
+        let (_, tf) = net.lines[idx].fleet_requirement(ow);
+
+        let fitting = net.depots.iter().find(|d| {
+            d.mode == mode && rem_cap.get(&d.id.0).copied().unwrap_or(0) >= tf
+        });
+        if let Some(d) = fitting {
+            let did = d.id;
+            net.lines[idx].depot_id = Some(did);
+            if let Some(r) = rem_cap.get_mut(&did.0) {
+                *r = r.saturating_sub(tf);
+            }
+        } else {
+            overflow_by_mode[mode as usize].push((idx, tf));
+        }
+    }
+
+    // Step 3: For each mode with unassigned proposed fleet, build ONE right-sized depot near those lines
+    // using `add_depot_raw` (NEVER mutates any locked line!).
     let modes = [
         TransitMode::Bus,
         TransitMode::Brt,
@@ -156,55 +207,39 @@ fn materialize_network(
     ];
     let mut depot_slot = net.depots.len();
     for m in modes {
-        let req = fleet_needed[m as usize];
-        if req == 0 {
+        let overflow = &overflow_by_mode[m as usize];
+        if overflow.is_empty() {
             continue;
         }
-        let existing_cap: u32 = net
-            .depots
-            .iter()
-            .filter(|d| d.mode == m)
-            .map(|d| d.capacity_vehicles)
-            .sum();
-        if existing_cap < req {
-            let deficit = req - existing_cap;
-            let cap = deficit.max(12);
-            let xy = find_best_depot_site(world, demand, depot_slot);
-            depot_slot += 1;
-            let did = net.add_depot(world, format!("{m:?} Opt Depot"), m, xy, cap);
-            // Rebalance assignments of proposed lines of this mode onto available depots cleanly
-            let mut rem_caps: Vec<(core_types::DepotId, u32)> = net
-                .depots
-                .iter()
-                .filter(|d| d.mode == m)
-                .map(|d| (d.id, d.capacity_vehicles))
-                .collect();
-            for line in &mut net.lines {
-                if line.mode != m {
-                    continue;
-                }
-                let ow = line.free_flow_one_way_time_s(world, &net.stops);
-                let (_, tf) = line.fleet_requirement(ow);
-                // Keep locked line's existing valid depot if it has room
-                if let Some(cur_did) = line.depot_id {
-                    if let Some((_, rem)) = rem_caps.iter_mut().find(|(id, _)| *id == cur_did) {
-                        if *rem >= tf {
-                            *rem -= tf;
-                            continue;
-                        }
-                    }
-                }
-                if let Some((best_id, rem)) = rem_caps.iter_mut().find(|(_, r)| *r >= tf) {
-                    line.depot_id = Some(*best_id);
-                    *rem -= tf;
-                } else {
-                    line.depot_id = Some(did);
-                }
-            }
+        let needed_cap: u32 = overflow.iter().map(|&(_, tf)| tf).sum();
+        let anchor = overflow
+            .first()
+            .and_then(|&(li, _)| net.lines[li].forward_stops.first().copied())
+            .and_then(|sid| net.stops.get(sid.as_usize()))
+            .map(|s| s.xy)
+            .unwrap_or_default();
+        let xy = pick_depot_site_near(depot_sites, anchor, depot_slot);
+        depot_slot += 1;
+        let did = net.add_depot_raw(world, format!("{m:?} Opt Depot"), m, xy, needed_cap.max(10), false);
+        for &(li, _) in overflow {
+            net.lines[li].depot_id = Some(did);
         }
     }
 
+    // Rebuild automatic transfers AND restore all authored transfers from `retained_base` verbatim!
     net.rebuild_transfers();
+    if !authored_transfers.is_empty() {
+        let mut merged: BTreeMap<(u32, u32), TransferLink> = net
+            .transfers
+            .into_iter()
+            .map(|t| ((t.from_stop.0, t.to_stop.0), t))
+            .collect();
+        for at in authored_transfers {
+            merged.insert((at.from_stop.0, at.to_stop.0), at);
+        }
+        net.transfers = merged.into_values().collect();
+    }
+
     net
 }
 
@@ -216,11 +251,12 @@ fn eval_network(
 ) -> EvaluatedCandidate {
     let validation = validate_transit_network(world, &net);
     let fast_metrics = fast_ctx.evaluate(world, &net);
+    // Charge farebox on SERVED linked riders (not double-counted transfers or denied boardings!)
     let economics = evaluate_economics(
         world,
         &net,
         &config.econ,
-        fast_metrics.daily_boardings,
+        fast_metrics.served_transit_riders,
         fast_metrics.car_vkt_saved_km,
     );
     let is_feasible = validation.error_count == 0;
@@ -252,25 +288,20 @@ fn mode_rank(m: TransitMode) -> usize {
     }
 }
 
+fn corridor_supports_mode(corr: &CandidateCorridor, mode: TransitMode) -> bool {
+    match mode {
+        TransitMode::Tram => corr.approx_max_grade_pct <= 7.2,
+        TransitMode::Brt => corr.approx_max_grade_pct <= 9.5,
+        TransitMode::Bus | TransitMode::Metro => true,
+    }
+}
+
 fn pick_feasible_mode_for_corridor(
     corr: &CandidateCorridor,
-    allowed: &[TransitMode],
+    allowed_sorted: &[TransitMode],
     preferred: TransitMode,
 ) -> Option<TransitMode> {
-    let ok = |m: TransitMode| -> bool {
-        if !allowed.contains(&m) {
-            return false;
-        }
-        // Avoid proposing Tram on steep > 7.2% corridors (would fail SURFACE_GRADE_EXCEEDED!)
-        if m == TransitMode::Tram && corr.approx_max_grade_pct > 7.2 {
-            return false;
-        }
-        if m == TransitMode::Brt && corr.approx_max_grade_pct > 9.5 {
-            return false;
-        }
-        true
-    };
-    if ok(preferred) {
+    if allowed_sorted.contains(&preferred) && corridor_supports_mode(corr, preferred) {
         return Some(preferred);
     }
     for &fallback in &[
@@ -279,15 +310,16 @@ fn pick_feasible_mode_for_corridor(
         TransitMode::Tram,
         TransitMode::Metro,
     ] {
-        if ok(fallback) {
+        if allowed_sorted.contains(&fallback) && corridor_supports_mode(corr, fallback) {
             return Some(fallback);
         }
     }
-    allowed.first().copied()
+    None
 }
 
-/// Runs the full **Lock & Optimize** multi-objective transit network optimizer, returning 3–5
-/// diverse Pareto-optimal solutions respecting all locked lines, engineering constraints, and budgets.
+/// Runs the full **Lock & Optimize** multi-objective transit network optimizer, returning diverse
+/// engineering-feasible, within-budget Pareto-optimal solutions while strictly preserving locked
+/// lines, existing editable service, and authored transfer links.
 pub fn optimize_transit_network(
     world: &CityWorld,
     demand: &DemandModel,
@@ -299,13 +331,24 @@ pub fn optimize_transit_network(
     progress: Option<OptProgressSink>,
 ) -> Result<OptimizationResult, OptError> {
     let t0 = Instant::now();
+    let is_cancelled = || cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false);
+    if is_cancelled() {
+        return Err(OptError::Cancelled);
+    }
     if config.allowed_modes.is_empty() {
         return Err(OptError::InvalidConfig(
             "at least one allowed transit mode must be enabled".into(),
         ));
     }
+    base_network
+        .check_consistency(world)
+        .map_err(|e| OptError::InvalidConfig(format!("inconsistent base network: {e}")))?;
 
-    let is_cancelled = || cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false);
+    // Deduplicate & sort allowed modes by physical hierarchy (Bus < BRT < Tram < Metro)
+    let mut allowed: Vec<TransitMode> = config.allowed_modes.clone();
+    allowed.sort_by_key(|&m| mode_rank(m));
+    allowed.dedup();
+
     let emit = |iter: u32, total: u32, evals: u32, pareto_sz: usize, best: f64, msg: String| {
         if let Some(ref cb) = progress {
             cb(OptimizerProgress {
@@ -333,198 +376,243 @@ pub fn optimize_transit_network(
         "Building fast BPR + RAPTOR evaluator & discovering H3 corridors...".into(),
     );
 
-    let fast_ctx = FastEvalContext::build(world, demand, sim_config, measured_period_tt);
+    let fare_for_mode_choice = if config.econ.include_farebox_revenue {
+        config.econ.fare_per_boarding_usd
+    } else {
+        0.0
+    };
+    let fast_ctx = FastEvalContext::build_with_options(
+        world,
+        demand,
+        sim_config,
+        measured_period_tt,
+        fare_for_mode_choice,
+        cancel,
+    )
+    .ok_or(OptError::Cancelled)?;
+
     let corridors = discover_candidate_corridors(world, demand, 14);
     if corridors.is_empty() {
         return Err(OptError::NoCorridors);
     }
+    let depot_sites = precompute_depot_sites(world, demand);
     if is_cancelled() {
         return Err(OptError::Cancelled);
     }
 
-    let locked_base = extract_locked_base(base_network);
-    let allowed = &config.allowed_modes;
-    let max_new = config.max_new_lines.clamp(1, 12);
+    // Snapshot locked lines for strict release-build lock verification at the end!
+    let locked_snapshots: Vec<LockedLineSnapshot> = base_network
+        .lines
+        .iter()
+        .filter(|l| l.lock_state.is_locked())
+        .map(|l| LockedLineSnapshot {
+            id: l.id,
+            mode: l.mode,
+            forward_stops: l.forward_stops.clone(),
+            reverse_stops: l.reverse_stops.clone(),
+            service: l.service,
+            depot_id: l.depot_id,
+        })
+        .collect();
+
+    let retained_base = extract_retained_base(base_network);
+    let base_line_count = retained_base.lines.len();
+    let max_new = config.max_new_lines.min(12);
     let mut rng = SplitMix64::new(config.seed ^ 0x4F50_5434);
 
     let mut archive: Vec<EvaluatedCandidate> = Vec::new();
     let mut evaluated_count = 0u32;
 
     // -----------------------------------------------------------------------
-    // Stage A: Hierarchical Seed Portfolio Synthesis (diverse mode ladders!)
+    // Stage A: Hierarchical Seed Portfolio Synthesis (respecting max_new == 0!)
     // -----------------------------------------------------------------------
     let mut seed_genomes: Vec<Vec<UnlockedLineSpec>> = Vec::new();
+    seed_genomes.push(Vec::new()); // Seed 0: retained baseline only (zero new CAPEX)
 
-    // Seed 0: Locked baseline only (zero new CAPEX anchor)
-    seed_genomes.push(Vec::new());
-
-    // Seed 1: Ultra-low-CAPEX Bus Starter (2–3 top corridors)
-    if allowed.contains(&TransitMode::Bus) {
-        let mut g = Vec::new();
-        for c in corridors.iter().take(max_new.min(3)) {
-            g.push(UnlockedLineSpec {
-                corridor_idx: c.id,
-                mode: TransitMode::Bus,
-                dedicated_lane: false,
-                tsp_enabled: false,
-                peak_headway_s: 420,
-            });
-        }
-        seed_genomes.push(g);
-    }
-
-    // Seed 2: Cost-Effective BRT + Bus Trunk-Feeder
-    if allowed.contains(&TransitMode::Brt) {
-        let mut g = Vec::new();
-        for (i, c) in corridors.iter().take(max_new.min(4)).enumerate() {
-            let m = if i < 2 {
-                pick_feasible_mode_for_corridor(c, allowed, TransitMode::Brt)
-            } else {
-                pick_feasible_mode_for_corridor(c, allowed, TransitMode::Bus)
-            };
-            if let Some(mode) = m {
+    if max_new > 0 {
+        // Seed 1: Ultra-low-CAPEX Bus Starter
+        if allowed.contains(&TransitMode::Bus) {
+            let mut g = Vec::new();
+            for c in corridors.iter().take(max_new.min(3)) {
                 g.push(UnlockedLineSpec {
                     corridor_idx: c.id,
-                    mode,
-                    dedicated_lane: mode == TransitMode::Brt,
-                    tsp_enabled: true,
-                    peak_headway_s: if mode == TransitMode::Brt { 240 } else { 420 },
+                    mode: TransitMode::Bus,
+                    dedicated_lane: false,
+                    tsp_enabled: false,
+                    peak_headway_s: 420,
                 });
             }
+            seed_genomes.push(g);
         }
-        seed_genomes.push(g);
-    }
 
-    // Seed 3: Balanced Tram + Bus Arterial Network
-    if allowed.contains(&TransitMode::Tram) {
-        let mut g = Vec::new();
-        for (i, c) in corridors.iter().take(max_new.min(5)).enumerate() {
-            let pref = if i < 2 {
-                TransitMode::Tram
-            } else if i < 3 {
-                TransitMode::Brt
-            } else {
-                TransitMode::Bus
-            };
-            if let Some(mode) = pick_feasible_mode_for_corridor(c, allowed, pref) {
-                g.push(UnlockedLineSpec {
-                    corridor_idx: c.id,
-                    mode,
-                    dedicated_lane: matches!(mode, TransitMode::Brt | TransitMode::Tram),
-                    tsp_enabled: true,
-                    peak_headway_s: mode.spec().min_headway_s.max(300),
-                });
+        // Seed 2: Cost-Effective BRT + Bus Trunk-Feeder
+        if allowed.contains(&TransitMode::Brt) {
+            let mut g = Vec::new();
+            for (i, c) in corridors.iter().take(max_new.min(4)).enumerate() {
+                let pref = if i < 2 { TransitMode::Brt } else { TransitMode::Bus };
+                if let Some(mode) = pick_feasible_mode_for_corridor(c, &allowed, pref) {
+                    g.push(UnlockedLineSpec {
+                        corridor_idx: c.id,
+                        mode,
+                        dedicated_lane: mode == TransitMode::Brt,
+                        tsp_enabled: true,
+                        peak_headway_s: if mode == TransitMode::Brt { 240 } else { 420 },
+                    });
+                }
             }
+            seed_genomes.push(g);
         }
-        seed_genomes.push(g);
-    }
 
-    // Seed 4: High-Capacity Metro Spine + Surface Feeders
-    if allowed.contains(&TransitMode::Metro) {
-        let mut g = Vec::new();
-        for (i, c) in corridors.iter().take(max_new.min(5)).enumerate() {
-            let pref = if i == 0 {
-                TransitMode::Metro
-            } else if i == 1 {
-                TransitMode::Tram
-            } else {
-                TransitMode::Bus
-            };
-            if let Some(mode) = pick_feasible_mode_for_corridor(c, allowed, pref) {
-                g.push(UnlockedLineSpec {
-                    corridor_idx: c.id,
-                    mode,
-                    dedicated_lane: matches!(mode, TransitMode::Brt | TransitMode::Tram),
-                    tsp_enabled: true,
-                    peak_headway_s: if mode == TransitMode::Metro { 180 } else { 360 },
-                });
+        // Seed 3: Balanced Tram + Bus Arterial Network
+        if allowed.contains(&TransitMode::Tram) {
+            let mut g = Vec::new();
+            for (i, c) in corridors.iter().take(max_new.min(5)).enumerate() {
+                let pref = if i < 2 {
+                    TransitMode::Tram
+                } else if i < 3 {
+                    TransitMode::Brt
+                } else {
+                    TransitMode::Bus
+                };
+                if let Some(mode) = pick_feasible_mode_for_corridor(c, &allowed, pref) {
+                    g.push(UnlockedLineSpec {
+                        corridor_idx: c.id,
+                        mode,
+                        dedicated_lane: matches!(mode, TransitMode::Brt | TransitMode::Tram),
+                        tsp_enabled: true,
+                        peak_headway_s: mode.spec().min_headway_s.max(300),
+                    });
+                }
             }
+            seed_genomes.push(g);
         }
-        seed_genomes.push(g);
-    }
 
-    // Seed 5: Dual-Line Metro Cross + Full Feeder Web (for Sandbox / Large Budget)
-    if allowed.contains(&TransitMode::Metro) && max_new >= 4 && corridors.len() >= 4 {
-        let mut g = Vec::new();
-        for (i, c) in corridors.iter().take(max_new.min(6)).enumerate() {
-            let pref = if i < 2 {
-                TransitMode::Metro
-            } else if i < 4 {
-                TransitMode::Brt
-            } else {
-                TransitMode::Bus
-            };
-            if let Some(mode) = pick_feasible_mode_for_corridor(c, allowed, pref) {
-                g.push(UnlockedLineSpec {
-                    corridor_idx: c.id,
-                    mode,
-                    dedicated_lane: mode == TransitMode::Brt,
-                    tsp_enabled: true,
-                    peak_headway_s: if mode == TransitMode::Metro { 180 } else { 300 },
-                });
+        // Seed 4: High-Capacity Metro Spine + Surface Feeders
+        if allowed.contains(&TransitMode::Metro) {
+            let mut g = Vec::new();
+            for (i, c) in corridors.iter().take(max_new.min(5)).enumerate() {
+                let pref = if i == 0 {
+                    TransitMode::Metro
+                } else if i == 1 {
+                    TransitMode::Tram
+                } else {
+                    TransitMode::Bus
+                };
+                if let Some(mode) = pick_feasible_mode_for_corridor(c, &allowed, pref) {
+                    g.push(UnlockedLineSpec {
+                        corridor_idx: c.id,
+                        mode,
+                        dedicated_lane: matches!(mode, TransitMode::Brt | TransitMode::Tram),
+                        tsp_enabled: true,
+                        peak_headway_s: if mode == TransitMode::Metro { 180 } else { 360 },
+                    });
+                }
             }
+            seed_genomes.push(g);
         }
-        seed_genomes.push(g);
+
+        // Seed 5: Dual-Line Metro Cross + Full Feeder Web
+        if allowed.contains(&TransitMode::Metro) && max_new >= 4 && corridors.len() >= 4 {
+            let mut g = Vec::new();
+            for (i, c) in corridors.iter().take(max_new.min(6)).enumerate() {
+                let pref = if i < 2 {
+                    TransitMode::Metro
+                } else if i < 4 {
+                    TransitMode::Brt
+                } else {
+                    TransitMode::Bus
+                };
+                if let Some(mode) = pick_feasible_mode_for_corridor(c, &allowed, pref) {
+                    g.push(UnlockedLineSpec {
+                        corridor_idx: c.id,
+                        mode,
+                        dedicated_lane: mode == TransitMode::Brt,
+                        tsp_enabled: true,
+                        peak_headway_s: if mode == TransitMode::Metro { 180 } else { 300 },
+                    });
+                }
+            }
+            seed_genomes.push(g);
+        }
     }
 
-    // Evaluate base_network as-is if it contains unlocked lines
-    if base_network.lines.iter().any(|l| !l.lock_state.is_locked()) {
+    // Evaluate base_network as-is if it contained previously proposed unlocked lines
+    if base_network
+        .lines
+        .iter()
+        .any(|l| l.lock_state == LockState::Proposed)
+    {
         let ev = eval_network(world, &fast_ctx, config, base_network.clone());
         evaluated_count += 1;
         archive.push(ev);
     }
 
-    let mut cur_genome: Vec<UnlockedLineSpec> = Vec::new();
-    let mut cur_eval: Option<EvaluatedCandidate> = None;
-    let mut best_genome: Vec<UnlockedLineSpec> = Vec::new();
-    let mut best_score = f64::NEG_INFINITY;
+    // Keep `(genome, eval)` strictly paired so SA restarts never compare against a stale incumbent!
+    let mut cur_state: Option<(Vec<UnlockedLineSpec>, EvaluatedCandidate)> = None;
+    let mut best_state: Option<(Vec<UnlockedLineSpec>, EvaluatedCandidate)> = None;
 
     for (idx, genome) in seed_genomes.into_iter().enumerate() {
         if is_cancelled() {
             return Err(OptError::Cancelled);
         }
-        let net = materialize_network(world, demand, &locked_base, &corridors, &genome);
+        let net = materialize_network(world, &retained_base, &corridors, &depot_sites, &genome);
         let ev = eval_network(world, &fast_ctx, config, net);
         evaluated_count += 1;
-        if ev.score > best_score {
-            best_score = ev.score;
-            best_genome = genome.clone();
-            cur_genome = genome;
-            cur_eval = Some(ev.clone());
+        let is_best = best_state
+            .as_ref()
+            .map(|(_, b)| ev.score > b.score)
+            .unwrap_or(true);
+        if is_best {
+            best_state = Some((genome.clone(), ev.clone()));
+            cur_state = Some((genome, ev.clone()));
         }
         archive.push(ev);
+        let best_sc = best_state.as_ref().map(|(_, b)| b.score).unwrap_or(0.0);
         emit(
             0,
             config.max_iterations,
             evaluated_count,
             archive.len().min(config.pareto_count),
-            best_score,
+            best_sc,
             format!("Synthesizing seed portfolio {idx}..."),
         );
     }
 
     // -----------------------------------------------------------------------
-    // Stage B: Adaptive Large Neighborhood Search (ALNS)
+    // Stage B: Data-Driven Adaptive Large Neighborhood Search (ALNS)
     // -----------------------------------------------------------------------
-    // 7 operators: 0=AddLine, 1=RemoveLine, 2=UpgradeMode, 3=DowngradeMode, 4=TuneHeadway, 5=ToggleDedTsp, 6=SwapCorridor
+    // 7 operators: 0=AddLine, 1=RemoveWeakest, 2=UpgradeMode, 3=DowngradeMode, 4=TuneHeadway, 5=ToggleDedTsp, 6=SwapCorridor
     let mut op_weights = [1.0f64; 7];
-    let total_iters = config.max_iterations;
+    let total_iters = if max_new == 0 { 0 } else { config.max_iterations };
 
     for iter in 1..=total_iters {
         if is_cancelled() {
             return Err(OptError::Cancelled);
         }
 
-        // Occasionally restart exploration from best genome or a diverse archive member
+        // Properly synchronized SA restart: reset BOTH genome AND evaluation together!
         if iter % 12 == 0 {
-            cur_genome = best_genome.clone();
+            if let Some(ref best) = best_state {
+                cur_state = Some(best.clone());
+            }
         }
+        let Some((cur_genome, cur_eval)) = cur_state.as_ref() else {
+            break;
+        };
 
-        // Select ALNS neighborhood operator via roulette wheel on adaptive weights
-        let w_sum: f64 = op_weights.iter().sum();
+        // If current incumbent is over budget, strongly bias toward Downgrade (3) / Remove (1) / Relax Headway (4)!
+        let mut eff_weights = op_weights;
+        if !cur_eval.within_budget && !cur_genome.is_empty() {
+            eff_weights[0] *= 0.2;
+            eff_weights[2] *= 0.2;
+            eff_weights[1] *= 2.5;
+            eff_weights[3] *= 2.8;
+            eff_weights[4] *= 1.8;
+        }
+        let w_sum: f64 = eff_weights.iter().sum();
         let mut r = (rng.next_f32() as f64) * w_sum;
         let mut op = 0usize;
-        for (i, &w) in op_weights.iter().enumerate() {
+        for (i, &w) in eff_weights.iter().enumerate() {
             r -= w;
             if r <= 0.0 {
                 op = i;
@@ -533,7 +621,7 @@ pub fn optimize_transit_network(
         }
 
         let mut cand = cur_genome.clone();
-        let mut mutated = false;
+        let mut executed_op: Option<usize> = None;
 
         match op {
             // 0: Add a new line on an unserved high-demand corridor
@@ -544,10 +632,10 @@ pub fn optimize_transit_network(
                     .filter(|cid| !cand.iter().any(|l| l.corridor_idx == *cid))
                     .collect();
                 if !unused.is_empty() {
-                    let pick = unused[(rng.next_u64() as usize) % unused.len().min(6)];
-                    let pref = allowed[(rng.next_u64() as usize) % allowed.len()];
+                    let pick = unused[rng_index(&mut rng, unused.len().min(6))];
+                    let pref = allowed[rng_index(&mut rng, allowed.len())];
                     if let Some(mode) =
-                        pick_feasible_mode_for_corridor(&corridors[pick], allowed, pref)
+                        pick_feasible_mode_for_corridor(&corridors[pick], &allowed, pref)
                     {
                         cand.push(UnlockedLineSpec {
                             corridor_idx: pick,
@@ -557,76 +645,125 @@ pub fn optimize_transit_network(
                             tsp_enabled: true,
                             peak_headway_s: ServiceProfile::default_for(mode).peak_headway_s,
                         });
-                        mutated = true;
+                        executed_op = Some(0);
                     }
                 }
             }
-            // 1: Remove an unlocked line (prefers dropping weakest / over-budget line)
+            // 1: Remove the lowest-ROI unlocked line (or highest-CAPEX unlocked line if over budget!)
             1 if !cand.is_empty() => {
-                let drop_idx = (rng.next_u64() as usize) % cand.len();
+                let drop_idx = if !cur_eval.within_budget {
+                    (0..cand.len())
+                        .max_by(|&a, &b| {
+                            let ca = cur_eval
+                                .economics
+                                .lines
+                                .get(base_line_count + a)
+                                .map(|l| l.total_capex_m)
+                                .unwrap_or(0.0);
+                            let cb = cur_eval
+                                .economics
+                                .lines
+                                .get(base_line_count + b)
+                                .map(|l| l.total_capex_m)
+                                .unwrap_or(0.0);
+                            ca.total_cmp(&cb)
+                        })
+                        .unwrap_or(0)
+                } else {
+                    (0..cand.len())
+                        .min_by(|&a, &b| {
+                            let roi = |k: usize| -> f64 {
+                                let riders = cur_eval
+                                    .fast_metrics
+                                    .line_ridership
+                                    .get(base_line_count + k)
+                                    .map(|r| r.daily_boardings as f64)
+                                    .unwrap_or(0.0);
+                                let cost = cur_eval
+                                    .economics
+                                    .lines
+                                    .get(base_line_count + k)
+                                    .map(|l| l.annual_opex_m + 0.05 * l.total_capex_m)
+                                    .unwrap_or(1.0)
+                                    .max(0.1);
+                                riders / cost
+                            };
+                            roi(a).total_cmp(&roi(b))
+                        })
+                        .unwrap_or(0)
+                };
                 cand.remove(drop_idx);
-                mutated = true;
+                executed_op = Some(1);
             }
-            // 2: Upgrade mode of an unlocked line (Bus -> BRT -> Tram -> Metro)
+            // 2: Upgrade mode of an unlocked line (strict next rank in sorted `allowed`!)
             2 if !cand.is_empty() => {
-                let idx = (rng.next_u64() as usize) % cand.len();
+                let idx = rng_index(&mut rng, cand.len());
                 let cur_rank = mode_rank(cand[idx].mode);
                 let corr = &corridors[cand[idx].corridor_idx];
-                let higher: Vec<TransitMode> = allowed
+                if let Some(&new_m) = allowed
                     .iter()
-                    .copied()
-                    .filter(|&m| mode_rank(m) > cur_rank)
-                    .filter(|&m| !(m == TransitMode::Tram && corr.approx_max_grade_pct > 7.2))
-                    .collect();
-                if let Some(&new_m) = higher.first() {
+                    .find(|&&m| mode_rank(m) > cur_rank && corridor_supports_mode(corr, m))
+                {
                     cand[idx].mode = new_m;
                     cand[idx].dedicated_lane = matches!(new_m, TransitMode::Brt | TransitMode::Tram);
                     cand[idx].peak_headway_s = ServiceProfile::default_for(new_m).peak_headway_s;
-                    mutated = true;
+                    executed_op = Some(2);
                 }
             }
-            // 3: Downgrade mode of an unlocked line (Metro -> Tram -> BRT -> Bus) to cut CAPEX!
+            // 3: Downgrade mode of an unlocked line (strict next lower rank in sorted `allowed`!)
             3 if !cand.is_empty() => {
-                let idx = (rng.next_u64() as usize) % cand.len();
+                let idx = rng_index(&mut rng, cand.len());
                 let cur_rank = mode_rank(cand[idx].mode);
                 let corr = &corridors[cand[idx].corridor_idx];
-                let lower: Vec<TransitMode> = allowed
+                if let Some(&new_m) = allowed
                     .iter()
-                    .copied()
-                    .filter(|&m| mode_rank(m) < cur_rank)
-                    .filter(|&m| !(m == TransitMode::Tram && corr.approx_max_grade_pct > 7.2))
-                    .collect();
-                if let Some(&new_m) = lower.last() {
+                    .rev()
+                    .find(|&&m| mode_rank(m) < cur_rank && corridor_supports_mode(corr, m))
+                {
                     cand[idx].mode = new_m;
                     cand[idx].dedicated_lane = new_m == TransitMode::Brt;
                     cand[idx].peak_headway_s = ServiceProfile::default_for(new_m).peak_headway_s;
-                    mutated = true;
+                    executed_op = Some(3);
                 }
             }
-            // 4: Tune peak headway up or down (informed by crowding if available!)
+            // 4: Crowding-informed headway tuning (tighten overloaded lines, relax under-loaded lines!)
             4 if !cand.is_empty() => {
-                let idx = (rng.next_u64() as usize) % cand.len();
+                let idx = rng_index(&mut rng, cand.len());
                 let min_hw = cand[idx].mode.spec().min_headway_s;
                 let cur_hw = cand[idx].peak_headway_s;
-                let step = if rng.next_f32() < 0.5 { -60i32 } else { 90i32 };
+                let load = cur_eval
+                    .fast_metrics
+                    .line_ridership
+                    .get(base_line_count + idx)
+                    .map(|r| r.peak_load_factor)
+                    .unwrap_or(0.5);
+                let step = if load > 0.85 {
+                    -60i32
+                } else if load < 0.35 || !cur_eval.within_budget {
+                    60i32
+                } else if rng.next_f32() < 0.5 {
+                    -60i32
+                } else {
+                    60i32
+                };
                 let next_hw = (cur_hw as i32 + step).clamp(min_hw as i32, 1200) as u32;
                 if next_hw != cur_hw {
                     cand[idx].peak_headway_s = next_hw;
-                    mutated = true;
+                    executed_op = Some(4);
                 }
             }
             // 5: Toggle dedicated lane / TSP on a Tram or BRT line
             5 if !cand.is_empty() => {
-                let idx = (rng.next_u64() as usize) % cand.len();
+                let idx = rng_index(&mut rng, cand.len());
                 if cand[idx].mode == TransitMode::Tram {
                     cand[idx].dedicated_lane = !cand[idx].dedicated_lane;
-                    mutated = true;
+                    executed_op = Some(5);
                 } else if cand[idx].mode == TransitMode::Brt {
                     cand[idx].tsp_enabled = !cand[idx].tsp_enabled;
-                    mutated = true;
+                    executed_op = Some(5);
                 }
             }
-            // 6: Swap an unlocked line onto an unserved corridor
+            // 6: Swap an unlocked line onto an unserved feasible corridor
             6 if !cand.is_empty() => {
                 let unused: Vec<usize> = corridors
                     .iter()
@@ -634,28 +771,26 @@ pub fn optimize_transit_network(
                     .filter(|cid| !cand.iter().any(|l| l.corridor_idx == *cid))
                     .collect();
                 if !unused.is_empty() {
-                    let idx = (rng.next_u64() as usize) % cand.len();
-                    let new_c = unused[(rng.next_u64() as usize) % unused.len()];
-                    if !(cand[idx].mode == TransitMode::Tram
-                        && corridors[new_c].approx_max_grade_pct > 7.2)
-                    {
+                    let idx = rng_index(&mut rng, cand.len());
+                    let new_c = unused[rng_index(&mut rng, unused.len())];
+                    if corridor_supports_mode(&corridors[new_c], cand[idx].mode) {
                         cand[idx].corridor_idx = new_c;
-                        mutated = true;
+                        executed_op = Some(6);
                     }
                 }
             }
             _ => {}
         }
 
-        if !mutated {
-            // Fallback mutation: add a bus/allowed line if space, else tune headway
+        // Fallback if chosen operator was not applicable; credit the ACTUAL fallback operator!
+        if executed_op.is_none() {
             if cand.len() < max_new {
                 if let Some(unused_c) = corridors
                     .iter()
                     .find(|c| !cand.iter().any(|l| l.corridor_idx == c.id))
                 {
-                    let pref = allowed[(rng.next_u64() as usize) % allowed.len()];
-                    if let Some(mode) = pick_feasible_mode_for_corridor(unused_c, allowed, pref) {
+                    let pref = allowed[rng_index(&mut rng, allowed.len())];
+                    if let Some(mode) = pick_feasible_mode_for_corridor(unused_c, &allowed, pref) {
                         cand.push(UnlockedLineSpec {
                             corridor_idx: unused_c.id,
                             mode,
@@ -663,74 +798,117 @@ pub fn optimize_transit_network(
                             tsp_enabled: true,
                             peak_headway_s: ServiceProfile::default_for(mode).peak_headway_s,
                         });
-                        mutated = true;
+                        executed_op = Some(0);
                     }
                 }
             } else if !cand.is_empty() {
-                let idx = (rng.next_u64() as usize) % cand.len();
+                let idx = rng_index(&mut rng, cand.len());
                 cand.remove(idx);
-                mutated = true;
+                executed_op = Some(1);
             }
         }
 
-        if !mutated {
+        let Some(actual_op) = executed_op else {
             continue;
-        }
+        };
 
-        let net = materialize_network(world, demand, &locked_base, &corridors, &cand);
+        let net = materialize_network(world, &retained_base, &corridors, &depot_sites, &cand);
         let ev = eval_network(world, &fast_ctx, config, net);
         evaluated_count += 1;
 
-        let cur_score = cur_eval.as_ref().map(|e| e.score).unwrap_or(f64::NEG_INFINITY);
+        let cur_score = cur_eval.score;
         let temp = (15.0 * (1.0 - (iter as f64 / (total_iters as f64 + 1.0)))).max(0.5);
         let accept = ev.score >= cur_score
             || ((ev.score - cur_score) / temp).exp() > (rng.next_f32() as f64);
 
+        let best_score = best_state
+            .as_ref()
+            .map(|(_, b)| b.score)
+            .unwrap_or(f64::NEG_INFINITY);
         if ev.score > best_score {
-            best_score = ev.score;
-            best_genome = cand.clone();
-            op_weights[op] = (op_weights[op] + 0.6).min(6.0);
+            best_state = Some((cand.clone(), ev.clone()));
+            op_weights[actual_op] = (op_weights[actual_op] + 0.6).min(6.0);
         } else if accept {
-            op_weights[op] = (op_weights[op] + 0.12).min(6.0);
+            op_weights[actual_op] = (op_weights[actual_op] + 0.12).min(6.0);
         } else {
-            op_weights[op] = (op_weights[op] * 0.96).max(0.25);
+            op_weights[actual_op] = (op_weights[actual_op] * 0.96).max(0.25);
         }
 
         if accept {
-            cur_genome = cand;
-            cur_eval = Some(ev.clone());
+            cur_state = Some((cand, ev.clone()));
         }
         archive.push(ev);
 
         if iter % 3 == 0 || iter == total_iters {
+            let bs = best_state.as_ref().map(|(_, b)| b.score).unwrap_or(0.0);
+            let feas_so_far = archive
+                .iter()
+                .filter(|c| c.is_feasible && c.within_budget)
+                .count();
             emit(
                 iter,
                 total_iters,
                 evaluated_count,
-                archive.len().min(config.pareto_count),
-                best_score,
+                feas_so_far.min(config.pareto_count),
+                bs,
                 format!(
-                    "ALNS iter {iter}/{total_iters} · {evaluated_count} networks · best score {best_score:.1}"
+                    "ALNS iter {iter}/{total_iters} · {evaluated_count} tested ({feas_so_far} feasible) · best {bs:.1}"
                 ),
             );
         }
+    }
+
+    if is_cancelled() {
+        return Err(OptError::Cancelled);
     }
 
     let feasible_candidates = archive
         .iter()
         .filter(|c| c.is_feasible && c.within_budget)
         .count() as u32;
+
+    if feasible_candidates == 0 {
+        let min_capex = archive
+            .iter()
+            .map(|c| c.economics.capex_total_m)
+            .fold(f64::INFINITY, f64::min);
+        let min_opex = archive
+            .iter()
+            .map(|c| c.economics.net_annual_subsidy_m.max(0.0))
+            .fold(f64::INFINITY, f64::min);
+        let min_errs = archive
+            .iter()
+            .map(|c| c.validation.error_count)
+            .min()
+            .unwrap_or(0);
+        return Err(OptError::NoFeasibleSolution(format!(
+            "0/{evaluated_count} candidates satisfied both engineering rules and budget caps (lowest CAPEX=${min_capex:.1}M, lowest net OPEX=${min_opex:.1}M/yr, min engineering errors={min_errs})"
+        )));
+    }
+
     let alternatives = select_pareto_alternatives(archive, config.pareto_count);
 
-    // Sanity check: every returned alternative MUST preserve all locked line IDs from `base_network`!
-    let locked_ids: Vec<LineId> = locked_base.lines.iter().map(|l| l.id).collect();
+    // RELEASE-BUILD Lock Integrity Verification: every locked line must match verbatim!
     for alt in &alternatives {
-        for &lid in &locked_ids {
-            debug_assert!(
-                alt.network.lines.iter().any(|l| l.id == lid),
-                "Lock & Optimize violated: locked line {:?} missing!",
-                lid
-            );
+        for snap in &locked_snapshots {
+            let found = alt.network.lines.iter().find(|l| l.id == snap.id);
+            let Some(line) = found else {
+                return Err(OptError::LockIntegrityViolation(format!(
+                    "locked line {:?} missing from alternative '{}'",
+                    snap.id, alt.label
+                )));
+            };
+            if line.mode != snap.mode
+                || line.forward_stops != snap.forward_stops
+                || line.reverse_stops != snap.reverse_stops
+                || line.service != snap.service
+                || line.depot_id != snap.depot_id
+            {
+                return Err(OptError::LockIntegrityViolation(format!(
+                    "locked line '{}' ({:?}) was mutated in alternative '{}'",
+                    line.name, snap.id, alt.label
+                )));
+            }
         }
     }
 

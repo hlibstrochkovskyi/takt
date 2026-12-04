@@ -192,10 +192,15 @@ pub fn discover_candidate_corridors(
             ),
         ];
 
-        let base_score = raw.first().map(|r| r.2).unwrap_or(500.0);
+        let base_score = raw
+            .iter()
+            .map(|r| r.2)
+            .fold(0.0f32, f32::max)
+            .max(500.0);
         for (a, b, mult) in synth_axes {
             if a.distance_to(b) >= 1000.0 {
-                raw.push((a, b, base_score * mult));
+                // Keep synthetic axes below strongest real desire corridors so real demand leads
+                raw.push((a, b, base_score * (mult * 0.65)));
             }
         }
     }
@@ -243,14 +248,26 @@ pub fn discover_candidate_corridors(
         }
         hubs.sort_by(|u, v| u.0.total_cmp(&v.0));
 
-        // Bin along axis to keep one strongest hub per ~450m slice
+        // Bin along axis (~400m bins) and pick the STRONGEST activity hub in each bin!
         let mut hub_points = Vec::new();
-        let mut last_t = 0.0f32;
-        for (t, _act, xy) in hubs {
-            if (t - last_t) * len >= 380.0 {
-                hub_points.push(xy);
-                last_t = t;
+        let mut cur_bin: Option<(f32, f32, MetersXY)> = None;
+        for (t, act, xy) in hubs {
+            match cur_bin {
+                None => cur_bin = Some((t, act, xy)),
+                Some((bt, bact, bxy)) => {
+                    if (t - bt) * len < 400.0 {
+                        if act > bact {
+                            cur_bin = Some((t, act, xy));
+                        }
+                    } else {
+                        hub_points.push(bxy);
+                        cur_bin = Some((t, act, xy));
+                    }
+                }
             }
+        }
+        if let Some((_, _, bxy)) = cur_bin {
+            hub_points.push(bxy);
         }
 
         let grade = estimate_corridor_grade(world, a, b);
@@ -270,8 +287,9 @@ pub fn discover_candidate_corridors(
     selected
 }
 
-/// Finds a dry, low-land-cost peripheral depot site in `world` (minimizing land acquisition multiplier).
-pub fn find_best_depot_site(world: &CityWorld, demand: &DemandModel, slot_idx: usize) -> MetersXY {
+/// Precomputes ranked dry, low-land-cost peripheral depot candidate sites ONCE per optimization run
+/// (avoids O(Z * B) building scans inside candidate materialization!).
+pub fn precompute_depot_sites(world: &CityWorld, demand: &DemandModel) -> Vec<(f32, MetersXY)> {
     let mut candidates: Vec<(f32, MetersXY)> = Vec::new();
     for z in &demand.patterns.zones {
         if is_in_water(world, z.center_xy) {
@@ -281,7 +299,6 @@ pub fn find_best_depot_site(world: &CityWorld, demand: &DemandModel, slot_idx: u
         candidates.push((mult, z.center_xy));
     }
     if candidates.is_empty() {
-        // Fallback to outer road nodes
         let n = world.graph.num_nodes();
         for u in (0..n).step_by((n / 32).max(1)) {
             let xy = world.graph.node_xy[u];
@@ -292,9 +309,32 @@ pub fn find_best_depot_site(world: &CityWorld, demand: &DemandModel, slot_idx: u
         }
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if candidates.is_empty() {
-        MetersXY::new(0.0, 0.0)
-    } else {
-        candidates[slot_idx % candidates.len().min(6)].1
+    candidates.truncate(16);
+    candidates
+}
+
+/// Picks the best precomputed dry depot site balancing low land cost + proximity to `anchor_xy`.
+pub fn pick_depot_site_near(
+    sites: &[(f32, MetersXY)],
+    anchor_xy: MetersXY,
+    slot_idx: usize,
+) -> MetersXY {
+    if sites.is_empty() {
+        return MetersXY::new(0.0, 0.0);
     }
+    let mut scored: Vec<(f32, MetersXY)> = sites
+        .iter()
+        .map(|&(land, xy)| {
+            let dist_km = xy.distance_to(anchor_xy) / 1000.0;
+            (land + dist_km * 0.14, xy)
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+    scored[slot_idx % scored.len().min(4)].1
+}
+
+/// Finds a dry, low-land-cost peripheral depot site in `world` (convenience wrapper).
+pub fn find_best_depot_site(world: &CityWorld, demand: &DemandModel, slot_idx: usize) -> MetersXY {
+    let sites = precompute_depot_sites(world, demand);
+    pick_depot_site_near(&sites, MetersXY::new(0.0, 0.0), slot_idx)
 }

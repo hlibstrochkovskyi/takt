@@ -13,6 +13,10 @@ pub enum OptError {
     InvalidConfig(String),
     #[error("no candidate demand corridors found in active city")]
     NoCorridors,
+    #[error("no feasible within-budget solution found: {0}")]
+    NoFeasibleSolution(String),
+    #[error("lock integrity violation: {0}")]
+    LockIntegrityViolation(String),
 }
 
 /// Customizable user objective weights (`>= 0.0`, normalized internally).
