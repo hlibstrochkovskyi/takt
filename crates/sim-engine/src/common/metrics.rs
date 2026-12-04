@@ -1,6 +1,15 @@
+use core_types::LineId;
 use serde::{Deserialize, Serialize};
 
-/// Comprehensive analytical KPIs produced by every simulation run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineRidershipSummary {
+    pub line_id: LineId,
+    pub daily_boardings: u32,
+    pub peak_load_factor: f32,
+    pub denied_boardings: u32,
+}
+
+/// Comprehensive multi-modal analytical KPIs produced by every simulation run.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SimMetrics {
     pub total_trips: u32,
@@ -20,10 +29,17 @@ pub struct SimMetrics {
     pub p50_travel_time_min: f32,
     pub p90_travel_time_min: f32,
     pub avg_car_time_min: f32,
+    pub avg_transit_time_min: f32,
     pub avg_car_speed_kmh: f32,
     pub total_vkt_km: f64,
-    /// Weighted ratio `(actual_car_time / free_flow_car_time) - 1.0` (`0.0` = free flow, `0.5` = 50% slower).
+    /// Weighted ratio `(actual_car_time / free_flow_car_time) - 1.0`.
     pub congestion_index: f32,
+
+    /// Public transit quality metrics.
+    pub avg_transit_transfers: f32,
+    pub denied_boardings: u32,
+    pub peak_crowding_ratio: f32,
+    pub line_ridership: Vec<LineRidershipSummary>,
 
     /// Total trip departures per hour `0..24` (scaled to real human population).
     pub hourly_departures: Vec<u32>,

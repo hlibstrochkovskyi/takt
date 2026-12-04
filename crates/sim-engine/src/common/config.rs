@@ -21,6 +21,8 @@ pub struct SimConfig {
     pub max_walk_dist_m: f32,
     /// Fixed car access + parking search overhead in seconds.
     pub car_parking_overhead_s: f32,
+    /// Equivalent time cost in seconds representing urban parking fee, fuel, and car ownership friction.
+    pub car_monetary_equiv_s: f32,
     /// Multinomial Logit scale parameter (in inverse minutes of generalized cost).
     pub mnl_theta_per_min: f32,
     /// Value-of-time multiplier for walking discomfort relative to in-vehicle car time.
@@ -37,6 +39,7 @@ impl Default for SimConfig {
             walk_speed_mps: 1.28,
             max_walk_dist_m: 3200.0,
             car_parking_overhead_s: 240.0,
+            car_monetary_equiv_s: 420.0,
             mnl_theta_per_min: 0.18,
             walk_discomfort_mult: 1.35,
         }

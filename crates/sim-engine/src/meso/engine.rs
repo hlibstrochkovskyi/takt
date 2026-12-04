@@ -1,20 +1,24 @@
 use crate::common::{
-    car_generalized_cost_min, mnl_walk_probability, routing_period, walk_generalized_cost_min,
-    SimConfig, SimMetrics, TravelMode, BIN_SECONDS, NUM_ROUTING_PERIODS, NUM_TIME_BINS,
+    car_generalized_cost_min, mnl_choose_3mode, routing_period, walk_generalized_cost_min,
+    LineRidershipSummary, SimConfig, SimMetrics, TravelMode, BIN_SECONDS, NUM_ROUTING_PERIODS,
+    NUM_TIME_BINS,
 };
 use crate::error::SimError;
 use crate::meso::road_queues::{
     run_spatial_fifo_queues, QueueRunResult, RoutedCarBatch, SampledTrajectory,
 };
+use crate::raptor::{RaptorNetwork, RaptorResult, TransitLeg};
 use crate::routing::{walk_edge_time_s, CarAltRouter, SearchScratch, WalkRouter};
-use core_types::{CityWorld, EdgeId, StageTiming};
+use core_types::{CityWorld, EdgeId, MetersXY, StageTiming};
 use demand_gen::{DemandModel, SplitMix64};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use transit_model::TransitNetwork;
 
 thread_local! {
     static THREAD_SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::new(0));
@@ -39,16 +43,27 @@ pub struct SimProgress {
 
 pub type SimProgressSink = Arc<dyn Fn(SimProgress) + Send + Sync>;
 
-/// Immutable result of a completed 24-hour mesoscopic simulation run.
+/// Direct coordinate polyline trajectory (used for animated Metro trains & transit vehicles).
+#[derive(Debug, Clone)]
+pub struct DirectTrajectory {
+    pub mode: u8,
+    pub points_xy: Vec<MetersXY>,
+    pub timestamps_s: Vec<f32>,
+}
+
+/// Immutable result of a completed 24-hour multi-modal mesoscopic simulation run.
 #[derive(Debug)]
 pub struct SimOutput {
     pub config: SimConfig,
     pub metrics: SimMetrics,
-    /// Per-edge, per-15-min-bin congestion ratio in `0..=1000` (`0` = free flow, `1000` = gridlock).
-    /// Flat layout: `edge_id * NUM_TIME_BINS + bin`.
+    /// Converged 6-period road travel times (`[period][edge]`), reused by instant isochrones.
+    pub period_road_tt: Vec<Vec<f32>>,
+    /// Per-edge, per-15-min-bin congestion ratio in `0..=1000`.
     pub edge_congestion_x1000: Vec<u16>,
-    /// Visually sampled trajectories (cars + pedestrians) ready for GPU `TripsLayer` export.
+    /// Visually sampled car & pedestrian trajectories.
     pub sampled_trajectories: Vec<SampledTrajectory>,
+    /// Animated transit vehicle runs (Metro trains, Trams, Buses) across 24h.
+    pub transit_trajectories: Vec<DirectTrajectory>,
     pub timings: Vec<StageTiming>,
 }
 
@@ -57,15 +72,42 @@ struct TripPlan {
     mode: TravelMode,
     reachable: bool,
     walk_time_s: f32,
+    transit_clock_s: f32,
+    transit_transfers: u8,
+    transit_legs: Vec<TransitLeg>,
     car_edges: Vec<EdgeId>,
     walk_edges: Vec<EdgeId>,
 }
 
-/// Runs the full multi-period equilibrium mesoscopic traffic simulation on an immutable
-/// `CityWorld` + `DemandModel`.
+const PERIOD_REP_SECS: [u32; NUM_ROUTING_PERIODS] = [
+    3 * 3600,        // 0: Night
+    8 * 3600,        // 1: AM Peak
+    12 * 3600 + 1800, // 2: Midday
+    17 * 3600 + 1800, // 3: PM Peak
+    20 * 3600,       // 4: Evening
+    23 * 3600,       // 5: Late
+];
+
+const PERIOD_DURATION_H: [f32; NUM_ROUTING_PERIODS] = [6.0, 4.0, 5.0, 4.0, 3.0, 2.0];
+
+/// Runs a 24-hour car+walk equilibrium simulation (no public transit overlay).
 pub fn run_meso_simulation(
     world: &CityWorld,
     demand: &DemandModel,
+    config: &SimConfig,
+    cancel: Option<&AtomicBool>,
+    progress: Option<SimProgressSink>,
+) -> Result<SimOutput, SimError> {
+    run_meso_simulation_with_transit(world, demand, None, config, cancel, progress)
+}
+
+/// Runs the full multi-modal (Car + Walk + Bus/BRT/Tram/Metro via Batched RAPTOR) equilibrium
+/// simulation with physical FIFO spillback queues, dedicated lane car-capacity reduction,
+/// crowding & denied-boarding feedback, and animated transit vehicle export.
+pub fn run_meso_simulation_with_transit(
+    world: &CityWorld,
+    demand: &DemandModel,
+    transit: Option<&TransitNetwork>,
     config: &SimConfig,
     cancel: Option<&AtomicBool>,
     progress: Option<SimProgressSink>,
@@ -95,7 +137,23 @@ pub fn run_meso_simulation(
     let num_nodes = graph.num_nodes();
     let num_edges = graph.num_edges();
     let num_trips = demand.trips.len();
+    let has_transit = transit.map(|t| !t.lines.is_empty()).unwrap_or(false);
     let mut timings = Vec::new();
+
+    // Mark road edges claimed by dedicated BRT / Tram lanes (reduces car lanes by 1)
+    let dedicated_lane_mask: Option<Vec<bool>> = transit.map(|net| {
+        let mut mask = vec![false; num_edges];
+        for line in &net.lines {
+            if line.dedicated_lane {
+                for &e in line.forward_edges.iter().chain(line.reverse_edges.iter()) {
+                    if e.as_usize() < num_edges {
+                        mask[e.as_usize()] = true;
+                    }
+                }
+            }
+        }
+        mask
+    });
 
     // 1. Precompute free-flow edge travel times & ALT landmarks ONCE
     let t_setup = Instant::now();
@@ -111,12 +169,11 @@ pub fn run_meso_simulation(
         duration_ms: t_setup.elapsed().as_secs_f64() * 1000.0,
     });
 
-    // 6-period time-dependent edge weights (initialized to free-flow)
     let mut period_tt: Vec<Vec<f32>> = vec![free_flow_s.clone(); NUM_ROUTING_PERIODS];
 
-    // Precompute walk routes ONCE (pedestrian walk times don't depend on car traffic!)
+    // Precompute walk routes ONCE
     let t_walk = Instant::now();
-    emit(0, 0.12, "Computing walk catchments".into());
+    emit(0, 0.10, "Computing walk catchments".into());
     let walk_options: Vec<Option<(f32, Vec<EdgeId>)>> = (0..num_trips)
         .into_par_iter()
         .map(|ti| {
@@ -138,29 +195,80 @@ pub fn run_meso_simulation(
         return Err(SimError::Cancelled);
     }
 
-    // Current plan per trip (updated incrementally via decaying replanning fraction)
+    // Precompute primary trip per agent_id for tour-level mode consistency
+    let max_agent_id = demand
+        .trips
+        .agent_id
+        .iter()
+        .map(|a| a.as_usize())
+        .max()
+        .unwrap_or(0);
+    let mut primary_trip_of_agent = vec![u32::MAX; max_agent_id + 1];
+    for (ti, &aid) in demand.trips.agent_id.iter().enumerate() {
+        let slot = &mut primary_trip_of_agent[aid.as_usize()];
+        if *slot == u32::MAX {
+            *slot = ti as u32;
+        }
+    }
+
+    // Collect unique `(origin_zone, period)` pairs once for Batched One-to-All RAPTOR
+    let mut raptor_keys: Vec<(u16, usize)> = Vec::new();
+    let mut zone_centers: Vec<MetersXY> = Vec::new();
+    if has_transit {
+        let max_z = demand
+            .patterns
+            .zones
+            .iter()
+            .map(|z| z.zone_idx as usize)
+            .max()
+            .unwrap_or(0);
+        zone_centers = vec![MetersXY::default(); max_z + 1];
+        for z in &demand.patterns.zones {
+            zone_centers[z.zone_idx as usize] = z.center_xy;
+        }
+        let mut key_set = std::collections::BTreeSet::new();
+        for ti in 0..num_trips {
+            key_set.insert((
+                demand.trips.origin_zone[ti],
+                routing_period(demand.trips.departure_s[ti]),
+            ));
+        }
+        raptor_keys = key_set.into_iter().collect();
+    }
+
     let mut plans: Vec<TripPlan> = vec![
         TripPlan {
             mode: TravelMode::Car,
             reachable: false,
             walk_time_s: f32::INFINITY,
+            transit_clock_s: f32::INFINITY,
+            transit_transfers: 0,
+            transit_legs: Vec::new(),
             car_edges: Vec::new(),
             walk_edges: Vec::new(),
         };
         num_trips
     ];
 
+    // Persistent crowding delays across iterations per `(raptor_route, period, seg)`
+    let mut saved_crowding: Option<Vec<[Vec<f32>; NUM_ROUTING_PERIODS]>> = None;
+
+    let mut total_raptor_ms = 0.0f64;
     let mut total_routing_ms = 0.0f64;
     let mut total_queues_ms = 0.0f64;
     let mut iteration_deltas = Vec::with_capacity(config.equilibrium_iters as usize);
     let mut final_queue_res: Option<QueueRunResult> = None;
+    let mut final_raptor: Option<RaptorNetwork> = None;
+    let mut final_denied_boardings = 0u32;
+    let mut final_peak_crowding = 0.0f32;
+    let mut final_line_ridership: Vec<LineRidershipSummary> = Vec::new();
 
-    // Deterministically choose which trips are sampled for GPU visualization
     let visual_stride = if config.max_visual_trips == 0 || num_trips <= config.max_visual_trips {
         1usize
     } else {
         num_trips / config.max_visual_trips
     };
+    let scale = demand.trips.agent_scale.max(1) as u32;
 
     for iter in 0..config.equilibrium_iters {
         if is_cancelled() {
@@ -170,43 +278,56 @@ pub fn run_meso_simulation(
         let replan_prob = if iter == 0 {
             1.0f32
         } else {
-            (1.0 / ((iter + 1) as f32)).max(0.12)
+            (1.0 / ((iter + 1) as f32)).max(0.14)
         };
+        let base_frac = 0.14 + 0.80 * (iter as f32 / config.equilibrium_iters as f32);
 
-        let base_frac = 0.15 + 0.80 * (iter as f32 / config.equilibrium_iters as f32);
-        emit(
-            iter + 1,
-            base_frac,
-            format!(
-                "Equilibrium iter {}/{}: multi-period ALT routing",
-                iter + 1,
-                config.equilibrium_iters
-            ),
-        );
-
-        // 2. Tour-level Car/Walk mode consistency: evaluate tour mode per agent using the agent's
-        // first/primary trip so no agent walks to work and teleports a car for the return leg!
-        let t_r = Instant::now();
-        let period_tt_ref = &period_tt;
-
-        // Precompute primary trip index for every unique agent_id (trips are already grouped by agent)
-        let max_agent_id = demand
-            .trips
-            .agent_id
-            .iter()
-            .map(|a| a.as_usize())
-            .max()
-            .unwrap_or(0);
-        let mut primary_trip_of_agent = vec![u32::MAX; max_agent_id + 1];
-        for (ti, &aid) in demand.trips.agent_id.iter().enumerate() {
-            let slot = &mut primary_trip_of_agent[aid.as_usize()];
-            if *slot == u32::MAX {
-                *slot = ti as u32;
+        // 2a. Batched One-to-All RAPTOR (runs in parallel over unique `(origin_zone, period)`)
+        let mut raptor_net_opt: Option<RaptorNetwork> = None;
+        let mut raptor_cache: BTreeMap<(u16, usize), RaptorResult> = BTreeMap::new();
+        if let Some(tnet) = transit {
+            if !tnet.lines.is_empty() {
+                let t_rap = Instant::now();
+                emit(
+                    iter + 1,
+                    base_frac,
+                    format!(
+                        "Iter {}/{}: Batched RAPTOR across {} transit lines",
+                        iter + 1,
+                        config.equilibrium_iters,
+                        tnet.lines.len()
+                    ),
+                );
+                let mut rnet = RaptorNetwork::build(world, tnet, &period_tt);
+                if let Some(ref crowd) = saved_crowding {
+                    for (ri, r) in rnet.routes.iter_mut().enumerate() {
+                        if let Some(saved_p) = crowd.get(ri) {
+                            r.seg_crowding_delay_by_period = saved_p.clone();
+                        }
+                    }
+                }
+                let batch_results: Vec<((u16, usize), RaptorResult)> = raptor_keys
+                    .par_iter()
+                    .map(|&(z, p)| {
+                        let res = rnet.query_one_to_all(zone_centers[z as usize], PERIOD_REP_SECS[p]);
+                        ((z, p), res)
+                    })
+                    .collect();
+                for (k, v) in batch_results {
+                    raptor_cache.insert(k, v);
+                }
+                raptor_net_opt = Some(rnet);
+                total_raptor_ms += t_rap.elapsed().as_secs_f64() * 1000.0;
             }
         }
 
-        // Decide tour-level mode preference per agent for the replanning cohort
-        let tour_prefers_walk: Vec<Option<bool>> = (0..=max_agent_id)
+        // 2b. Tour-level 3-mode MNL choice (Car vs Walk vs Transit) + ALT Car routing
+        let t_r = Instant::now();
+        let period_tt_ref = &period_tt;
+        let raptor_ref = raptor_net_opt.as_ref();
+        let cache_ref = &raptor_cache;
+
+        let tour_mode: Vec<Option<TravelMode>> = (0..=max_agent_id)
             .into_par_iter()
             .map(|aid| {
                 let primary_ti = primary_trip_of_agent[aid];
@@ -224,27 +345,38 @@ pub fn run_meso_simulation(
                 let ti = primary_ti as usize;
                 let on = demand.trips.origin_node[ti];
                 let dn = demand.trips.dest_node[ti];
-                let period = routing_period(demand.trips.departure_s[ti]);
-                let car_opt = with_thread_scratch(num_nodes, |scratch| {
+                let dep = demand.trips.departure_s[ti];
+                let period = routing_period(dep);
+
+                let car_cost = with_thread_scratch(num_nodes, |scratch| {
                     car_router.route(graph, &period_tt_ref[period], on, dn, scratch)
+                })
+                .map(|(car_s, _)| car_generalized_cost_min(car_s, config));
+
+                let walk_cost = walk_options[ti]
+                    .as_ref()
+                    .map(|(ws, _)| walk_generalized_cost_min(*ws, config));
+
+                let transit_cost = raptor_ref.and_then(|rn| {
+                    let oz = demand.trips.origin_zone[ti];
+                    let res = cache_ref.get(&(oz, period))?;
+                    let dxy = graph.node_xy[dn.as_usize()];
+                    rn.evaluate_destination(res, dxy)
+                        .map(|j| j.total_generalized_s / 60.0)
                 });
-                let walk_opt = walk_options[ti].as_ref();
-                match (car_opt, walk_opt) {
-                    (Some((car_s, _)), Some((walk_s, _))) => {
-                        let c_car = car_generalized_cost_min(car_s, config);
-                        let c_walk = walk_generalized_cost_min(*walk_s, config);
-                        let p_walk = mnl_walk_probability(c_car, c_walk, config.mnl_theta_per_min);
-                        let mut mode_rng = SplitMix64::derived(
-                            config.seed,
-                            aid as u64,
-                            0xABCD_0000u64 ^ (iter as u64),
-                        );
-                        Some(mode_rng.next_f32() < p_walk)
-                    }
-                    (Some(_), None) => Some(false),
-                    (None, Some(_)) => Some(true),
-                    (None, None) => Some(false),
-                }
+
+                let mut mode_rng = SplitMix64::derived(
+                    config.seed,
+                    aid as u64,
+                    0xABCD_0000u64 ^ (iter as u64),
+                );
+                mnl_choose_3mode(
+                    car_cost,
+                    walk_cost,
+                    transit_cost,
+                    config.mnl_theta_per_min,
+                    mode_rng.next_f32(),
+                )
             })
             .collect();
 
@@ -252,21 +384,59 @@ pub fn run_meso_simulation(
             .into_par_iter()
             .map(|ti| {
                 let aid = demand.trips.agent_id[ti].as_usize();
-                let prefers_walk = tour_prefers_walk[aid]?;
+                let chosen = tour_mode[aid]?;
 
                 let on = demand.trips.origin_node[ti];
                 let dn = demand.trips.dest_node[ti];
                 let dep = demand.trips.departure_s[ti];
                 let period = routing_period(dep);
 
-                if prefers_walk {
-                    if let Some((walk_s, walk_edges)) = walk_options[ti].as_ref() {
+                // Try chosen tour mode first, falling back cleanly if a secondary leg lacks coverage
+                if chosen == TravelMode::Transit {
+                    if let Some(rn) = raptor_ref {
+                        let oz = demand.trips.origin_zone[ti];
+                        if let Some(res) = cache_ref.get(&(oz, period)) {
+                            let dxy = graph.node_xy[dn.as_usize()];
+                            if let Some(journey) = rn.evaluate_destination(res, dxy) {
+                                return Some(TripPlan {
+                                    mode: TravelMode::Transit,
+                                    reachable: true,
+                                    walk_time_s: f32::INFINITY,
+                                    transit_clock_s: journey.total_clock_s,
+                                    transit_transfers: journey.num_transfers,
+                                    transit_legs: journey.legs,
+                                    car_edges: Vec::new(),
+                                    walk_edges: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    // Fallback to walk if short leg has no direct transit stop
+                    if let Some((ws, we)) = walk_options[ti].as_ref() {
                         return Some(TripPlan {
                             mode: TravelMode::Walk,
                             reachable: true,
-                            walk_time_s: *walk_s,
+                            walk_time_s: *ws,
+                            transit_clock_s: f32::INFINITY,
+                            transit_transfers: 0,
+                            transit_legs: Vec::new(),
                             car_edges: Vec::new(),
-                            walk_edges: walk_edges.clone(),
+                            walk_edges: we.clone(),
+                        });
+                    }
+                }
+
+                if chosen == TravelMode::Walk {
+                    if let Some((ws, we)) = walk_options[ti].as_ref() {
+                        return Some(TripPlan {
+                            mode: TravelMode::Walk,
+                            reachable: true,
+                            walk_time_s: *ws,
+                            transit_clock_s: f32::INFINITY,
+                            transit_transfers: 0,
+                            transit_legs: Vec::new(),
+                            car_edges: Vec::new(),
+                            walk_edges: we.clone(),
                         });
                     }
                 }
@@ -278,23 +448,34 @@ pub fn run_meso_simulation(
                         mode: TravelMode::Car,
                         reachable: true,
                         walk_time_s: f32::INFINITY,
+                        transit_clock_s: f32::INFINITY,
+                        transit_transfers: 0,
+                        transit_legs: Vec::new(),
                         car_edges,
                         walk_edges: Vec::new(),
                     });
                 }
-                if let Some((walk_s, walk_edges)) = walk_options[ti].as_ref() {
+
+                if let Some((ws, we)) = walk_options[ti].as_ref() {
                     return Some(TripPlan {
                         mode: TravelMode::Walk,
                         reachable: true,
-                        walk_time_s: *walk_s,
+                        walk_time_s: *ws,
+                        transit_clock_s: f32::INFINITY,
+                        transit_transfers: 0,
+                        transit_legs: Vec::new(),
                         car_edges: Vec::new(),
-                        walk_edges: walk_edges.clone(),
+                        walk_edges: we.clone(),
                     });
                 }
+
                 Some(TripPlan {
                     mode: TravelMode::Car,
                     reachable: false,
                     walk_time_s: f32::INFINITY,
+                    transit_clock_s: f32::INFINITY,
+                    transit_transfers: 0,
+                    transit_legs: Vec::new(),
                     car_edges: Vec::new(),
                     walk_edges: Vec::new(),
                 })
@@ -312,7 +493,113 @@ pub fn run_meso_simulation(
             return Err(SimError::Cancelled);
         }
 
-        // 3. Pack active CAR trips into flat RoutedCarBatch (O(N) visual sampling counter)
+        // 2c. Transit capacity, crowding discomfort & denied boarding evaluation
+        if let (Some(rn), Some(tnet)) = (raptor_net_opt.as_ref(), transit) {
+            let num_routes = rn.routes.len();
+            let mut seg_pax: Vec<[Vec<u32>; NUM_ROUTING_PERIODS]> = rn
+                .routes
+                .iter()
+                .map(|r| {
+                    let ns = r.stops.len().saturating_sub(1);
+                    std::array::from_fn(|_| vec![0u32; ns])
+                })
+                .collect();
+            let mut line_boardings = vec![0u32; tnet.lines.len()];
+
+            for (ti, plan) in plans.iter().enumerate() {
+                if !plan.reachable || plan.mode != TravelMode::Transit {
+                    continue;
+                }
+                let p = routing_period(demand.trips.departure_s[ti]);
+                for leg in &plan.transit_legs {
+                    let ri = leg.route_idx as usize;
+                    if ri >= num_routes {
+                        continue;
+                    }
+                    let line_idx = rn.routes[ri].line_id.as_usize();
+                    if line_idx < line_boardings.len() {
+                        line_boardings[line_idx] = line_boardings[line_idx].saturating_add(scale);
+                    }
+                    let b = leg.board_pos as usize;
+                    let a = (leg.alight_pos as usize).min(seg_pax[ri][p].len());
+                    for s in b..a {
+                        seg_pax[ri][p][s] = seg_pax[ri][p][s].saturating_add(scale);
+                    }
+                }
+            }
+
+            let alpha_crowd = 1.0 / ((iter + 1) as f32);
+            let mut next_crowding: Vec<[Vec<f32>; NUM_ROUTING_PERIODS]> = rn
+                .routes
+                .iter()
+                .map(|r| r.seg_crowding_delay_by_period.clone())
+                .collect();
+            let mut total_denied = 0u32;
+            let mut global_peak_load = 0.0f32;
+            let mut line_peak_load = vec![0.0f32; tnet.lines.len()];
+            let mut line_denied = vec![0u32; tnet.lines.len()];
+
+            for (ri, r) in rn.routes.iter().enumerate() {
+                let line_idx = r.line_id.as_usize();
+                for p in 0..NUM_ROUTING_PERIODS {
+                    let Some(hw) = r.service.headway_at_s(PERIOD_REP_SECS[p]) else {
+                        continue;
+                    };
+                    let veh_per_period = (PERIOD_DURATION_H[p] * 3600.0) / (hw as f32);
+                    let period_cap = (r.vehicle_capacity as f32) * veh_per_period.max(1.0);
+
+                    for (s, &pax) in seg_pax[ri][p].iter().enumerate() {
+                        let load = (pax as f32) / period_cap;
+                        if load > global_peak_load {
+                            global_peak_load = load;
+                        }
+                        if line_idx < line_peak_load.len() && load > line_peak_load[line_idx] {
+                            line_peak_load[line_idx] = load;
+                        }
+                        // Smooth crowding discomfort above 75% capacity + denied-boarding wait above 100%!
+                        let excess_pax = if (pax as f32) > period_cap {
+                            ((pax as f32) - period_cap).round() as u32
+                        } else {
+                            0
+                        };
+                        total_denied = total_denied.saturating_add(excess_pax);
+                        if line_idx < line_denied.len() {
+                            line_denied[line_idx] = line_denied[line_idx].saturating_add(excess_pax);
+                        }
+
+                        let raw_delay = if load <= 0.75 {
+                            0.0
+                        } else if load <= 1.0 {
+                            ((load - 0.75) / 0.25) * 45.0
+                        } else {
+                            // Overloaded vehicle: denied boarding forces extra headway wait!
+                            45.0 + (load - 1.0).min(3.0) * (hw as f32)
+                        };
+                        let prev = next_crowding[ri][p][s];
+                        next_crowding[ri][p][s] = (1.0 - alpha_crowd) * prev + alpha_crowd * raw_delay;
+                    }
+                }
+            }
+
+            saved_crowding = Some(next_crowding);
+            if is_last {
+                final_denied_boardings = total_denied;
+                final_peak_crowding = global_peak_load;
+                final_line_ridership = tnet
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| LineRidershipSummary {
+                        line_id: l.id,
+                        daily_boardings: line_boardings[i],
+                        peak_load_factor: line_peak_load[i],
+                        denied_boardings: line_denied[i],
+                    })
+                    .collect();
+            }
+        }
+
+        // 3. Pack active CAR trips and step 24h Sparse FIFO queues
         let t_q = Instant::now();
         let mut car_trip_indices = Vec::new();
         let mut car_dep_s = Vec::new();
@@ -355,7 +642,7 @@ pub fn run_meso_simulation(
             iter + 1,
             base_frac + 0.40 / (config.equilibrium_iters as f32),
             format!(
-                "Equilibrium iter {}/{}: stepping 24h FIFO queues ({} car trips)",
+                "Iter {}/{}: stepping 24h FIFO queues ({} car trips)",
                 iter + 1,
                 config.equilibrium_iters,
                 batch.trip_indices.len()
@@ -369,6 +656,7 @@ pub fn run_meso_simulation(
             demand.trips.agent_scale,
             config.stuck_time_s,
             is_last,
+            dedicated_lane_mask.as_deref(),
         )?;
         total_queues_ms += t_q.elapsed().as_secs_f64() * 1000.0;
 
@@ -402,8 +690,10 @@ pub fn run_meso_simulation(
                 let prev = period_tt[p][e];
                 let next = ((1.0 - alpha) * prev + alpha * measured).max(ff);
                 period_tt[p][e] = next;
-                delta_num += (next - prev).abs() as f64;
-                delta_den += prev as f64;
+                if period_cnt[p][e] > 0 {
+                    delta_num += (next - prev).abs() as f64;
+                    delta_den += prev as f64;
+                }
             }
         }
         let rel_delta = if delta_den > 0.0 {
@@ -415,9 +705,16 @@ pub fn run_meso_simulation(
 
         if is_last {
             final_queue_res = Some(q_res);
+            final_raptor = raptor_net_opt;
         }
     }
 
+    if total_raptor_ms > 0.0 {
+        timings.push(StageTiming {
+            stage: "sim_raptor_transit".into(),
+            duration_ms: total_raptor_ms,
+        });
+    }
     timings.push(StageTiming {
         stage: "sim_alt_routing".into(),
         duration_ms: total_routing_ms,
@@ -430,7 +727,7 @@ pub fn run_meso_simulation(
     let t_metrics = Instant::now();
     let q_res = final_queue_res.expect("at least 1 equilibrium iteration ran");
 
-    // 5. Compute per-edge 15-min congestion ratio (0..=1000)
+    // 5. Per-edge 15-min congestion matrix
     let mut edge_congestion_x1000 = vec![0u16; num_edges * NUM_TIME_BINS];
     for e in 0..num_edges {
         let ff = free_flow_s[e].max(0.5);
@@ -439,14 +736,13 @@ pub fn run_meso_simulation(
             let cnt = q_res.edge_bin_count[base + bin];
             if cnt > 0 {
                 let avg_tt = q_res.edge_bin_tt_sum[base + bin] / (cnt as f32);
-                // ratio = 1 - (v / v_free) = 1 - (ff / avg_tt) in [0, 1]
                 let slow_frac = (1.0 - (ff / avg_tt.max(ff))).clamp(0.0, 1.0);
                 edge_congestion_x1000[base + bin] = (slow_frac * 1000.0).round() as u16;
             }
         }
     }
 
-    // 6. Combine car + sampled pedestrian visual trajectories
+    // 6. Visual trajectories: cars + pedestrians + scheduled transit vehicles!
     let mut sampled_trajectories = q_res.sampled_trajectories;
     let remaining_budget = config
         .max_visual_trips
@@ -479,20 +775,23 @@ pub fn run_meso_simulation(
         }
     }
 
-    // 7. Compute comprehensive KPI metrics
-    let scale = demand.trips.agent_scale.max(1) as u32;
+    let transit_trajectories = build_scheduled_transit_trajectories(world, final_raptor.as_ref());
+
+    // 7. Compute comprehensive multi-modal KPIs
     let mut car_trips = 0u32;
     let mut walk_trips = 0u32;
+    let mut transit_trips = 0u32;
     let mut unreachable_trips = 0u32;
     let mut all_times_s: Vec<f32> = Vec::with_capacity(num_trips);
     let mut car_time_sum_s = 0.0f64;
     let mut car_ff_sum_s = 0.0f64;
     let mut car_dist_sum_m = 0.0f64;
+    let mut transit_time_sum_s = 0.0f64;
+    let mut transit_transfers_sum = 0u64;
     let mut hourly_departures = vec![0u32; 24];
     let mut hourly_dist_m = vec![0.0f64; 24];
     let mut hourly_time_s = vec![0.0f64; 24];
 
-    // Map car arrival times back to trip indices
     let mut car_slot = 0usize;
     for (ti, plan) in plans.iter().enumerate() {
         let dep_s = demand.trips.departure_s[ti];
@@ -529,7 +828,12 @@ pub fn run_meso_simulation(
                 walk_trips += 1;
                 all_times_s.push(plan.walk_time_s);
             }
-            TravelMode::Transit => {}
+            TravelMode::Transit => {
+                transit_trips += 1;
+                all_times_s.push(plan.transit_clock_s);
+                transit_time_sum_s += plan.transit_clock_s as f64;
+                transit_transfers_sum += plan.transit_transfers as u64;
+            }
         }
     }
 
@@ -548,9 +852,19 @@ pub fn run_meso_simulation(
             as f32
     };
 
-    let reachable_total = (car_trips + walk_trips).max(1) as f32;
+    let reachable_total = (car_trips + walk_trips + transit_trips).max(1) as f32;
     let avg_car_time_min = if q_res.completed_count > 0 {
         (car_time_sum_s / (q_res.completed_count as f64) / 60.0) as f32
+    } else {
+        0.0
+    };
+    let avg_transit_time_min = if transit_trips > 0 {
+        (transit_time_sum_s / (transit_trips as f64) / 60.0) as f32
+    } else {
+        0.0
+    };
+    let avg_transit_transfers = if transit_trips > 0 {
+        (transit_transfers_sum as f32) / (transit_trips as f32)
     } else {
         0.0
     };
@@ -579,21 +893,26 @@ pub fn run_meso_simulation(
         total_trips: (num_trips as u32).saturating_mul(scale),
         car_trips: car_trips.saturating_mul(scale),
         walk_trips: walk_trips.saturating_mul(scale),
-        transit_trips: 0,
+        transit_trips: transit_trips.saturating_mul(scale),
         completed_car_trips: q_res.completed_count.saturating_mul(scale),
         active_at_midnight: q_res.active_at_midnight.saturating_mul(scale),
         unreachable_trips: unreachable_trips.saturating_mul(scale),
         gridlock_releases: q_res.gridlock_releases.saturating_mul(scale),
         car_share_pct: (car_trips as f32 / reachable_total) * 100.0,
         walk_share_pct: (walk_trips as f32 / reachable_total) * 100.0,
-        transit_share_pct: 0.0,
+        transit_share_pct: (transit_trips as f32 / reachable_total) * 100.0,
         avg_travel_time_min,
         p50_travel_time_min: percentile(0.50),
         p90_travel_time_min: percentile(0.90),
         avg_car_time_min,
+        avg_transit_time_min,
         avg_car_speed_kmh,
         total_vkt_km: (q_res.total_vkt_m * (scale as f64)) / 1000.0,
         congestion_index,
+        avg_transit_transfers,
+        denied_boardings: final_denied_boardings,
+        peak_crowding_ratio: final_peak_crowding,
+        line_ridership: final_line_ridership,
         hourly_departures,
         hourly_avg_speed_kmh,
         iteration_deltas,
@@ -607,14 +926,91 @@ pub fn run_meso_simulation(
     emit(
         config.equilibrium_iters,
         1.0,
-        "24-hour equilibrium simulation complete".into(),
+        "24-hour multi-modal equilibrium complete".into(),
     );
 
     Ok(SimOutput {
         config: config.clone(),
         metrics,
+        period_road_tt: period_tt,
         edge_congestion_x1000,
         sampled_trajectories,
+        transit_trajectories,
         timings,
     })
+}
+
+/// Generates scheduled transit vehicle runs (Metro trains, Trams, Buses) over 24 hours so
+/// real vehicles animate alongside cars in `deck.gl` `TripsLayer`.
+fn build_scheduled_transit_trajectories(
+    world: &CityWorld,
+    raptor: Option<&RaptorNetwork>,
+) -> Vec<DirectTrajectory> {
+    let Some(rn) = raptor else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for route in &rn.routes {
+        if route.stops.len() < 2 {
+            continue;
+        }
+        // Build polyline points along road edges (surface) or station coords (Metro)
+        let poly: Vec<MetersXY> = if !route.road_edges.is_empty() {
+            let mut pts = Vec::new();
+            for &eid in &route.road_edges {
+                let ep = world.geometry.edge_points(eid);
+                if pts.is_empty() {
+                    pts.extend_from_slice(ep);
+                } else if ep.len() >= 2 {
+                    pts.extend_from_slice(&ep[1..]);
+                }
+            }
+            pts
+        } else {
+            route
+                .stops
+                .iter()
+                .map(|s| rn.stop_xy[s.as_usize()])
+                .collect()
+        };
+        if poly.len() < 2 {
+            continue;
+        }
+
+        let mut cum_len = Vec::with_capacity(poly.len());
+        cum_len.push(0.0f32);
+        let mut total_len = 0.0f32;
+        for w in poly.windows(2) {
+            total_len += w[0].distance_to(w[1]);
+            cum_len.push(total_len);
+        }
+        if total_len < 1.0 {
+            continue;
+        }
+
+        let mut t = 5 * 3600 + 1800u32; // 05:30 start
+        while t < 23 * 3600 + 1800 {
+            let Some(hw) = route.service.headway_at_s(t) else {
+                t += 1800;
+                continue;
+            };
+            let p = routing_period(t);
+            let run_s = route.cum_time_by_period[p]
+                .last()
+                .copied()
+                .unwrap_or(600.0)
+                .max(30.0);
+            let ts: Vec<f32> = cum_len
+                .iter()
+                .map(|&d| (t as f32) + (d / total_len) * run_s)
+                .collect();
+            out.push(DirectTrajectory {
+                mode: TravelMode::Transit as u8,
+                points_xy: poly.clone(),
+                timestamps_s: ts,
+            });
+            t = t.saturating_add(hw.max(90));
+        }
+    }
+    out
 }

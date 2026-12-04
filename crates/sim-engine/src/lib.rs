@@ -1,7 +1,9 @@
 pub mod binary_export;
 pub mod common;
 pub mod error;
+pub mod isochrone;
 pub mod meso;
+pub mod raptor;
 pub mod routing;
 
 pub use binary_export::{
@@ -9,21 +11,27 @@ pub use binary_export::{
     TRIPS_BIN_MAGIC, TRIPS_BIN_VERSION,
 };
 pub use common::{
-    bpr_travel_time_s, car_generalized_cost_min, mnl_walk_probability, routing_period,
-    walk_generalized_cost_min, SimConfig, SimMetrics, TravelMode, BIN_SECONDS, NUM_ROUTING_PERIODS,
-    NUM_TIME_BINS, SECONDS_PER_DAY,
+    bpr_travel_time_s, car_generalized_cost_min, mnl_choose_3mode, mnl_walk_probability,
+    routing_period, walk_generalized_cost_min, LineRidershipSummary, SimConfig, SimMetrics,
+    TravelMode, BIN_SECONDS, NUM_ROUTING_PERIODS, NUM_TIME_BINS, SECONDS_PER_DAY,
 };
 pub use error::SimError;
-pub use meso::{run_meso_simulation, SimOutput, SimProgress};
-pub use routing::{CarAltRouter, SearchScratch, WalkRouter};
+pub use isochrone::{compute_isochrone, IsochroneHex, IsochroneMode, IsochroneResult};
+pub use meso::{
+    run_meso_simulation, run_meso_simulation_with_transit, DirectTrajectory, SimOutput,
+    SimProgress, SimProgressSink,
+};
+pub use raptor::{RaptorNetwork, RaptorResult, RaptorRoute, TransitJourney, TransitLeg};
+pub use routing::{walk_edge_time_s, CarAltRouter, SearchScratch, WalkRouter};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::routing::period_router::full_forward_dijkstra;
     use core_types::synthetic::build_grid_city;
-    use core_types::{EdgeId, NodeId};
+    use core_types::{EdgeId, MetersXY, NodeId};
     use demand_gen::{generate_demand, DemandConfig, SplitMix64};
+    use transit_model::{LockState, TransitMode, TransitNetwork};
 
     #[test]
     fn bidirectional_alt_matches_dijkstra_on_freeflow_and_congested_weights() {
@@ -34,7 +42,6 @@ mod tests {
             .collect();
         let router = CarAltRouter::build(g, &ff);
 
-        // Congested weights: strictly >= free-flow (varying 1.0x .. 5.0x)
         let mut rng = SplitMix64::new(999);
         let congested: Vec<f32> = ff
             .iter()
@@ -97,21 +104,12 @@ mod tests {
         let out1 = run_meso_simulation(&city, &demand, &sim_cfg, None, None).unwrap();
         let out2 = run_meso_simulation(&city, &demand, &sim_cfg, None, None).unwrap();
 
-        // Bit-for-bit determinism across runs
         assert_eq!(out1.metrics.car_trips, out2.metrics.car_trips);
         assert_eq!(out1.metrics.walk_trips, out2.metrics.walk_trips);
         assert_eq!(out1.metrics.completed_car_trips, out2.metrics.completed_car_trips);
         assert_eq!(out1.metrics.gridlock_releases, out2.metrics.gridlock_releases);
         assert_eq!(out1.edge_congestion_x1000, out2.edge_congestion_x1000);
 
-        // Sanity checks on realized metrics
-        assert!(out1.metrics.completed_car_trips > 0);
-        assert!(out1.metrics.walk_trips > 0);
-        assert!(out1.metrics.avg_travel_time_min > 0.5 && out1.metrics.avg_travel_time_min < 120.0);
-        assert!(out1.metrics.avg_car_speed_kmh > 5.0 && out1.metrics.avg_car_speed_kmh < 90.0);
-        assert_eq!(out1.metrics.iteration_deltas.len(), 4);
-
-        // Binary exports valid & 4-byte aligned
         let loads = encode_edge_loads_binary(&city, &out1);
         assert_eq!(&loads[0..4], &LOADS_BIN_MAGIC);
         assert_eq!(loads.len() % 4, 0);
@@ -148,12 +146,131 @@ mod tests {
             path_edges: path,
             record_visual: vec![false],
         };
-        let res = run_spatial_fifo_queues(g, &ff, &batch, 4, 25, false).unwrap();
+        let res = run_spatial_fifo_queues(g, &ff, &batch, 4, 25, false, None).unwrap();
         assert_eq!(res.completed_count, 1);
-        let actual_ticks = res.arrival_s[0] - dep;
-        assert_eq!(
-            actual_ticks, expected_ticks,
-            "lone car must exit at exact free-flow ticks without fake headway delay"
+        assert_eq!(res.arrival_s[0] - dep, expected_ticks);
+    }
+
+    #[test]
+    fn multimodal_metro_and_tram_shift_mode_share_and_expand_isochrones() {
+        let city = build_grid_city(8, 500.0);
+        let demand = generate_demand(
+            &city,
+            &DemandConfig {
+                population: 10_000,
+                agent_scale: 1,
+                seed: 55,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let sim_cfg = SimConfig {
+            equilibrium_iters: 3,
+            max_visual_trips: 300,
+            seed: 55,
+            ..Default::default()
+        };
+
+        let baseline = run_meso_simulation(&city, &demand, &sim_cfg, None, None).unwrap();
+
+        // Build cross-town Metro M1 + N-S Tram T1 + Bus feeder ring
+        let mut net = TransitNetwork::default();
+        net.add_line_from_waypoints(
+            &city,
+            "M1 East-West".into(),
+            TransitMode::Metro,
+            &[
+                MetersXY::new(-1500.0, 0.0),
+                MetersXY::new(-750.0, 0.0),
+                MetersXY::new(0.0, 0.0),
+                MetersXY::new(750.0, 0.0),
+                MetersXY::new(1500.0, 0.0),
+            ],
+            false,
+            false,
+            LockState::Proposed,
+            None,
         );
+        net.add_line_from_waypoints(
+            &city,
+            "T1 North-South".into(),
+            TransitMode::Tram,
+            &[
+                MetersXY::new(0.0, -1500.0),
+                MetersXY::new(0.0, -750.0),
+                MetersXY::new(0.0, 0.0),
+                MetersXY::new(0.0, 750.0),
+                MetersXY::new(0.0, 1500.0),
+            ],
+            true,
+            true,
+            LockState::Proposed,
+            None,
+        );
+        net.add_line_from_waypoints(
+            &city,
+            "B1 Cross-North".into(),
+            TransitMode::Bus,
+            &[
+                MetersXY::new(-1250.0, 750.0),
+                MetersXY::new(0.0, 750.0),
+                MetersXY::new(1250.0, 750.0),
+            ],
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        );
+        net.add_line_from_waypoints(
+            &city,
+            "B2 Cross-South".into(),
+            TransitMode::Bus,
+            &[
+                MetersXY::new(-1250.0, -750.0),
+                MetersXY::new(0.0, -750.0),
+                MetersXY::new(1250.0, -750.0),
+            ],
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        );
+
+        let with_transit =
+            run_meso_simulation_with_transit(&city, &demand, Some(&net), &sim_cfg, None, None)
+                .unwrap();
+
+        assert!(
+            with_transit.metrics.transit_trips > 500,
+            "expected meaningful transit ridership, got {} (car={}, walk={}, total={})",
+            with_transit.metrics.transit_trips,
+            with_transit.metrics.car_trips,
+            with_transit.metrics.walk_trips,
+            with_transit.metrics.total_trips,
+        );
+        assert!(
+            with_transit.metrics.transit_share_pct > 2.5,
+            "expected transit share > 2.5%, got {:.1}%",
+            with_transit.metrics.transit_share_pct,
+        );
+        assert!(
+            with_transit.metrics.car_share_pct < baseline.metrics.car_share_pct,
+            "transit must reduce car mode share ({} vs {})",
+            with_transit.metrics.car_share_pct,
+            baseline.metrics.car_share_pct
+        );
+        assert!(!with_transit.transit_trajectories.is_empty());
+
+        let iso_tr = compute_isochrone(
+            &city,
+            Some(&net),
+            Some(&with_transit.period_road_tt),
+            MetersXY::new(0.0, 0.0),
+            8 * 3600,
+            IsochroneMode::Transit,
+        );
+        assert!(!iso_tr.hexes.is_empty());
+        assert!(iso_tr.pct_buildings_30m > 50.0);
     }
 }

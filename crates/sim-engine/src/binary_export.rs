@@ -143,6 +143,21 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
         }
     }
 
+    // Append scheduled transit vehicle runs (Metro trains, Trams, Buses)
+    for dt in &sim.transit_trajectories {
+        if dt.points_xy.len() < 2 || dt.points_xy.len() != dt.timestamps_s.len() {
+            continue;
+        }
+        let start_v = timestamps.len() as u32;
+        for (pt, &ts) in dt.points_xy.iter().zip(dt.timestamps_s.iter()) {
+            positions.push(pt.x);
+            positions.push(pt.y);
+            timestamps.push(ts);
+        }
+        offsets.push(start_v);
+        modes.push(dt.mode);
+    }
+
     let num_trips = modes.len();
     let num_vertices = timestamps.len();
     offsets.push(num_vertices as u32);

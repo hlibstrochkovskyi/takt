@@ -43,10 +43,10 @@ pub fn bpr_travel_time_s(free_flow_s: f32, volume_vph: f32, capacity_vph: f32) -
     free_flow_s * (1.0 + 0.15 * vc2 * vc2)
 }
 
-/// Computes generalized cost in equivalent minutes for Car travel.
+/// Computes generalized cost in equivalent minutes for Car travel (in-vehicle + parking + monetary cost).
 #[inline]
 pub fn car_generalized_cost_min(in_vehicle_s: f32, cfg: &SimConfig) -> f32 {
-    (in_vehicle_s + cfg.car_parking_overhead_s) / 60.0
+    (in_vehicle_s + cfg.car_parking_overhead_s + cfg.car_monetary_equiv_s) / 60.0
 }
 
 /// Computes generalized cost in equivalent minutes for Walk travel.
@@ -58,7 +58,51 @@ pub fn walk_generalized_cost_min(walk_s: f32, cfg: &SimConfig) -> f32 {
 /// Binary/Multinomial Logit probability of choosing Walk over Car given generalized costs in minutes.
 #[inline]
 pub fn mnl_walk_probability(car_cost_min: f32, walk_cost_min: f32, theta: f32) -> f32 {
-    // Log-sum-exp stabilized sigmoid: P(walk) = 1 / (1 + exp(theta * (walk - car)))
     let diff = (theta * (walk_cost_min - car_cost_min)).clamp(-30.0, 30.0);
     1.0 / (1.0 + diff.exp())
+}
+
+/// 3-mode Multinomial Logit choice (`Car`, `Walk`, `Transit`) stabilized via log-sum-exp shift.
+/// Any mode with `None` or non-finite cost receives zero probability.
+#[inline]
+pub fn mnl_choose_3mode(
+    car_cost_min: Option<f32>,
+    walk_cost_min: Option<f32>,
+    transit_cost_min: Option<f32>,
+    theta: f32,
+    u: f32,
+) -> Option<TravelMode> {
+    let c_car = car_cost_min.filter(|v| v.is_finite());
+    let c_walk = walk_cost_min.filter(|v| v.is_finite());
+    let c_tr = transit_cost_min.filter(|v| v.is_finite());
+
+    let mut min_c = f32::INFINITY;
+    for c in [c_car, c_walk, c_tr].into_iter().flatten() {
+        if c < min_c {
+            min_c = c;
+        }
+    }
+    if !min_c.is_finite() {
+        return None;
+    }
+
+    let w_car = c_car.map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp()).unwrap_or(0.0);
+    let w_walk = c_walk.map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp()).unwrap_or(0.0);
+    let w_tr = c_tr.map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp()).unwrap_or(0.0);
+    let sum = w_car + w_walk + w_tr;
+    if sum <= 0.0 {
+        return None;
+    }
+    let draw = u.clamp(0.0, 0.999_999) * sum;
+    if draw < w_car && c_car.is_some() {
+        Some(TravelMode::Car)
+    } else if draw < w_car + w_walk && c_walk.is_some() {
+        Some(TravelMode::Walk)
+    } else if c_tr.is_some() {
+        Some(TravelMode::Transit)
+    } else if c_car.is_some() {
+        Some(TravelMode::Car)
+    } else {
+        Some(TravelMode::Walk)
+    }
 }

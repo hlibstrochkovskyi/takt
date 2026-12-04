@@ -51,7 +51,8 @@ struct QueuedVehicle {
 
 /// Runs a 24-hour (`0..86400` 1-second integer ticks) sparse active-edge spatial FIFO queue
 /// simulation with physical upstream spillback, exact fractional discharge budgeting,
-/// bounded anti-gridlock recovery, and midnight censored congestion accounting.
+/// dedicated BRT/Tram lane car-capacity reduction, bounded anti-gridlock recovery,
+/// and midnight censored congestion accounting.
 pub fn run_spatial_fifo_queues(
     graph: &RoadGraph,
     free_flow_s: &[f32],
@@ -59,6 +60,7 @@ pub fn run_spatial_fifo_queues(
     agent_scale: u16,
     stuck_time_s: u32,
     capture_visual: bool,
+    dedicated_lane_mask: Option<&[bool]>,
 ) -> Result<QueueRunResult, SimError> {
     let num_edges = graph.num_edges();
     let num_cars = batch.trip_indices.len();
@@ -70,11 +72,20 @@ pub fn run_spatial_fifo_queues(
     let mut ff_ticks = vec![1u32; num_edges];
 
     for e in 0..num_edges {
-        let lanes = (graph.edge_lanes[e].max(1)) as f32;
-        let cap_veh = ((graph.edge_length_m[e] * lanes) / (7.5 * scale)).ceil();
+        let raw_lanes = graph.edge_lanes[e].max(1);
+        let has_dedicated = dedicated_lane_mask.and_then(|m| m.get(e)).copied().unwrap_or(false);
+        // Dedicated BRT or Tram lane physically claims 1 car lane from multi-lane streets
+        let eff_lanes = if has_dedicated && raw_lanes >= 2 {
+            raw_lanes - 1
+        } else {
+            raw_lanes
+        };
+        let lane_ratio = (eff_lanes as f32) / (raw_lanes as f32);
+
+        let cap_veh = ((graph.edge_length_m[e] * (eff_lanes as f32)) / (7.5 * scale)).ceil();
         storage_cap[e] = (cap_veh as u32).max(1);
 
-        let vps = graph.edge_outflow_capacity_vps(EdgeId::new(e as u32)) / scale;
+        let vps = (graph.edge_outflow_capacity_vps(EdgeId::new(e as u32)) * lane_ratio) / scale;
         flow_cap_vps[e] = vps.max(1e-4);
         ff_ticks[e] = (free_flow_s[e].round() as u32).max(1);
     }

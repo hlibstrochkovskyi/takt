@@ -1,0 +1,619 @@
+use crate::metro_profile::{solve_metro_vertical_profile, MetroVerticalProfile};
+use crate::modes::{kinematic_segment_time_s, station_vertical_access_s, TransitMode};
+use core_types::{AccessMask, CityWorld, DepotId, EdgeId, LineId, MetersXY, NodeId, StopId};
+use rstar::{PointDistance, RTree, RTreeObject, AABB};
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum LockState {
+    ExistingLocked = 0,
+    ExistingEditable = 1,
+    ManualLocked = 2,
+    Proposed = 3,
+}
+
+impl LockState {
+    pub const fn is_locked(self) -> bool {
+        matches!(self, Self::ExistingLocked | Self::ManualLocked)
+    }
+}
+
+/// 3-period daily service headway profile so CAPEX reflects peak fleet while OPEX integrates 24h.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ServiceProfile {
+    /// Peak headway in seconds (AM 06:30–09:30 + PM 16:00–19:00 = 6h/day).
+    pub peak_headway_s: u32,
+    /// Off-peak daytime headway in seconds (05:30–06:30, 09:30–16:00, 19:00–23:00 = 11.5h/day).
+    pub offpeak_headway_s: u32,
+    /// Optional night service headway in seconds (23:00–05:30 = 6.5h/day); `None` = closed at night.
+    pub night_headway_s: Option<u32>,
+}
+
+impl ServiceProfile {
+    pub fn default_for(mode: TransitMode) -> Self {
+        match mode {
+            TransitMode::Metro => Self {
+                peak_headway_s: 180,
+                offpeak_headway_s: 360,
+                night_headway_s: None,
+            },
+            TransitMode::Tram => Self {
+                peak_headway_s: 300,
+                offpeak_headway_s: 480,
+                night_headway_s: Some(1200),
+            },
+            TransitMode::Brt => Self {
+                peak_headway_s: 240,
+                offpeak_headway_s: 420,
+                night_headway_s: Some(1200),
+            },
+            TransitMode::Bus => Self {
+                peak_headway_s: 420,
+                offpeak_headway_s: 720,
+                night_headway_s: Some(1800),
+            },
+        }
+    }
+
+    /// Headway in seconds active at integer second-of-day `sec`. Returns `None` if closed.
+    #[inline]
+    pub fn headway_at_s(&self, sec: u32) -> Option<u32> {
+        let h_tenths = ((sec % 86_400) * 10) / 3600;
+        let is_peak = (65..95).contains(&h_tenths) || (160..190).contains(&h_tenths);
+        let is_day = (55..230).contains(&h_tenths);
+        if is_peak {
+            Some(self.peak_headway_s.max(30))
+        } else if is_day {
+            Some(self.offpeak_headway_s.max(30))
+        } else {
+            self.night_headway_s.map(|h| h.max(60))
+        }
+    }
+
+    /// Total daily directional departures in one direction across all 3 service periods.
+    pub fn daily_departures_per_dir(&self) -> f32 {
+        let peak_deps = (6.0 * 3600.0) / (self.peak_headway_s.max(30) as f32);
+        let offpeak_deps = (11.5 * 3600.0) / (self.offpeak_headway_s.max(30) as f32);
+        let night_deps = match self.night_headway_s {
+            Some(nh) => (6.5 * 3600.0) / (nh.max(60) as f32),
+            None => 0.0,
+        };
+        peak_deps + offpeak_deps + night_deps
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Station {
+    pub id: StopId,
+    pub name: String,
+    pub xy: MetersXY,
+    pub surface_elev_m: f32,
+    pub platform_elev_m: f32,
+    pub snapped_node: NodeId,
+    pub mode: TransitMode,
+    pub vertical_access_s: f32,
+    pub is_park_and_ride: bool,
+}
+
+impl Station {
+    #[inline]
+    pub fn depth_m(&self) -> f32 {
+        (self.surface_elev_m - self.platform_elev_m).max(0.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TransferLink {
+    pub from_stop: StopId,
+    pub to_stop: StopId,
+    pub walk_time_s: f32,
+    pub is_metro_interchange: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Depot {
+    pub id: DepotId,
+    pub name: String,
+    pub mode: TransitMode,
+    pub xy: MetersXY,
+    pub capacity_vehicles: u32,
+    /// Relative land-acquisition cost multiplier (`1.0` = industrial/suburb, `3.5` = dense CBD).
+    pub land_cost_mult: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransitLine {
+    pub id: LineId,
+    pub name: String,
+    pub color: [u8; 3],
+    pub mode: TransitMode,
+    pub lock_state: LockState,
+    /// True if BRT/Tram claims a dedicated lane (immune to car traffic, reduces car lanes by 1).
+    pub dedicated_lane: bool,
+    /// True if Tram/BRT has Transit Signal Priority at signalized intersections.
+    pub tsp_enabled: bool,
+    pub is_loop: bool,
+    pub forward_stops: Vec<StopId>,
+    pub reverse_stops: Vec<StopId>,
+    /// Directed road edges traversed in forward direction (surface Bus/BRT/Tram).
+    pub forward_edges: Vec<EdgeId>,
+    /// Directed road edges traversed in reverse direction (surface Bus/BRT/Tram).
+    pub reverse_edges: Vec<EdgeId>,
+    /// Precomputed 3D underground vertical alignment for Metro lines.
+    pub metro_profile: Option<MetroVerticalProfile>,
+    pub service: ServiceProfile,
+    pub depot_id: Option<DepotId>,
+    pub has_turnback_sidings: bool,
+}
+
+impl TransitLine {
+    /// Estimates one-way run time in seconds under free-flow conditions (including dwells).
+    pub fn free_flow_one_way_time_s(&self, world: &CityWorld, stops: &[Station]) -> f32 {
+        let spec = self.mode.spec();
+        if self.mode == TransitMode::Metro {
+            let mut total = 0.0f32;
+            for w in self.forward_stops.windows(2) {
+                let a = stops[w[0].as_usize()].xy;
+                let b = stops[w[1].as_usize()].xy;
+                total += kinematic_segment_time_s(a.distance_to(b), &spec, None) + spec.dwell_time_s;
+            }
+            total
+        } else if !self.forward_edges.is_empty() {
+            let mut total = 0.0f32;
+            for &e in &self.forward_edges {
+                let ei = e.as_usize();
+                let road_v = world.graph.edge_max_speed_mps[ei].min(spec.cruise_speed_mps);
+                let green = if self.tsp_enabled {
+                    (world.graph.edge_green_ratio[ei] + 0.35).min(1.0)
+                } else {
+                    world.graph.edge_green_ratio[ei]
+                };
+                let signal_delay = if green < 0.99 { (1.0 - green) * 14.0 } else { 0.0 };
+                total += world.graph.edge_length_m[ei] / road_v.max(2.0) + signal_delay;
+            }
+            total + (self.forward_stops.len().saturating_sub(1) as f32) * spec.dwell_time_s
+        } else {
+            // Fallback straight-line kinematic estimate
+            let mut total = 0.0f32;
+            for w in self.forward_stops.windows(2) {
+                let a = stops[w[0].as_usize()].xy;
+                let b = stops[w[1].as_usize()].xy;
+                let dist = a.distance_to(b) * 1.25;
+                total += kinematic_segment_time_s(dist, &spec, None) + spec.dwell_time_s;
+            }
+            total
+        }
+    }
+
+    /// One-way physical route length in meters.
+    pub fn one_way_length_m(&self, world: &CityWorld, stops: &[Station]) -> f32 {
+        if let Some(ref prof) = self.metro_profile {
+            return prof.total_length_m;
+        }
+        if !self.forward_edges.is_empty() {
+            return self
+                .forward_edges
+                .iter()
+                .map(|e| world.graph.edge_length_m[e.as_usize()])
+                .sum();
+        }
+        self.forward_stops
+            .windows(2)
+            .map(|w| stops[w[0].as_usize()].xy.distance_to(stops[w[1].as_usize()].xy))
+            .sum()
+    }
+
+    /// Computes `(peak_active_vehicles, total_fleet_including_spares)` accounting for
+    /// 12% terminal layover recovery and maintenance spare ratio!
+    pub fn fleet_requirement(&self, one_way_time_s: f32) -> (u32, u32) {
+        let spec = self.mode.spec();
+        let cycle_s = if self.is_loop {
+            one_way_time_s * (1.0 + spec.recovery_ratio)
+        } else {
+            2.0 * one_way_time_s * (1.0 + spec.recovery_ratio)
+        };
+        let peak_h = self.service.peak_headway_s.max(spec.min_headway_s) as f32;
+        let peak_veh = (cycle_s / peak_h).ceil().max(1.0) as u32;
+        let total_fleet = ((peak_veh as f32) * (1.0 + spec.spare_fleet_ratio)).ceil() as u32;
+        (peak_veh, total_fleet)
+    }
+}
+
+/// Complete multi-modal public transit network overlay for a `CityWorld` scenario.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TransitNetwork {
+    pub stops: Vec<Station>,
+    pub lines: Vec<TransitLine>,
+    pub depots: Vec<Depot>,
+    pub transfers: Vec<TransferLink>,
+    /// Enables optional bike/micromobility first/last-mile access (13.7 km/h up to 2.2 km).
+    pub bike_access_enabled: bool,
+    /// Enables Park-and-Ride catchment around suburban terminus stations.
+    pub park_and_ride_enabled: bool,
+}
+
+struct WalkNodeItem {
+    node: NodeId,
+    xy: [f32; 2],
+}
+
+impl RTreeObject for WalkNodeItem {
+    type Envelope = AABB<[f32; 2]>;
+    fn envelope(&self) -> Self::Envelope {
+        AABB::from_point(self.xy)
+    }
+}
+
+impl PointDistance for WalkNodeItem {
+    fn distance_2(&self, point: &[f32; 2]) -> f32 {
+        let dx = self.xy[0] - point[0];
+        let dy = self.xy[1] - point[1];
+        dx * dx + dy * dy
+    }
+}
+
+/// Snaps a local ENU point to the nearest road graph node matching `required_access` (falling back
+/// to any node if none matches within range).
+pub fn snap_to_road_node(world: &CityWorld, xy: MetersXY, required_access: AccessMask) -> NodeId {
+    let n = world.graph.num_nodes();
+    let mut best_match = NodeId::new(0);
+    let mut best_match_d2 = f32::INFINITY;
+    let mut best_any = NodeId::new(0);
+    let mut best_any_d2 = f32::INFINITY;
+
+    for u in 0..n {
+        let d2 = world.graph.node_xy[u].distance_sq(xy);
+        if d2 < best_any_d2 {
+            best_any_d2 = d2;
+            best_any = NodeId::new(u as u32);
+        }
+        let has_acc = world
+            .graph
+            .outgoing_edge_range(NodeId::new(u as u32))
+            .any(|e| world.graph.edge_access[e].intersects(required_access));
+        if has_acc && d2 < best_match_d2 {
+            best_match_d2 = d2;
+            best_match = NodeId::new(u as u32);
+        }
+    }
+
+    if best_match_d2.is_finite() {
+        best_match
+    } else {
+        best_any
+    }
+}
+
+/// Estimates land-acquisition cost multiplier for a depot based on nearby building density.
+pub fn estimate_depot_land_multiplier(world: &CityWorld, xy: MetersXY) -> f32 {
+    let mut nearby_gfa = 0.0f32;
+    let r2 = 250.0 * 250.0;
+    for b in &world.buildings {
+        if xy.distance_sq(b.centroid) <= r2 {
+            nearby_gfa += b.footprint_area_m2 * b.levels.max(1.0);
+        }
+    }
+    // Low-density / industrial edge ~1.0x; dense multi-story CBD up to 4.5x
+    (1.0 + (nearby_gfa / 80_000.0)).clamp(1.0, 4.5)
+}
+
+/// Shortest street-edge path between consecutive surface stops (for Bus, BRT, Tram) obeying
+/// mode access & soft grade penalties.
+pub fn route_surface_edges(
+    world: &CityWorld,
+    mode: TransitMode,
+    stop_nodes: &[NodeId],
+) -> Vec<EdgeId> {
+    if stop_nodes.len() < 2 {
+        return Vec::new();
+    }
+    let g = &world.graph;
+    let n = g.num_nodes();
+    let spec = mode.spec();
+    let req_mask = match mode {
+        TransitMode::Bus | TransitMode::Brt => AccessMask::BUS | AccessMask::CAR,
+        TransitMode::Tram => AccessMask::TRAM | AccessMask::BUS | AccessMask::CAR,
+        TransitMode::Metro => return Vec::new(),
+    };
+
+    #[derive(Clone, Copy)]
+    struct Item {
+        cost: f32,
+        node: usize,
+    }
+    impl PartialEq for Item {
+        fn eq(&self, other: &Self) -> bool {
+            self.cost.to_bits() == other.cost.to_bits() && self.node == other.node
+        }
+    }
+    impl Eq for Item {}
+    impl Ord for Item {
+        fn cmp(&self, other: &Self) -> Ordering {
+            other
+                .cost
+                .total_cmp(&self.cost)
+                .then_with(|| other.node.cmp(&self.node))
+        }
+    }
+    impl PartialOrd for Item {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let mut full_edges = Vec::new();
+    let mut dist = vec![f32::INFINITY; n];
+    let mut parent_e = vec![EdgeId::INVALID; n];
+
+    for w in stop_nodes.windows(2) {
+        let s = w[0].as_usize();
+        let t = w[1].as_usize();
+        if s == t {
+            continue;
+        }
+        dist.fill(f32::INFINITY);
+        let mut heap = BinaryHeap::new();
+        dist[s] = 0.0;
+        heap.push(Item { cost: 0.0, node: s });
+
+        let mut found = false;
+        while let Some(Item { cost, node: u }) = heap.pop() {
+            if u == t {
+                found = true;
+                break;
+            }
+            if cost > dist[u] {
+                continue;
+            }
+            for e in g.outgoing_edge_range(NodeId::new(u as u32)) {
+                if !g.edge_access[e].intersects(req_mask) {
+                    continue;
+                }
+                let v = g.edge_targets[e].as_usize();
+                // Penalize steep streets for Trams so street router avoids >7.5% hills automatically
+                let grade_pen = if g.edge_max_grade_pct[e] > spec.max_grade_pct {
+                    8.0
+                } else {
+                    1.0
+                };
+                // Prefer wider / major streets for Tram & BRT
+                let width_pen = if g.edge_width_m[e] < spec.min_road_width_m {
+                    2.5
+                } else {
+                    1.0
+                };
+                let step = g.edge_length_m[e] * grade_pen * width_pen;
+                let cand = cost + step;
+                if cand < dist[v] {
+                    dist[v] = cand;
+                    parent_e[v] = EdgeId::new(e as u32);
+                    heap.push(Item { cost: cand, node: v });
+                }
+            }
+        }
+
+        if found {
+            let mut seg = Vec::new();
+            let mut cur = t;
+            while cur != s {
+                let e = parent_e[cur];
+                if !e.is_valid() {
+                    break;
+                }
+                seg.push(e);
+                cur = g.edge_sources[e.as_usize()].as_usize();
+            }
+            seg.reverse();
+            full_edges.extend(seg);
+        }
+    }
+
+    full_edges
+}
+
+impl TransitNetwork {
+    /// Adds a new line from clicked/specified waypoints, automatically snapping stops,
+    /// computing 3D Metro vertical alignment (with >=7m crossing separation!) or street edges,
+    /// and rebuilding inter-stop transfer links.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_line_from_waypoints(
+        &mut self,
+        world: &CityWorld,
+        name: String,
+        mode: TransitMode,
+        waypoints: &[MetersXY],
+        dedicated_lane: bool,
+        tsp_enabled: bool,
+        lock_state: LockState,
+        color: Option<[u8; 3]>,
+    ) -> Option<LineId> {
+        if waypoints.len() < 2 {
+            return None;
+        }
+
+        let line_id = LineId::new(self.lines.len() as u16);
+
+        // For Metro, detect crossings with existing Metro lines to enforce >=7.5m vertical separation
+        let mut metro_profile = None;
+        let mut station_depths = vec![0.0f32; waypoints.len()];
+        if mode == TransitMode::Metro {
+            let mut min_depths = vec![9.0f32; waypoints.len()];
+            for (wi, &wxy) in waypoints.iter().enumerate() {
+                for existing_stop in &self.stops {
+                    if existing_stop.mode == TransitMode::Metro
+                        && existing_stop.xy.distance_to(wxy) < 120.0
+                    {
+                        // Push intersecting new metro line at least 8m deeper than existing station
+                        min_depths[wi] = min_depths[wi].max(existing_stop.depth_m() + 8.0);
+                    }
+                }
+            }
+            let prof = solve_metro_vertical_profile(world, waypoints, Some(&min_depths));
+            for sp in &prof.stations {
+                if sp.station_idx < station_depths.len() {
+                    station_depths[sp.station_idx] = sp.depth_m;
+                }
+            }
+            metro_profile = Some(prof);
+        }
+
+        let snap_mask = if mode == TransitMode::Metro {
+            AccessMask::WALK | AccessMask::CAR
+        } else {
+            AccessMask::BUS | AccessMask::CAR | AccessMask::TRAM
+        };
+
+        let mut forward_stops = Vec::with_capacity(waypoints.len());
+        let mut stop_nodes = Vec::with_capacity(waypoints.len());
+        for (idx, &xy) in waypoints.iter().enumerate() {
+            let stop_id = StopId::new(self.stops.len() as u32);
+            let surface_elev_m = world.dem.sample(xy);
+            let depth = station_depths[idx];
+            let platform_elev_m = surface_elev_m - depth;
+            let snapped_node = snap_to_road_node(world, xy, snap_mask);
+            let vertical_access_s = station_vertical_access_s(mode, depth);
+
+            self.stops.push(Station {
+                id: stop_id,
+                name: format!("{name} #{}", idx + 1),
+                xy,
+                surface_elev_m,
+                platform_elev_m,
+                snapped_node,
+                mode,
+                vertical_access_s,
+                is_park_and_ride: false,
+            });
+            forward_stops.push(stop_id);
+            stop_nodes.push(snapped_node);
+        }
+
+        let mut reverse_stops = forward_stops.clone();
+        reverse_stops.reverse();
+        let mut rev_nodes = stop_nodes.clone();
+        rev_nodes.reverse();
+
+        let (forward_edges, reverse_edges) = if mode.spec().uses_road_network {
+            (
+                route_surface_edges(world, mode, &stop_nodes),
+                route_surface_edges(world, mode, &rev_nodes),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        // Auto-link to an existing depot of the same mode if present
+        let depot_id = self.depots.iter().find(|d| d.mode == mode).map(|d| d.id);
+
+        self.lines.push(TransitLine {
+            id: line_id,
+            name,
+            color: color.unwrap_or_else(|| mode.default_color()),
+            mode,
+            lock_state,
+            dedicated_lane: mode == TransitMode::Brt || dedicated_lane,
+            tsp_enabled: matches!(mode, TransitMode::Tram | TransitMode::Brt) && tsp_enabled,
+            is_loop: false,
+            forward_stops,
+            reverse_stops,
+            forward_edges,
+            reverse_edges,
+            metro_profile,
+            service: ServiceProfile::default_for(mode),
+            depot_id,
+            has_turnback_sidings: true,
+        });
+
+        self.rebuild_transfers();
+        Some(line_id)
+    }
+
+    pub fn add_depot(
+        &mut self,
+        world: &CityWorld,
+        name: String,
+        mode: TransitMode,
+        xy: MetersXY,
+        capacity_vehicles: u32,
+    ) -> DepotId {
+        let id = DepotId::new(self.depots.len() as u16);
+        let land_cost_mult = estimate_depot_land_multiplier(world, xy);
+        self.depots.push(Depot {
+            id,
+            name,
+            mode,
+            xy,
+            capacity_vehicles: capacity_vehicles.max(5),
+            land_cost_mult,
+        });
+        // Auto-assign unassigned lines of matching mode to this depot
+        for line in &mut self.lines {
+            if line.mode == mode && line.depot_id.is_none() {
+                line.depot_id = Some(id);
+            }
+        }
+        id
+    }
+
+    /// Rebuilds all pedestrian transfer links between stops within 280m walking distance.
+    pub fn rebuild_transfers(&mut self) {
+        self.transfers.clear();
+        let n = self.stops.len();
+        if n < 2 {
+            return;
+        }
+        let max_walk_m = 280.0f32;
+        let walk_mps = 1.25f32;
+
+        let items: Vec<WalkNodeItem> = self
+            .stops
+            .iter()
+            .map(|s| WalkNodeItem {
+                node: NodeId::new(s.id.0),
+                xy: [s.xy.x, s.xy.y],
+            })
+            .collect();
+        let tree = RTree::bulk_load(items);
+
+        let mut seen: BTreeMap<(u32, u32), TransferLink> = BTreeMap::new();
+        for s in &self.stops {
+            let env = AABB::from_corners(
+                [s.xy.x - max_walk_m, s.xy.y - max_walk_m],
+                [s.xy.x + max_walk_m, s.xy.y + max_walk_m],
+            );
+            for other_item in tree.locate_in_envelope_intersecting(&env) {
+                let other_id = StopId::new(other_item.node.0);
+                if other_id == s.id {
+                    continue;
+                }
+                let o = &self.stops[other_id.as_usize()];
+                let d = s.xy.distance_to(o.xy);
+                if d > max_walk_m {
+                    continue;
+                }
+                let is_metro_ic = s.mode == TransitMode::Metro && o.mode == TransitMode::Metro;
+                let vert_diff = (s.platform_elev_m - o.platform_elev_m).abs();
+                let walk_s = if is_metro_ic {
+                    // Underground interchange corridor (horizontal + escalator level change)
+                    45.0 + (d * 1.15) / walk_mps + vert_diff / 0.35
+                } else {
+                    // Surface transfer (includes vertical egress/ingress of deep metro stations)
+                    25.0 + (d * 1.25) / walk_mps + s.depth_m() / 0.35 + o.depth_m() / 0.35
+                };
+                seen.insert(
+                    (s.id.0, other_id.0),
+                    TransferLink {
+                        from_stop: s.id,
+                        to_stop: other_id,
+                        walk_time_s: walk_s,
+                        is_metro_interchange: is_metro_ic,
+                    },
+                );
+            }
+        }
+        self.transfers = seen.into_values().collect();
+    }
+}
