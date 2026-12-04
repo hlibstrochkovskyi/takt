@@ -1,0 +1,44 @@
+use serde::{Deserialize, Serialize};
+
+pub const SECONDS_PER_DAY: u32 = 86_400;
+pub const NUM_TIME_BINS: usize = 96; // 15-minute bins over 24h
+pub const BIN_SECONDS: u32 = 900;
+pub const NUM_ROUTING_PERIODS: usize = 6;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimConfig {
+    /// Number of day-to-day equilibrium iterations (MSA smoothing + bounded replanning).
+    pub equilibrium_iters: u32,
+    /// Seconds a vehicle waits at head of a full downstream queue before anti-gridlock forced move.
+    pub stuck_time_s: u32,
+    /// Maximum number of individual trips exported into GPU `TripsLayer` binary buffer.
+    pub max_visual_trips: usize,
+    /// Deterministic PRNG seed for mode choice and replanning selection.
+    pub seed: u64,
+    /// Pedestrian walking speed in m/s (~4.6 km/h).
+    pub walk_speed_mps: f32,
+    /// Maximum straight-line distance in meters considered for walk-only trips.
+    pub max_walk_dist_m: f32,
+    /// Fixed car access + parking search overhead in seconds.
+    pub car_parking_overhead_s: f32,
+    /// Multinomial Logit scale parameter (in inverse minutes of generalized cost).
+    pub mnl_theta_per_min: f32,
+    /// Value-of-time multiplier for walking discomfort relative to in-vehicle car time.
+    pub walk_discomfort_mult: f32,
+}
+
+impl Default for SimConfig {
+    fn default() -> Self {
+        Self {
+            equilibrium_iters: 6,
+            stuck_time_s: 25,
+            max_visual_trips: 24_000,
+            seed: 42,
+            walk_speed_mps: 1.28,
+            max_walk_dist_m: 3200.0,
+            car_parking_overhead_s: 240.0,
+            mnl_theta_per_min: 0.18,
+            walk_discomfort_mult: 1.35,
+        }
+    }
+}

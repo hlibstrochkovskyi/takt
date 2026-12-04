@@ -1,0 +1,11 @@
+[package]
+name = "sim-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+core-types.workspace = true
+demand-gen.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true

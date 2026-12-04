@@ -5,6 +5,7 @@ members = [
     "crates/city-store",
     "crates/city-ingest",
     "crates/demand-gen",
+    "crates/sim-engine",
     "tools/cli",
     "apps/desktop/src-tauri",
 ]
@@ -18,6 +19,7 @@ core-types = { path = "crates/core-types" }
 city-store = { path = "crates/city-store" }
 city-ingest = { path = "crates/city-ingest" }
 demand-gen = { path = "crates/demand-gen" }
+sim-engine = { path = "crates/sim-engine" }
 h3o = { version = "0.6", features = ["serde"] }
 
 bitflags = { version = "2.6", features = ["serde"] }
