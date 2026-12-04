@@ -1,0 +1,17 @@
+[package]
+name = "urban-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "urban-cli"
+path = "src/main.rs"
+
+[dependencies]
+city-ingest.workspace = true
+city-store.workspace = true
+clap.workspace = true
+core-types.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

@@ -3,13 +3,13 @@ resolver = "2"
 members = [
     "crates/core-types",
     "crates/city-store",
+    "crates/city-ingest",
+    "tools/cli",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
-authors = ["UrbanSim Contributors"]
 
 [workspace.dependencies]
 core-types = { path = "crates/core-types" }

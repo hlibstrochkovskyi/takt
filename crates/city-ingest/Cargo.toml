@@ -1,0 +1,18 @@
+[package]
+name = "city-ingest"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+city-store.workspace = true
+core-types.workspace = true
+image.workspace = true
+osmpbf.workspace = true
+rayon.workspace = true
+reqwest.workspace = true
+rstar.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
