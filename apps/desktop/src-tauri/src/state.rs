@@ -4,7 +4,7 @@ use core_types::CityWorld;
 use demand_gen::DemandModel;
 use econ_model::EconomicsSummary;
 use sim_engine::{SimMetrics, SimOutput};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use transit_model::TransitNetwork;
 use transit_opt::{MlpPolicy, ParetoAlternative};
@@ -17,6 +17,17 @@ pub struct PinnedScenario {
     pub economics: EconomicsSummary,
 }
 
+/// Revision-tagged Pareto archive so stale optimization results can NEVER be published
+/// or applied across city switches or manual transit/lock edits!
+#[derive(Debug, Clone, Default)]
+pub struct ParetoArchive {
+    pub run_id: u64,
+    pub city_revision: u64,
+    pub network_revision: u64,
+    pub last_applied_revision: Option<u64>,
+    pub alternatives: Vec<ParetoAlternative>,
+}
+
 /// Shared lock-free-friendly application state.
 /// Readers immediately clone `Arc<...>` snapshots and drop the read guard so heavy
 /// background tasks never block interactive map queries.
@@ -26,12 +37,15 @@ pub struct AppState {
     pub active_demand: RwLock<Option<Arc<DemandModel>>>,
     pub active_sim: RwLock<Option<Arc<SimOutput>>>,
     pub active_transit: RwLock<TransitNetwork>,
-    pub active_pareto: RwLock<Vec<ParetoAlternative>>,
+    pub active_pareto: RwLock<ParetoArchive>,
     pub active_policy: RwLock<Option<Arc<MlpPolicy>>>,
     pub baseline_scenario: RwLock<Option<PinnedScenario>>,
     pub active_cancel: Mutex<Option<CancelFlag>>,
     pub sim_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub opt_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    pub city_revision: Arc<AtomicU64>,
+    pub network_revision: Arc<AtomicU64>,
+    pub active_opt_run_id: Arc<AtomicU64>,
 }
 
 impl AppState {
@@ -52,13 +66,35 @@ impl AppState {
             active_demand: RwLock::new(None),
             active_sim: RwLock::new(None),
             active_transit: RwLock::new(TransitNetwork::default()),
-            active_pareto: RwLock::new(Vec::new()),
+            active_pareto: RwLock::new(ParetoArchive::default()),
             active_policy: RwLock::new(None),
             baseline_scenario: RwLock::new(None),
             active_cancel: Mutex::new(None),
             sim_cancel: Mutex::new(None),
             opt_cancel: Mutex::new(None),
+            city_revision: Arc::new(AtomicU64::new(0)),
+            network_revision: Arc::new(AtomicU64::new(0)),
+            active_opt_run_id: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub fn current_revisions(&self) -> (u64, u64) {
+        (
+            self.city_revision.load(Ordering::SeqCst),
+            self.network_revision.load(Ordering::SeqCst),
+        )
+    }
+
+    pub fn bump_network_revision(&self) -> u64 {
+        self.network_revision.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn next_opt_run_id(&self) -> u64 {
+        self.active_opt_run_id.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn current_opt_run_id(&self) -> u64 {
+        self.active_opt_run_id.load(Ordering::SeqCst)
     }
 
     pub fn current_world(&self) -> Option<Arc<CityWorld>> {
@@ -97,6 +133,12 @@ impl AppState {
     }
 
     pub fn set_world(&self, world: Arc<CityWorld>) {
+        // Cancel any in-flight sim/opt and bump revisions so stale runs cannot publish into the new city!
+        self.cancel_sim();
+        self.cancel_opt();
+        self.city_revision.fetch_add(1, Ordering::SeqCst);
+        self.network_revision.fetch_add(1, Ordering::SeqCst);
+
         if let Ok(mut guard) = self.active_world.write() {
             *guard = Some(world);
         }
@@ -111,7 +153,7 @@ impl AppState {
             *g = TransitNetwork::default();
         }
         if let Ok(mut g) = self.active_pareto.write() {
-            g.clear();
+            *g = ParetoArchive::default();
         }
         if let Ok(mut g) = self.baseline_scenario.write() {
             *g = None;

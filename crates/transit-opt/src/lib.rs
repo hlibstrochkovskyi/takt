@@ -13,7 +13,7 @@ pub use corridors::{
     discover_candidate_corridors, find_best_depot_site, pick_depot_site_near,
     precompute_depot_sites, CandidateCorridor,
 };
-pub use policy::{parse_onnx_mlp, Activation, DenseLayer, MlpPolicy, PolicySummary};
+pub use policy::{parse_json_mlp, parse_onnx_mlp, Activation, DenseLayer, MlpPolicy, PolicySummary};
 pub use rl_env::{
     RlResetResponse, RlStepResponse, TransitDesignEnv, RL_ACTION_DIM, RL_OBS_DIM, RL_TOP_CORRIDORS,
 };
@@ -391,5 +391,229 @@ mod tests {
         .unwrap();
         assert!(!hybrid.alternatives.is_empty());
         assert!(hybrid.feasible_candidates > 0);
+
+        // Verify exact reward telescoping (no positive-sum reward-farming cycle!) and latched done state
+        let mut env2 = TransitDesignEnv::new(
+            city,
+            &demand,
+            &base,
+            SimConfig::default(),
+            None,
+            opt_cfg,
+            8,
+        )
+        .unwrap();
+        env2.reset();
+        let s1 = env2.step(2); // Add BRT on corridor 0
+        let s2 = env2.step(28); // Prune corridor 0 -> back to baseline!
+        assert!(
+            (s1.reward + s2.reward).abs() < 1e-6,
+            "A -> B -> A cycle must sum to 0.0, got {} + {} = {}",
+            s1.reward,
+            s2.reward,
+            s1.reward + s2.reward
+        );
+        let s3 = env2.step(0); // Finalize
+        assert!(s3.terminated);
+        assert!(s3.action_mask.iter().all(|&m| !m));
+        assert!(s3.reward.abs() < 1e-9, "Finalize must not give fake +0.5 bonus");
+        let after_done = env2.step(2); // Must be strict no-op!
+        assert!(after_done.terminated);
+        assert_eq!(after_done.step_index, s3.step_index);
+        assert_eq!(env2.current_network().lines.len(), 0);
+    }
+
+    #[test]
+    fn onnx_parser_hardening_valid_dataflow_and_malformed_rejection() {
+        fn enc_varint(mut v: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    out.push(b | 0x80);
+                } else {
+                    out.push(b);
+                    break;
+                }
+            }
+            out
+        }
+        fn f_varint(field: u64, val: u64) -> Vec<u8> {
+            let mut out = enc_varint((field << 3) | 0);
+            out.extend(enc_varint(val));
+            out
+        }
+        fn f_bytes(field: u64, payload: &[u8]) -> Vec<u8> {
+            let mut out = enc_varint((field << 3) | 2);
+            out.extend(enc_varint(payload.len() as u64));
+            out.extend_from_slice(payload);
+            out
+        }
+        fn f_str(field: u64, s: &str) -> Vec<u8> {
+            f_bytes(field, s.as_bytes())
+        }
+        fn f_float(field: u64, v: f32) -> Vec<u8> {
+            let mut out = enc_varint((field << 3) | 5);
+            out.extend_from_slice(&v.to_le_bytes());
+            out
+        }
+        fn attr_int(name: &str, v: i64) -> Vec<u8> {
+            let mut b = f_str(1, name);
+            b.extend(f_varint(3, v as u64));
+            b.extend(f_varint(20, 2));
+            b
+        }
+        fn attr_float(name: &str, v: f32) -> Vec<u8> {
+            let mut b = f_str(1, name);
+            b.extend(f_float(2, v));
+            b.extend(f_varint(20, 1));
+            b
+        }
+        fn tensor_f32(name: &str, dims: &[i64], vals: &[f32]) -> Vec<u8> {
+            let mut b = Vec::new();
+            for &d in dims {
+                b.extend(f_varint(1, d as u64));
+            }
+            b.extend(f_varint(2, 1)); // FLOAT
+            b.extend(f_str(8, name));
+            let mut raw = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            b.extend(f_bytes(9, &raw));
+            b
+        }
+        fn node(op: &str, ins: &[&str], outs: &[&str], attrs: &[Vec<u8>]) -> Vec<u8> {
+            let mut b = Vec::new();
+            for &i in ins {
+                b.extend(f_str(1, i));
+            }
+            for &o in outs {
+                b.extend(f_str(2, o));
+            }
+            b.extend(f_str(4, op));
+            for a in attrs {
+                b.extend(f_bytes(5, a));
+            }
+            b
+        }
+        fn wrap_model(nodes: &[Vec<u8>], inits: &[Vec<u8>], inp: &str, outp: &str) -> Vec<u8> {
+            let mut g = Vec::new();
+            for n in nodes {
+                g.extend(f_bytes(1, n));
+            }
+            for t in inits {
+                g.extend(f_bytes(5, t));
+            }
+            g.extend(f_bytes(11, &f_str(1, inp)));
+            g.extend(f_bytes(12, &f_str(1, outp)));
+            f_bytes(7, &g)
+        }
+
+        // 1. Valid Gemm(transB=1, alpha=0.5, beta=1.0) -> Relu -> Gemm(transB=1)
+        let h = 4usize;
+        let w1 = vec![0.2f32; h * RL_OBS_DIM];
+        let b1 = vec![0.1f32; h];
+        let w2 = vec![0.3f32; RL_ACTION_DIM * h];
+        let b2 = vec![-0.2f32; RL_ACTION_DIM];
+        let valid_bytes = wrap_model(
+            &[
+                node(
+                    "Gemm",
+                    &["obs", "W0", "b0"],
+                    &["h0"],
+                    &[attr_int("transB", 1), attr_float("alpha", 0.5)],
+                ),
+                node("Relu", &["h0"], &["h0_act"], &[]),
+                node(
+                    "Gemm",
+                    &["h0_act", "W1", "b1"],
+                    &["logits"],
+                    &[attr_int("transB", 1)],
+                ),
+            ],
+            &[
+                tensor_f32("W0", &[h as i64, RL_OBS_DIM as i64], &w1),
+                tensor_f32("b0", &[h as i64], &b1),
+                tensor_f32("W1", &[RL_ACTION_DIM as i64, h as i64], &w2),
+                tensor_f32("b1", &[RL_ACTION_DIM as i64], &b2),
+            ],
+            "obs",
+            "logits",
+        );
+        let parsed = parse_onnx_mlp(&valid_bytes, "valid.onnx".into()).unwrap();
+        let obs = vec![1.0f32; RL_OBS_DIM];
+        let logits = parsed.forward_logits(&obs).unwrap();
+        assert_eq!(logits.len(), RL_ACTION_DIM);
+        // Expected: h0 = relu(0.5 * (48 * 0.2) + 0.1) = 4.9; logits = 4 * (0.3 * 4.9) - 0.2 = 5.68
+        assert!((logits[0] - 5.68).abs() < 1e-4, "alpha=0.5 mismatch: {}", logits[0]);
+
+        // 2. Reject truncated weight tensor WITHOUT panicking!
+        let trunc_bytes = wrap_model(
+            &[node("MatMul", &["obs", "W0"], &["logits"], &[])],
+            &[tensor_f32("W0", &[RL_OBS_DIM as i64, RL_ACTION_DIM as i64], &[])],
+            "obs",
+            "logits",
+        );
+        assert!(parse_onnx_mlp(&trunc_bytes, "trunc.onnx".into()).is_err());
+
+        // 3. Reject huge dims [2^31, 2^31] WITHOUT panicking or OOM!
+        let huge_bytes = wrap_model(
+            &[node("MatMul", &["obs", "W0"], &["logits"], &[])],
+            &[tensor_f32("W0", &[1i64 << 31, 1i64 << 31], &[])],
+            "obs",
+            "logits",
+        );
+        assert!(parse_onnx_mlp(&huge_bytes, "huge.onnx".into()).is_err());
+
+        // 4. Reject dangling unused Relu(logits) -> debug node!
+        let dangling_bytes = wrap_model(
+            &[
+                node("Gemm", &["obs", "W0", "b0"], &["logits"], &[attr_int("transB", 1)]),
+                node("Relu", &["logits"], &["debug"], &[]),
+            ],
+            &[
+                tensor_f32("W0", &[RL_ACTION_DIM as i64, RL_OBS_DIM as i64], &vec![0.1; RL_ACTION_DIM * RL_OBS_DIM]),
+                tensor_f32("b0", &[RL_ACTION_DIM as i64], &vec![-1.0; RL_ACTION_DIM]),
+            ],
+            "obs",
+            "logits",
+        );
+        assert!(parse_onnx_mlp(&dangling_bytes, "dangling.onnx".into()).is_err());
+
+        // 5. Reject MatMul -> Relu -> Add (Add after activation cannot fold into linear layer!)
+        let post_act_add = wrap_model(
+            &[
+                node("MatMul", &["obs", "W0"], &["pre"], &[]),
+                node("Relu", &["pre"], &["act"], &[]),
+                node("Add", &["act", "b0"], &["logits"], &[]),
+            ],
+            &[
+                tensor_f32("W0", &[RL_OBS_DIM as i64, RL_ACTION_DIM as i64], &vec![0.1; RL_OBS_DIM * RL_ACTION_DIM]),
+                tensor_f32("b0", &[RL_ACTION_DIM as i64], &vec![-5.0; RL_ACTION_DIM]),
+            ],
+            "obs",
+            "logits",
+        );
+        assert!(parse_onnx_mlp(&post_act_add, "order.onnx".into()).is_err());
+
+        // 6. Reject transA != 0
+        let trans_a_bytes = wrap_model(
+            &[node(
+                "Gemm",
+                &["obs", "W0"],
+                &["logits"],
+                &[attr_int("transA", 1), attr_int("transB", 1)],
+            )],
+            &[tensor_f32(
+                "W0",
+                &[RL_ACTION_DIM as i64, RL_OBS_DIM as i64],
+                &vec![0.1; RL_ACTION_DIM * RL_OBS_DIM],
+            )],
+            "obs",
+            "logits",
+        );
+        assert!(parse_onnx_mlp(&trans_a_bytes, "transa.onnx".into()).is_err());
     }
 }

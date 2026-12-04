@@ -87,6 +87,9 @@ enum Commands {
         max_capex_m: Option<f64>,
         #[arg(long)]
         max_opex_m: Option<f64>,
+        /// Comma-separated allowed transit modes (bus,brt,tram,metro)
+        #[arg(long)]
+        allowed_modes: Option<String>,
         /// Optional path to a trained .onnx or .json RL policy for Hybrid RL + ALNS optimization
         #[arg(long)]
         policy: Option<PathBuf>,
@@ -104,13 +107,93 @@ enum Commands {
         max_new_lines: usize,
         #[arg(long, default_value_t = 8)]
         max_steps: u32,
+        #[arg(long)]
+        max_capex_m: Option<f64>,
+        #[arg(long)]
+        max_opex_m: Option<f64>,
+        /// Comma-separated allowed transit modes (bus,brt,tram,metro)
+        #[arg(long)]
+        allowed_modes: Option<String>,
+        #[arg(long, default_value_t = 1.0)]
+        gamma: f64,
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
 }
 
+fn parse_budget_mode(
+    max_capex_m: Option<f64>,
+    max_opex_m: Option<f64>,
+) -> Result<econ_model::BudgetMode, Box<dyn std::error::Error>> {
+    if let Some(c) = max_capex_m {
+        if !c.is_finite() || c < 0.0 {
+            return Err(format!("--max-capex-m must be finite and >= 0, got {c}").into());
+        }
+    }
+    if let Some(o) = max_opex_m {
+        if !o.is_finite() || o < 0.0 {
+            return Err(format!("--max-opex-m must be finite and >= 0, got {o}").into());
+        }
+    }
+    Ok(match (max_capex_m, max_opex_m) {
+        (Some(c), Some(o)) => econ_model::BudgetMode::RealisticBudget {
+            max_capex_m: c,
+            max_annual_opex_m: o,
+        },
+        (Some(c), None) => econ_model::BudgetMode::RealisticBudget {
+            max_capex_m: c,
+            max_annual_opex_m: f64::INFINITY,
+        },
+        (None, Some(o)) => econ_model::BudgetMode::RealisticBudget {
+            max_capex_m: f64::INFINITY,
+            max_annual_opex_m: o,
+        },
+        (None, None) => econ_model::BudgetMode::InfiniteSandbox,
+    })
+}
+
+fn parse_allowed_modes(
+    raw: Option<&str>,
+) -> Result<Vec<transit_model::TransitMode>, Box<dyn std::error::Error>> {
+    let Some(spec) = raw else {
+        return Ok(vec![
+            transit_model::TransitMode::Bus,
+            transit_model::TransitMode::Brt,
+            transit_model::TransitMode::Tram,
+            transit_model::TransitMode::Metro,
+        ]);
+    };
+    let mut modes = Vec::new();
+    for part in spec.split(',') {
+        let p = part.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        let m = match p.as_str() {
+            "bus" => transit_model::TransitMode::Bus,
+            "brt" => transit_model::TransitMode::Brt,
+            "tram" => transit_model::TransitMode::Tram,
+            "metro" => transit_model::TransitMode::Metro,
+            other => {
+                return Err(format!(
+                    "unknown mode '{other}' in --allowed-modes (expected bus,brt,tram,metro)"
+                )
+                .into());
+            }
+        };
+        if !modes.contains(&m) {
+            modes.push(m);
+        }
+    }
+    if modes.is_empty() {
+        return Err("--allowed-modes must specify at least one mode".into());
+    }
+    Ok(modes)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -295,9 +378,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_new_lines,
             max_capex_m,
             max_opex_m,
+            allowed_modes,
             policy,
             seed,
         } => {
+            let budget_mode = parse_budget_mode(max_capex_m, max_opex_m)?;
+            let modes = parse_allowed_modes(allowed_modes.as_deref())?;
+
             let world = match id {
                 Some(uid) => store.load_city(uid)?,
                 None => core_types::synthetic::build_grid_city(8, 500.0),
@@ -323,22 +410,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
 
-            let budget_mode = match (max_capex_m, max_opex_m) {
-                (Some(c), Some(o)) => econ_model::BudgetMode::RealisticBudget {
-                    max_capex_m: c,
-                    max_annual_opex_m: o,
-                },
-                (Some(c), None) => econ_model::BudgetMode::RealisticBudget {
-                    max_capex_m: c,
-                    max_annual_opex_m: 1_000.0,
-                },
-                _ => econ_model::BudgetMode::InfiniteSandbox,
-            };
             let opt_cfg = transit_opt::OptimizerConfig {
                 econ: econ_model::EconConfig {
                     budget_mode,
                     ..Default::default()
                 },
+                allowed_modes: modes,
                 max_new_lines,
                 max_iterations: iters,
                 seed,
@@ -372,6 +449,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             population,
             max_new_lines,
             max_steps,
+            max_capex_m,
+            max_opex_m,
+            allowed_modes,
+            gamma,
             seed,
         } => {
             use std::io::{BufRead, Write};
@@ -380,9 +461,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             #[serde(tag = "cmd", rename_all = "snake_case")]
             enum RlCmd {
                 Reset,
-                Step { action: usize },
+                Step { action: i64 },
                 Close,
             }
+
+            #[derive(serde::Serialize)]
+            struct CompactStepReply {
+                obs: Vec<f32>,
+                action_mask: Vec<bool>,
+                reward: f64,
+                terminated: bool,
+                truncated: bool,
+                score: f64,
+                is_feasible: bool,
+                within_budget: bool,
+                step_index: u32,
+                transit_share_pct: f32,
+                avg_travel_time_min: f32,
+                capex_total_m: f64,
+                npv_net_cost_m: f64,
+            }
+
+            #[derive(serde::Serialize)]
+            struct ErrorReply {
+                error: String,
+            }
+
+            let budget_mode = parse_budget_mode(max_capex_m, max_opex_m)?;
+            let modes = parse_allowed_modes(allowed_modes.as_deref())?;
 
             let world = match id {
                 Some(uid) => store.load_city(uid)?,
@@ -398,6 +504,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             let base = transit_model::TransitNetwork::default();
             let opt_cfg = transit_opt::OptimizerConfig {
+                econ: econ_model::EconConfig {
+                    budget_mode,
+                    ..Default::default()
+                },
+                allowed_modes: modes,
                 max_new_lines,
                 seed,
                 ..Default::default()
@@ -411,6 +522,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 opt_cfg,
                 max_steps,
             )?;
+            env.set_gamma(gamma);
 
             let stdin = std::io::stdin();
             let mut stdout = std::io::stdout().lock();
@@ -419,21 +531,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let cmd: RlCmd = serde_json::from_str(&line)?;
-                match cmd {
-                    RlCmd::Reset => {
+                match serde_json::from_str::<RlCmd>(&line) {
+                    Ok(RlCmd::Reset) => {
                         let resp = env.reset();
                         serde_json::to_writer(&mut stdout, &resp)?;
                         writeln!(&mut stdout)?;
                         stdout.flush()?;
                     }
-                    RlCmd::Step { action } => {
-                        let resp = env.step(action);
-                        serde_json::to_writer(&mut stdout, &resp)?;
+                    Ok(RlCmd::Step { action }) => {
+                        if action < 0 || (action as usize) >= transit_opt::RL_ACTION_DIM {
+                            let err = ErrorReply {
+                                error: format!(
+                                    "action {action} out of bounds 0..{}",
+                                    transit_opt::RL_ACTION_DIM
+                                ),
+                            };
+                            serde_json::to_writer(&mut stdout, &err)?;
+                            writeln!(&mut stdout)?;
+                            stdout.flush()?;
+                            continue;
+                        }
+                        let resp = env.step(action as usize);
+                        let compact = CompactStepReply {
+                            obs: resp.obs,
+                            action_mask: resp.action_mask,
+                            reward: resp.reward,
+                            terminated: resp.terminated,
+                            truncated: resp.truncated,
+                            score: resp.score,
+                            is_feasible: resp.is_feasible,
+                            within_budget: resp.within_budget,
+                            step_index: resp.step_index,
+                            transit_share_pct: resp.metrics.transit_share_pct,
+                            avg_travel_time_min: resp.metrics.avg_travel_time_min,
+                            capex_total_m: resp.economics.capex_total_m,
+                            npv_net_cost_m: resp.economics.npv_net_cost_m,
+                        };
+                        serde_json::to_writer(&mut stdout, &compact)?;
                         writeln!(&mut stdout)?;
                         stdout.flush()?;
                     }
-                    RlCmd::Close => break,
+                    Ok(RlCmd::Close) => break,
+                    Err(e) => {
+                        let err = ErrorReply {
+                            error: format!("invalid RL command JSON: {e}"),
+                        };
+                        serde_json::to_writer(&mut stdout, &err)?;
+                        writeln!(&mut stdout)?;
+                        stdout.flush()?;
+                    }
                 }
             }
         }

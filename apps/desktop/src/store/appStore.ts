@@ -171,6 +171,7 @@ interface AppStoreState {
 
   loadPolicyFromDisk: () => Promise<void>;
   unloadPolicy: () => Promise<void>;
+  hydrateRlPolicyStatus: () => Promise<void>;
   setUseRlPolicy: (use: boolean) => void;
 
   setSelectionMode: (active: boolean) => void;
@@ -315,6 +316,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         isochroneOriginLonLat: null,
         gtfsStatusMessage: null,
         economicsSummary: null,
+        isOptimizing: false,
+        optProgress: null,
         optResult: null,
         appliedParetoId: null,
         pinnedBaselineName: null,
@@ -761,6 +764,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       set({ error: "Load or ingest a city before running the optimizer." });
       return;
     }
+    const startCityId = activeCity.meta.id;
+    const { loadedPolicy, useRlPolicy } = get();
     set({
       error: null,
       isOptimizing: true,
@@ -784,14 +789,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         maxIterations: optIterations,
         paretoCount: 4,
         seed: 2026,
-        useRlPolicy: get().useRlPolicy,
+        useRlPolicy: Boolean(useRlPolicy && loadedPolicy !== null),
       });
+      if (get().activeCity?.meta.id !== startCityId) {
+        return;
+      }
       set({
         optResult: res,
+        appliedParetoId: null,
         isOptimizing: false,
         optProgress: null,
       });
     } catch (err) {
+      if (get().activeCity?.meta.id !== startCityId) {
+        return;
+      }
       set({ error: String(err), isOptimizing: false, optProgress: null });
     }
   },
@@ -849,9 +861,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   loadPolicyFromDisk: async () => {
-    const path = await api.pickPolicyFile();
-    if (!path) return;
     try {
+      const path = await api.pickPolicyFile();
+      if (!path) return;
       const sum = await api.loadRlPolicy(path);
       set({ loadedPolicy: sum, useRlPolicy: true, error: null });
     } catch (err) {
@@ -860,8 +872,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   unloadPolicy: async () => {
-    await api.clearRlPolicy();
-    set({ loadedPolicy: null });
+    try {
+      await api.clearRlPolicy();
+      set({ loadedPolicy: null, useRlPolicy: false, error: null });
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  hydrateRlPolicyStatus: async () => {
+    try {
+      const sum = await api.getRlPolicyStatus();
+      set((s) => ({
+        loadedPolicy: sum,
+        useRlPolicy: sum ? s.useRlPolicy : false,
+      }));
+    } catch {
+      // Ignore hydration errors in pure browser preview mode
+    }
   },
 
   setUseRlPolicy: (use) => set({ useRlPolicy: use }),

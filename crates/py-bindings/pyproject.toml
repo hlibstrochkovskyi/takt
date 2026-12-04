@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "urban-mobility-py"
 version = "0.1.0"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.14"
 description = "Native PyO3 Gymnasium bindings for the Rust Urban Mobility & Transit Optimizer engine"
 
 [tool.maturin]

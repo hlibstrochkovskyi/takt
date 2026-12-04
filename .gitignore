@@ -20,6 +20,12 @@ apps/desktop/src-tauri/gen/schemas/
 .cache/
 data/
 
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
 # OS / IDE
 .DS_Store
 Thumbs.db

@@ -433,6 +433,8 @@ export interface ParetoAlternativeDto {
 }
 
 export interface OptimizationPayloadDto {
+  run_id: number;
+  policy_name?: string | null;
   evaluated_candidates: number;
   feasible_candidates: number;
   duration_ms: number;

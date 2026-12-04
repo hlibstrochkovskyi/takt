@@ -341,16 +341,22 @@ pub fn evaluate_economics(
             } else {
                 annual_opex_m
             };
-            let ok = capex_total_m <= max_capex_m.max(0.0) + 1e-6
-                && eff_opex <= max_annual_opex_m.max(0.0) + 1e-6;
-            let cu = if max_capex_m > 1e-6 {
+            let capex_ok = !max_capex_m.is_finite() || capex_total_m <= max_capex_m.max(0.0) + 1e-6;
+            let opex_ok =
+                !max_annual_opex_m.is_finite() || eff_opex <= max_annual_opex_m.max(0.0) + 1e-6;
+            let ok = capex_ok && opex_ok;
+            let cu = if !max_capex_m.is_finite() {
+                0.0
+            } else if max_capex_m > 1e-6 {
                 (capex_total_m / max_capex_m) * 100.0
             } else if capex_total_m > 0.0 {
                 999.0
             } else {
                 0.0
             };
-            let ou = if max_annual_opex_m > 1e-6 {
+            let ou = if !max_annual_opex_m.is_finite() {
+                0.0
+            } else if max_annual_opex_m > 1e-6 {
                 (eff_opex / max_annual_opex_m) * 100.0
             } else if eff_opex > 0.0 {
                 999.0

@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import {
   CheckCircle2,
   Coins,
@@ -182,8 +183,15 @@ export function OptimizerDock() {
     run24hSimulation,
     loadPolicyFromDisk,
     unloadPolicy,
+    hydrateRlPolicyStatus,
     setUseRlPolicy,
   } = useAppStore();
+
+  useEffect(() => {
+    if (optimizerOpen) {
+      void hydrateRlPolicyStatus();
+    }
+  }, [optimizerOpen, hydrateRlPolicyStatus]);
 
   if (!activeCity || !optimizerOpen) return null;
 
@@ -420,8 +428,9 @@ export function OptimizerDock() {
             RL Policy Plug-in (ONNX / JSON)
           </span>
           <button
+            disabled={isOptimizing}
             onClick={() => void loadPolicyFromDisk()}
-            className="rounded border border-cyan-500/40 bg-cyan-950/50 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200 hover:bg-cyan-900/60"
+            className="rounded border border-cyan-500/40 bg-cyan-950/50 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200 hover:bg-cyan-900/60 disabled:opacity-40"
           >
             Load Model
           </button>
@@ -431,6 +440,7 @@ export function OptimizerDock() {
             <label className="flex items-center gap-1.5 text-zinc-200 cursor-pointer truncate">
               <input
                 type="checkbox"
+                disabled={isOptimizing}
                 checked={useRlPolicy}
                 onChange={(e) => setUseRlPolicy(e.target.checked)}
                 className="accent-cyan-400"
@@ -440,8 +450,9 @@ export function OptimizerDock() {
               </span>
             </label>
             <button
+              disabled={isOptimizing}
               onClick={() => void unloadPolicy()}
-              className="text-zinc-500 hover:text-rose-400 shrink-0"
+              className="text-zinc-500 hover:text-rose-400 disabled:opacity-40 shrink-0"
               title="Unload RL policy"
             >
               <X className="h-3 w-3" />
@@ -496,10 +507,15 @@ export function OptimizerDock() {
       {optResult && optResult.alternatives.length > 0 && (
         <div className="space-y-2 border-t border-zinc-800 pt-2">
           <div className="flex items-center justify-between text-[10px] text-zinc-400">
-            <span>
+            <span className="truncate">
               {optResult.evaluated_candidates} tested ({optResult.feasible_candidates} feasible)
+              {optResult.policy_name && (
+                <span className="ml-1.5 rounded bg-cyan-950/70 px-1 py-0.5 font-mono text-[9px] text-cyan-300">
+                  RL: {optResult.policy_name}
+                </span>
+              )}
             </span>
-            <span className="font-mono text-emerald-300">
+            <span className="font-mono text-emerald-300 shrink-0">
               {(optResult.duration_ms / 1000).toFixed(2)}s
             </span>
           </div>

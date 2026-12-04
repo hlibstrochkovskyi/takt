@@ -222,7 +222,60 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
                 }
             }
         } else {
-            // Surface mode checks: DEM street grade, road width/lanes, and tram/BRT turn radii
+            // Surface mode checks: continuous road connectivity in both directions,
+            // DEM street grade, road width/lanes, and tram/BRT turn radii
+            let verify_surface_chain = |stops: &[core_types::StopId], edges: &[core_types::EdgeId]| -> bool {
+                let nodes: Vec<core_types::NodeId> = stops
+                    .iter()
+                    .filter_map(|sid| net.stops.get(sid.as_usize()).map(|s| s.snapped_node))
+                    .collect();
+                if nodes.len() < 2 {
+                    return true;
+                }
+                let has_distinct_pair = nodes.windows(2).any(|w| w[0] != w[1]);
+                if !has_distinct_pair {
+                    return true;
+                }
+                if edges.is_empty() {
+                    return false;
+                }
+                let mut target_idx = 0usize;
+                while target_idx + 1 < nodes.len() && nodes[target_idx] == nodes[target_idx + 1] {
+                    target_idx += 1;
+                }
+                let mut cur_node = nodes[target_idx];
+                let mut next_stop = target_idx + 1;
+                for &eid in edges {
+                    let ei = eid.as_usize();
+                    if ei >= world.graph.num_edges() {
+                        return false;
+                    }
+                    if world.graph.edge_sources[ei] != cur_node {
+                        return false;
+                    }
+                    cur_node = world.graph.edge_targets[ei];
+                    while next_stop < nodes.len() && cur_node == nodes[next_stop] {
+                        next_stop += 1;
+                    }
+                }
+                next_stop >= nodes.len()
+            };
+
+            if !verify_surface_chain(&line.forward_stops, &line.forward_edges)
+                || !verify_surface_chain(&line.reverse_stops, &line.reverse_edges)
+            {
+                issues.push(EngineeringIssue {
+                    severity: IssueSeverity::Error,
+                    code: "SURFACE_DISCONNECTED_ROUTE".into(),
+                    message: format!(
+                        "{:?} '{}' has disconnected or missing street edges between consecutive stops",
+                        line.mode, line.name
+                    ),
+                    line_id: Some(line.id),
+                    xy: stop_xys.first().copied(),
+                });
+            }
+
             // Inspect BOTH forward AND reverse directed edges!
             let mut worst_grade = 0.0f32;
             let mut worst_grade_xy = None;

@@ -721,6 +721,7 @@ pub fn add_transit_line(
             line.service.offpeak_headway_s = (line.service.peak_headway_s * 3 / 2).clamp(120, 3600);
         }
     }
+    state.bump_network_revision();
     Ok(build_transit_snapshot(&world, &guard))
 }
 
@@ -768,6 +769,7 @@ pub fn update_transit_line(
         }
     }
 
+    state.bump_network_revision();
     Ok(build_transit_snapshot(&world, &guard))
 }
 
@@ -784,6 +786,7 @@ pub fn delete_transit_line(
         .write()
         .map_err(|_| "transit lock poisoned".to_string())?;
     guard.lines.retain(|l| l.id.0 != line_id);
+    state.bump_network_revision();
     Ok(build_transit_snapshot(&world, &guard))
 }
 
@@ -818,6 +821,7 @@ pub fn add_depot(
             }
         }
     }
+    state.bump_network_revision();
     Ok(build_transit_snapshot(&world, &guard))
 }
 
@@ -839,6 +843,7 @@ pub fn delete_depot(
             l.depot_id = None;
         }
     }
+    state.bump_network_revision();
     Ok(build_transit_snapshot(&world, &guard))
 }
 
@@ -852,6 +857,7 @@ pub fn clear_transit(state: State<'_, AppState>) -> Result<TransitNetworkSnapsho
         .write()
         .map_err(|_| "transit lock poisoned".to_string())?;
     *guard = TransitNetwork::default();
+    state.bump_network_revision();
     Ok(build_transit_snapshot(&world, &guard))
 }
 
@@ -860,6 +866,7 @@ pub async fn import_gtfs_cmd(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<GtfsImportDto, String> {
+    let (city_rev, _) = state.current_revisions();
     let world = state
         .current_world()
         .ok_or_else(|| "no active city loaded".to_string())?;
@@ -872,12 +879,20 @@ pub async fn import_gtfs_cmd(
     .await
     .map_err(|e| e.to_string())??;
 
+    if state.current_revisions().0 != city_rev {
+        return Err("GTFS import discarded because the active city changed during import".into());
+    }
     let imported_lines = net.lines.len();
     let imported_stops = net.stops.len();
     let snapshot = build_transit_snapshot(&world, &net);
-    if let Ok(mut guard) = state.active_transit.write() {
+    {
+        let mut guard = state
+            .active_transit
+            .write()
+            .map_err(|_| "transit lock poisoned".to_string())?;
         *guard = net;
     }
+    state.bump_network_revision();
 
     Ok(GtfsImportDto {
         snapshot,
@@ -1151,6 +1166,8 @@ pub struct ParetoAlternativeDto {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OptimizationPayloadDto {
+    pub run_id: u64,
+    pub policy_name: Option<String>,
     pub evaluated_candidates: u32,
     pub feasible_candidates: u32,
     pub duration_ms: f64,
@@ -1216,6 +1233,8 @@ pub async fn run_optimizer_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<OptimizationPayloadDto, String> {
+    let (city_rev, net_rev) = state.current_revisions();
+    let run_id = state.next_opt_run_id();
     let world = state
         .current_world()
         .ok_or_else(|| "no active city loaded".to_string())?;
@@ -1227,11 +1246,18 @@ pub async fn run_optimizer_cmd(
     } else {
         None
     };
+    let policy_name = active_policy.as_ref().map(|p| p.name.clone());
     let cancel = state.start_opt_cancel();
 
     let app_for_progress = app.clone();
+    let run_id_ref = Arc::clone(&state.active_opt_run_id);
+    let city_rev_ref = Arc::clone(&state.city_revision);
     let progress = Arc::new(move |p: OptimizerProgress| {
-        let _ = app_for_progress.emit("opt:progress", p);
+        if run_id_ref.load(std::sync::atomic::Ordering::Relaxed) == run_id
+            && city_rev_ref.load(std::sync::atomic::Ordering::Relaxed) == city_rev
+        {
+            let _ = app_for_progress.emit("opt:progress", p);
+        }
     });
 
     let world_bg = Arc::clone(&world);
@@ -1279,6 +1305,15 @@ pub async fn run_optimizer_cmd(
     .await
     .map_err(|e| e.to_string())??;
 
+    // Guard against stale runs: discard if user switched cities, edited/locked lines, or started a newer run!
+    let (cur_city_rev, cur_net_rev) = state.current_revisions();
+    if cur_city_rev != city_rev || cur_net_rev != net_rev || state.current_opt_run_id() != run_id {
+        return Err(
+            "Optimization result discarded because the city or transit network changed during the run."
+                .into(),
+        );
+    }
+
     let alt_dtos: Vec<ParetoAlternativeDto> = opt_res
         .alternatives
         .iter()
@@ -1304,11 +1339,23 @@ pub async fn run_optimizer_cmd(
         })
         .collect();
 
-    if let Ok(mut guard) = state.active_pareto.write() {
-        *guard = opt_res.alternatives;
+    {
+        let mut guard = state
+            .active_pareto
+            .write()
+            .map_err(|_| "pareto lock poisoned".to_string())?;
+        *guard = crate::state::ParetoArchive {
+            run_id,
+            city_revision: city_rev,
+            network_revision: net_rev,
+            last_applied_revision: None,
+            alternatives: opt_res.alternatives,
+        };
     }
 
     Ok(OptimizationPayloadDto {
+        run_id,
+        policy_name,
         evaluated_candidates: opt_res.evaluated_candidates,
         feasible_candidates: opt_res.feasible_candidates,
         duration_ms: opt_res.duration_ms,
@@ -1326,19 +1373,46 @@ pub fn apply_pareto_solution(
     let world = state
         .current_world()
         .ok_or_else(|| "no active city loaded".to_string())?;
-    let alt = state
+    let (cur_city_rev, cur_net_rev) = state.current_revisions();
+
+    let mut archive = state
         .active_pareto
-        .read()
-        .map_err(|_| "pareto lock poisoned".to_string())?
+        .write()
+        .map_err(|_| "pareto lock poisoned".to_string())?;
+    if archive.alternatives.is_empty() {
+        return Err("No Pareto optimization results available to apply.".into());
+    }
+    if archive.run_id != state.current_opt_run_id() {
+        return Err("Stale Pareto alternative rejected: a newer optimization run was started.".into());
+    }
+    if archive.city_revision != cur_city_rev {
+        return Err("Stale Pareto alternative rejected: active city has changed.".into());
+    }
+    if archive.network_revision != cur_net_rev && archive.last_applied_revision != Some(cur_net_rev)
+    {
+        return Err(
+            "Stale Pareto alternative rejected: transit lines or locks were edited after optimization. Please re-run Lock & Optimize."
+                .into(),
+        );
+    }
+
+    let alt = archive
+        .alternatives
         .iter()
         .find(|a| a.id == solution_id)
         .cloned()
         .ok_or_else(|| format!("Pareto alternative #{solution_id} not found"))?;
 
     let snapshot = build_transit_snapshot(&world, &alt.network);
-    if let Ok(mut guard) = state.active_transit.write() {
+    {
+        let mut guard = state
+            .active_transit
+            .write()
+            .map_err(|_| "transit lock poisoned".to_string())?;
         *guard = alt.network;
     }
+    let new_rev = state.bump_network_revision();
+    archive.last_applied_revision = Some(new_rev);
 
     Ok(ApplyParetoPayloadDto {
         snapshot,
@@ -1447,23 +1521,33 @@ pub fn get_scenario_diff(
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn load_rl_policy(
+pub async fn load_rl_policy(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<PolicySummary, String> {
-    let policy = MlpPolicy::load_from_path(&PathBuf::from(path)).map_err(|e| e.to_string())?;
+    let path_buf = PathBuf::from(path);
+    let policy = tokio::task::spawn_blocking(move || {
+        MlpPolicy::load_from_path(&path_buf).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let summary = policy.summary();
-    if let Ok(mut guard) = state.active_policy.write() {
-        *guard = Some(Arc::new(policy));
-    }
+    let mut guard = state
+        .active_policy
+        .write()
+        .map_err(|_| "policy lock poisoned".to_string())?;
+    *guard = Some(Arc::new(policy));
     Ok(summary)
 }
 
 #[tauri::command]
-pub fn clear_rl_policy(state: State<'_, AppState>) {
-    if let Ok(mut guard) = state.active_policy.write() {
-        *guard = None;
-    }
+pub fn clear_rl_policy(state: State<'_, AppState>) -> Result<(), String> {
+    let mut guard = state
+        .active_policy
+        .write()
+        .map_err(|_| "policy lock poisoned".to_string())?;
+    *guard = None;
+    Ok(())
 }
 
 #[tauri::command]

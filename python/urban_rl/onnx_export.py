@@ -8,9 +8,62 @@ and standard `onnx` / `onnxruntime` toolchains.
 from __future__ import annotations
 
 import json
+import math
 import struct
 from pathlib import Path
 from typing import Sequence
+
+MAX_MLP_LAYERS = 8
+MAX_LAYER_WIDTH = 2048
+VALID_ACTIVATIONS = ("Linear", "Relu", "Tanh")
+
+
+def _validate_layers(layers: Sequence[dict]) -> list[dict]:
+    if not layers or len(layers) > MAX_MLP_LAYERS:
+        raise ValueError(f"MLP must have 1..={MAX_MLP_LAYERS} layers, got {len(layers)}")
+
+    validated: list[dict] = []
+    prev_out: int | None = None
+    for idx, layer in enumerate(layers):
+        in_dim = int(layer["in_dim"])
+        out_dim = int(layer["out_dim"])
+        if in_dim <= 0 or in_dim > MAX_LAYER_WIDTH or out_dim <= 0 or out_dim > MAX_LAYER_WIDTH:
+            raise ValueError(
+                f"layer {idx} dims {in_dim}x{out_dim} out of valid range 1..={MAX_LAYER_WIDTH}"
+            )
+        if prev_out is not None and in_dim != prev_out:
+            raise ValueError(
+                f"layer {idx} in_dim={in_dim} does not match previous out_dim={prev_out}"
+            )
+        prev_out = out_dim
+
+        act = layer["activation"]
+        if act not in VALID_ACTIVATIONS:
+            raise ValueError(
+                f"layer {idx} has unsupported activation {act!r} (expected one of {VALID_ACTIVATIONS})"
+            )
+
+        weights = [float(x) for x in layer["weights"]]
+        bias = [float(x) for x in layer["bias"]]
+        if len(weights) != in_dim * out_dim:
+            raise ValueError(
+                f"layer {idx} expected {in_dim * out_dim} weights, got {len(weights)}"
+            )
+        if len(bias) != out_dim:
+            raise ValueError(f"layer {idx} expected {out_dim} bias values, got {len(bias)}")
+        if any(not math.isfinite(x) for x in weights) or any(not math.isfinite(x) for x in bias):
+            raise ValueError(f"layer {idx} contains non-finite weights or bias values")
+
+        validated.append(
+            {
+                "in_dim": in_dim,
+                "out_dim": out_dim,
+                "weights": weights,
+                "bias": bias,
+                "activation": act,
+            }
+        )
+    return validated
 
 
 def _encode_varint(value: int) -> bytes:
@@ -88,20 +141,22 @@ def export_mlp_to_onnx(
     out_path: str | Path,
     model_name: str = "urban_transit_policy",
 ) -> Path:
-    """Exports a list of dense layers `[{in_dim, out_dim, weights, bias, activation}]` to `.onnx`."""
+    """Exports a validated list of dense layers `[{in_dim, out_dim, weights, bias, activation}]` to `.onnx`."""
+    valid_layers = _validate_layers(layers)
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
     graph = bytearray()
     prev_tensor = "obs"
 
-    for idx, layer in enumerate(layers):
-        in_dim = int(layer["in_dim"])
-        out_dim = int(layer["out_dim"])
+    for idx, layer in enumerate(valid_layers):
         w_name = f"W{idx}"
         b_name = f"b{idx}"
-        gemm_out = f"h{idx}_pre" if layer["activation"] != "Linear" else (
-            "logits" if idx + 1 == len(layers) else f"h{idx}"
+        act = layer["activation"]
+        gemm_out = (
+            f"h{idx}_pre"
+            if act != "Linear"
+            else ("logits" if idx + 1 == len(valid_layers) else f"h{idx}")
         )
         gemm = _node_proto(
             "Gemm",
@@ -112,26 +167,25 @@ def export_mlp_to_onnx(
         graph.extend(_field_bytes(1, gemm))
         prev_tensor = gemm_out
 
-        act = layer["activation"]
         if act in ("Relu", "Tanh"):
-            act_out = "logits" if idx + 1 == len(layers) else f"h{idx}_act"
+            act_out = "logits" if idx + 1 == len(valid_layers) else f"h{idx}_act"
             act_node = _node_proto(act, [prev_tensor], [act_out])
             graph.extend(_field_bytes(1, act_node))
             prev_tensor = act_out
 
     graph.extend(_field_str(2, model_name))
 
-    for idx, layer in enumerate(layers):
-        in_dim = int(layer["in_dim"])
-        out_dim = int(layer["out_dim"])
+    for idx, layer in enumerate(valid_layers):
+        in_dim = layer["in_dim"]
+        out_dim = layer["out_dim"]
         wt = _tensor_proto(f"W{idx}", [out_dim, in_dim], layer["weights"])
         bt = _tensor_proto(f"b{idx}", [out_dim], layer["bias"])
         graph.extend(_field_bytes(5, wt))
         graph.extend(_field_bytes(5, bt))
 
     # Graph input & output value_info
-    graph.extend(_field_bytes(11, _value_info_proto("obs", int(layers[0]["in_dim"]))))
-    graph.extend(_field_bytes(12, _value_info_proto(prev_tensor, int(layers[-1]["out_dim"]))))
+    graph.extend(_field_bytes(11, _value_info_proto("obs", valid_layers[0]["in_dim"])))
+    graph.extend(_field_bytes(12, _value_info_proto(prev_tensor, valid_layers[-1]["out_dim"])))
 
     # ModelProto: ir_version(1)=9, producer_name(2), graph(7), opset_import(8)={version:17}
     opset = _field_varint(2, 17)
@@ -150,21 +204,13 @@ def export_mlp_to_json(
     out_path: str | Path,
     model_name: str = "urban_transit_policy",
 ) -> Path:
+    valid_layers = _validate_layers(layers)
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "name": model_name,
         "format": "json",
-        "layers": [
-            {
-                "in_dim": int(l["in_dim"]),
-                "out_dim": int(l["out_dim"]),
-                "weights": [float(x) for x in l["weights"]],
-                "bias": [float(x) for x in l["bias"]],
-                "activation": l["activation"],
-            }
-            for l in layers
-        ],
+        "layers": valid_layers,
     }
     out.write_text(json.dumps(payload), encoding="utf-8")
     return out

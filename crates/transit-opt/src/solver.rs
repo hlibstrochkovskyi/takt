@@ -87,21 +87,23 @@ pub(crate) fn extract_retained_base(base: &TransitNetwork) -> TransitNetwork {
     out
 }
 
-/// Materializes `retained_base + unlocked_specs` into a complete, engineering-consistent `TransitNetwork`:
+/// Materializes `retained_base + unlocked_specs` into a complete, engineering-consistent `TransitNetwork`
+/// along with an exact `spec_idx -> Option<line_idx>` mapping into `net.lines`:
 /// - NEVER mutates locked lines (stops, edges, service, or `depot_id`)!
 /// - Preserves ALL authored transfer links from `retained_base`!
 /// - Bin-packs ONLY newly proposed lines across individual depots' residual capacities and sizes
 ///   new depots strictly for remaining proposed fleet using precomputed dry peripheral sites!
-pub(crate) fn materialize_network(
+pub(crate) fn materialize_network_mapped(
     world: &CityWorld,
     retained_base: &TransitNetwork,
     corridors: &[CandidateCorridor],
     depot_sites: &[(f32, MetersXY)],
     specs: &[UnlockedLineSpec],
-) -> TransitNetwork {
+) -> (TransitNetwork, Vec<Option<usize>>) {
     let mut net = retained_base.clone();
     let base_line_count = net.lines.len();
     let authored_transfers: Vec<TransferLink> = retained_base.transfers.clone();
+    let mut spec_line_map = Vec::with_capacity(specs.len());
 
     let mut mode_counts = [0usize; 4];
     for l in &net.lines {
@@ -110,10 +112,12 @@ pub(crate) fn materialize_network(
 
     for sp in specs {
         let Some(corr) = corridors.get(sp.corridor_idx) else {
+            spec_line_map.push(None);
             continue;
         };
         let waypoints = corr.build_waypoints_for_mode(sp.mode);
         if waypoints.len() < 2 {
+            spec_line_map.push(None);
             continue;
         }
         mode_counts[sp.mode as usize] += 1;
@@ -141,7 +145,8 @@ pub(crate) fn materialize_network(
             )
             .is_some()
         {
-            if let Some(line) = net.lines.last_mut() {
+            let line_idx = net.lines.len() - 1;
+            if let Some(line) = net.lines.get_mut(line_idx) {
                 let min_hw = sp.mode.spec().min_headway_s;
                 let peak = sp.peak_headway_s.clamp(min_hw, 1800);
                 line.service = ServiceProfile {
@@ -156,6 +161,10 @@ pub(crate) fn materialize_network(
                 // Clear naive auto-assignment so bin-packer assigns cleanly below
                 line.depot_id = None;
             }
+            spec_line_map.push(Some(line_idx));
+        } else {
+            mode_counts[sp.mode as usize] -= 1;
+            spec_line_map.push(None);
         }
     }
 
@@ -241,7 +250,18 @@ pub(crate) fn materialize_network(
         net.transfers = merged.into_values().collect();
     }
 
-    net
+    (net, spec_line_map)
+}
+
+#[allow(dead_code)]
+pub(crate) fn materialize_network(
+    world: &CityWorld,
+    retained_base: &TransitNetwork,
+    corridors: &[CandidateCorridor],
+    depot_sites: &[(f32, MetersXY)],
+    specs: &[UnlockedLineSpec],
+) -> TransitNetwork {
+    materialize_network_mapped(world, retained_base, corridors, depot_sites, specs).0
 }
 
 pub(crate) fn eval_network(
@@ -369,6 +389,9 @@ pub fn optimize_transit_network_with_policy(
             "at least one allowed transit mode must be enabled".into(),
         ));
     }
+    if let Some(pol) = policy {
+        pol.validate()?;
+    }
     base_network
         .check_consistency(world)
         .map_err(|e| OptError::InvalidConfig(format!("inconsistent base network: {e}")))?;
@@ -447,7 +470,6 @@ pub fn optimize_transit_network_with_policy(
         .collect();
 
     let retained_base = extract_retained_base(base_network);
-    let base_line_count = retained_base.lines.len();
     let max_new = config.max_new_lines.min(12);
     let mut rng = SplitMix64::new(config.seed ^ 0x4F50_5434);
 
@@ -568,8 +590,12 @@ pub fn optimize_transit_network_with_policy(
     }
 
     // Stage A+: Hybrid RL Policy Rollouts (if an ONNX/JSON neural policy is attached!)
+    // Zero-copy borrows `world` and shares `Arc<FastEvalContext>`, respecting cancellation!
     if let Some(pol) = policy {
         if max_new > 0 {
+            if is_cancelled() {
+                return Err(OptError::Cancelled);
+            }
             emit(
                 0,
                 config.max_iterations,
@@ -578,18 +604,17 @@ pub fn optimize_transit_network_with_policy(
                 0.0,
                 format!("Running neural policy rollouts ({})...", pol.name),
             );
-            if let Ok(mut rl_env) = crate::rl_env::TransitDesignEnv::from_precomputed(
-                world.clone(),
+            let mut rl_env = crate::rl_env::TransitDesignEnv::from_precomputed_borrowed(
+                world,
                 retained_base.clone(),
                 corridors.clone(),
                 depot_sites.clone(),
                 Arc::clone(&fast_ctx),
                 config.clone(),
                 (max_new as u32 + 4).min(12),
-            ) {
-                let neural_seeds = pol.generate_seed_genomes(&mut rl_env, 4, config.seed);
-                seed_genomes.extend(neural_seeds);
-            }
+            )?;
+            let neural_seeds = pol.generate_seed_genomes(&mut rl_env, 4, config.seed, cancel)?;
+            seed_genomes.extend(neural_seeds);
         }
     }
 
@@ -604,27 +629,41 @@ pub fn optimize_transit_network_with_policy(
         archive.push(ev);
     }
 
-    // Keep `(genome, eval)` strictly paired so SA restarts never compare against a stale incumbent!
-    let mut cur_state: Option<(Vec<UnlockedLineSpec>, EvaluatedCandidate)> = None;
-    let mut best_state: Option<(Vec<UnlockedLineSpec>, EvaluatedCandidate)> = None;
+    #[derive(Clone)]
+    struct SearchState {
+        genome: Vec<UnlockedLineSpec>,
+        spec_lines: Vec<Option<usize>>,
+        eval: EvaluatedCandidate,
+    }
+
+    // Keep `(genome, spec_lines, eval)` strictly paired so SA restarts never compare against a stale incumbent
+    // and line ridership/CAPEX lookups always resolve to the exact materialized line index!
+    let mut cur_state: Option<SearchState> = None;
+    let mut best_state: Option<SearchState> = None;
 
     for (idx, genome) in seed_genomes.into_iter().enumerate() {
         if is_cancelled() {
             return Err(OptError::Cancelled);
         }
-        let net = materialize_network(world, &retained_base, &corridors, &depot_sites, &genome);
+        let (net, spec_lines) =
+            materialize_network_mapped(world, &retained_base, &corridors, &depot_sites, &genome);
         let ev = eval_network(world, &fast_ctx, config, net);
         evaluated_count += 1;
         let is_best = best_state
             .as_ref()
-            .map(|(_, b)| ev.score > b.score)
+            .map(|b| ev.score > b.eval.score)
             .unwrap_or(true);
         if is_best {
-            best_state = Some((genome.clone(), ev.clone()));
-            cur_state = Some((genome, ev.clone()));
+            let st = SearchState {
+                genome,
+                spec_lines,
+                eval: ev.clone(),
+            };
+            best_state = Some(st.clone());
+            cur_state = Some(st);
         }
         archive.push(ev);
-        let best_sc = best_state.as_ref().map(|(_, b)| b.score).unwrap_or(0.0);
+        let best_sc = best_state.as_ref().map(|b| b.eval.score).unwrap_or(0.0);
         emit(
             0,
             config.max_iterations,
@@ -653,9 +692,12 @@ pub fn optimize_transit_network_with_policy(
                 cur_state = Some(best.clone());
             }
         }
-        let Some((cur_genome, cur_eval)) = cur_state.as_ref() else {
+        let Some(cur) = cur_state.as_ref() else {
             break;
         };
+        let cur_genome = &cur.genome;
+        let cur_spec_lines = &cur.spec_lines;
+        let cur_eval = &cur.eval;
 
         // If current incumbent is over budget, strongly bias toward Downgrade (3) / Remove (1) / Relax Headway (4)!
         let mut eff_weights = op_weights;
@@ -711,16 +753,18 @@ pub fn optimize_transit_network_with_policy(
                 let drop_idx = if !cur_eval.within_budget {
                     (0..cand.len())
                         .max_by(|&a, &b| {
-                            let ca = cur_eval
-                                .economics
-                                .lines
-                                .get(base_line_count + a)
+                            let ca = cur_spec_lines
+                                .get(a)
+                                .copied()
+                                .flatten()
+                                .and_then(|li| cur_eval.economics.lines.get(li))
                                 .map(|l| l.total_capex_m)
                                 .unwrap_or(0.0);
-                            let cb = cur_eval
-                                .economics
-                                .lines
-                                .get(base_line_count + b)
+                            let cb = cur_spec_lines
+                                .get(b)
+                                .copied()
+                                .flatten()
+                                .and_then(|li| cur_eval.economics.lines.get(li))
                                 .map(|l| l.total_capex_m)
                                 .unwrap_or(0.0);
                             ca.total_cmp(&cb)
@@ -730,16 +774,19 @@ pub fn optimize_transit_network_with_policy(
                     (0..cand.len())
                         .min_by(|&a, &b| {
                             let roi = |k: usize| -> f64 {
+                                let Some(li) = cur_spec_lines.get(k).copied().flatten() else {
+                                    return -1.0; // Prefer dropping unbuildable phantom specs first
+                                };
                                 let riders = cur_eval
                                     .fast_metrics
                                     .line_ridership
-                                    .get(base_line_count + k)
+                                    .get(li)
                                     .map(|r| r.daily_boardings as f64)
                                     .unwrap_or(0.0);
                                 let cost = cur_eval
                                     .economics
                                     .lines
-                                    .get(base_line_count + k)
+                                    .get(li)
                                     .map(|l| l.annual_opex_m + 0.05 * l.total_capex_m)
                                     .unwrap_or(1.0)
                                     .max(0.1);
@@ -788,10 +835,11 @@ pub fn optimize_transit_network_with_policy(
                 let idx = rng_index(&mut rng, cand.len());
                 let min_hw = cand[idx].mode.spec().min_headway_s;
                 let cur_hw = cand[idx].peak_headway_s;
-                let load = cur_eval
-                    .fast_metrics
-                    .line_ridership
-                    .get(base_line_count + idx)
+                let load = cur_spec_lines
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .and_then(|li| cur_eval.fast_metrics.line_ridership.get(li))
                     .map(|r| r.peak_load_factor)
                     .unwrap_or(0.5);
                 let step = if load > 0.85 {
@@ -869,7 +917,8 @@ pub fn optimize_transit_network_with_policy(
             continue;
         };
 
-        let net = materialize_network(world, &retained_base, &corridors, &depot_sites, &cand);
+        let (net, spec_lines) =
+            materialize_network_mapped(world, &retained_base, &corridors, &depot_sites, &cand);
         let ev = eval_network(world, &fast_ctx, config, net);
         evaluated_count += 1;
 
@@ -880,10 +929,14 @@ pub fn optimize_transit_network_with_policy(
 
         let best_score = best_state
             .as_ref()
-            .map(|(_, b)| b.score)
+            .map(|b| b.eval.score)
             .unwrap_or(f64::NEG_INFINITY);
         if ev.score > best_score {
-            best_state = Some((cand.clone(), ev.clone()));
+            best_state = Some(SearchState {
+                genome: cand.clone(),
+                spec_lines: spec_lines.clone(),
+                eval: ev.clone(),
+            });
             op_weights[actual_op] = (op_weights[actual_op] + 0.6).min(6.0);
         } else if accept {
             op_weights[actual_op] = (op_weights[actual_op] + 0.12).min(6.0);
@@ -892,12 +945,16 @@ pub fn optimize_transit_network_with_policy(
         }
 
         if accept {
-            cur_state = Some((cand, ev.clone()));
+            cur_state = Some(SearchState {
+                genome: cand,
+                spec_lines,
+                eval: ev.clone(),
+            });
         }
         archive.push(ev);
 
         if iter % 3 == 0 || iter == total_iters {
-            let bs = best_state.as_ref().map(|(_, b)| b.score).unwrap_or(0.0);
+            let bs = best_state.as_ref().map(|b| b.eval.score).unwrap_or(0.0);
             let feas_so_far = archive
                 .iter()
                 .filter(|c| c.is_feasible && c.within_budget)

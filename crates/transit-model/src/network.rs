@@ -329,13 +329,14 @@ pub fn estimate_depot_land_multiplier(world: &CityWorld, xy: MetersXY) -> f32 {
 
 /// Shortest street-edge path between consecutive surface stops (for Bus, BRT, Tram) obeying
 /// mode access & soft grade penalties.
+/// Returns `None` if ANY consecutive pair of distinct stops is unreachable on the road graph.
 pub fn route_surface_edges(
     world: &CityWorld,
     mode: TransitMode,
     stop_nodes: &[NodeId],
-) -> Vec<EdgeId> {
+) -> Option<Vec<EdgeId>> {
     if stop_nodes.len() < 2 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let g = &world.graph;
     let n = g.num_nodes();
@@ -343,7 +344,7 @@ pub fn route_surface_edges(
     let req_mask = match mode {
         TransitMode::Bus | TransitMode::Brt => AccessMask::BUS | AccessMask::CAR,
         TransitMode::Tram => AccessMask::TRAM | AccessMask::BUS | AccessMask::CAR,
-        TransitMode::Metro => return Vec::new(),
+        TransitMode::Metro => return Some(Vec::new()),
     };
 
     #[derive(Clone, Copy)]
@@ -376,8 +377,14 @@ pub fn route_surface_edges(
     let mut parent_e = vec![EdgeId::INVALID; n];
 
     for w in stop_nodes.windows(2) {
+        if !w[0].is_valid() || !w[1].is_valid() {
+            return None;
+        }
         let s = w[0].as_usize();
         let t = w[1].as_usize();
+        if s >= n || t >= n {
+            return None;
+        }
         if s == t {
             continue;
         }
@@ -422,23 +429,25 @@ pub fn route_surface_edges(
             }
         }
 
-        if found {
-            let mut seg = Vec::new();
-            let mut cur = t;
-            while cur != s {
-                let e = parent_e[cur];
-                if !e.is_valid() {
-                    break;
-                }
-                seg.push(e);
-                cur = g.edge_sources[e.as_usize()].as_usize();
-            }
-            seg.reverse();
-            full_edges.extend(seg);
+        if !found {
+            return None;
         }
+
+        let mut seg = Vec::new();
+        let mut cur = t;
+        while cur != s {
+            let e = parent_e[cur];
+            if !e.is_valid() {
+                return None;
+            }
+            seg.push(e);
+            cur = g.edge_sources[e.as_usize()].as_usize();
+        }
+        seg.reverse();
+        full_edges.extend(seg);
     }
 
-    full_edges
+    Some(full_edges)
 }
 
 impl TransitNetwork {
@@ -604,14 +613,29 @@ impl TransitNetwork {
             AccessMask::BUS | AccessMask::CAR | AccessMask::TRAM
         };
 
+        let stop_nodes: Vec<NodeId> = waypoints
+            .iter()
+            .map(|&xy| snap_to_road_node(world, xy, snap_mask))
+            .collect();
+        let mut rev_nodes = stop_nodes.clone();
+        rev_nodes.reverse();
+
+        // Validate surface street connectivity in BOTH directions BEFORE mutating `self.stops`!
+        let (forward_edges, reverse_edges) = if mode.spec().uses_road_network {
+            let fwd = route_surface_edges(world, mode, &stop_nodes)?;
+            let rev = route_surface_edges(world, mode, &rev_nodes)?;
+            (fwd, rev)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         let mut forward_stops = Vec::with_capacity(waypoints.len());
-        let mut stop_nodes = Vec::with_capacity(waypoints.len());
         for (idx, &xy) in waypoints.iter().enumerate() {
             let stop_id = StopId::new(self.stops.len() as u32);
             let surface_elev_m = world.dem.sample(xy);
             let depth = station_depths[idx];
             let platform_elev_m = surface_elev_m - depth;
-            let snapped_node = snap_to_road_node(world, xy, snap_mask);
+            let snapped_node = stop_nodes[idx];
             let vertical_access_s = station_vertical_access_s(mode, depth);
 
             self.stops.push(Station {
@@ -626,22 +650,10 @@ impl TransitNetwork {
                 is_park_and_ride: false,
             });
             forward_stops.push(stop_id);
-            stop_nodes.push(snapped_node);
         }
 
         let mut reverse_stops = forward_stops.clone();
         reverse_stops.reverse();
-        let mut rev_nodes = stop_nodes.clone();
-        rev_nodes.reverse();
-
-        let (forward_edges, reverse_edges) = if mode.spec().uses_road_network {
-            (
-                route_surface_edges(world, mode, &stop_nodes),
-                route_surface_edges(world, mode, &rev_nodes),
-            )
-        } else {
-            (Vec::new(), Vec::new())
-        };
 
         // Auto-link to an existing depot of the same mode if present
         let depot_id = self.depots.iter().find(|d| d.mode == mode).map(|d| d.id);
