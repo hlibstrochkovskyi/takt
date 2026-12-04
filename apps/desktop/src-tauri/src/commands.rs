@@ -1,14 +1,15 @@
 use crate::binary::encode_roads_binary;
-use crate::state::AppState;
+use crate::state::{AppState, PinnedScenario};
 use city_ingest::{ingest_from_overpass, ingest_from_pbf, IngestOptions, IngestProgress};
 use city_store::CachedCitySummary;
 use core_types::{BBox, CityMeta, CityWorld, LonLat, StageTiming};
 use demand_gen::{generate_demand, DemandConfig, DemandPatterns};
+use econ_model::{evaluate_economics, BudgetMode, EconConfig, EconomicsSummary};
 use serde::{Deserialize, Serialize};
 use sim_engine::{
     compute_isochrone, encode_edge_loads_binary, encode_trajectories_binary,
-    run_meso_simulation_with_transit, IsochroneMode, IsochroneResult, SimConfig, SimMetrics,
-    SimProgress,
+    run_meso_simulation_with_transit, FastEvalMetrics, IsochroneMode, IsochroneResult, SimConfig,
+    SimMetrics, SimProgress,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,6 +18,9 @@ use tauri::{AppHandle, Emitter, State};
 use transit_model::{
     import_gtfs_zip, validate_transit_network, LockState, TransitMode, TransitNetwork,
     TunnelRegime, ValidationReport,
+};
+use transit_opt::{
+    optimize_transit_network, ObjectiveWeights, OptimizerConfig, OptimizerProgress, ScenarioDiff,
 };
 use uuid::Uuid;
 
@@ -1072,4 +1076,355 @@ pub async fn compute_isochrone_cmd(
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4: Economics (CAPEX/OPEX/NPV), Lock & Optimize Pareto Front, A/B Diff
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EconParamsRequest {
+    pub realistic_budget: bool,
+    pub max_capex_m: f64,
+    pub max_annual_opex_m: f64,
+    pub horizon_years: u32,
+    pub discount_rate: f64,
+    pub fare_per_boarding_usd: f64,
+    pub include_farebox_revenue: bool,
+}
+
+impl EconParamsRequest {
+    fn to_econ_config(&self) -> EconConfig {
+        let budget_mode = if self.realistic_budget {
+            BudgetMode::RealisticBudget {
+                max_capex_m: self.max_capex_m.max(0.0),
+                max_annual_opex_m: self.max_annual_opex_m.max(0.0),
+            }
+        } else {
+            BudgetMode::InfiniteSandbox
+        };
+        EconConfig {
+            budget_mode,
+            horizon_years: self.horizon_years.clamp(10, 40),
+            discount_rate: self.discount_rate.clamp(0.0, 0.20),
+            fare_per_boarding_usd: self.fare_per_boarding_usd.max(0.0),
+            include_farebox_revenue: self.include_farebox_revenue,
+            regional_cost_mult: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunOptimizerRequest {
+    pub population: u32,
+    pub econ: EconParamsRequest,
+    pub weights: ObjectiveWeights,
+    pub allowed_modes: Vec<TransitMode>,
+    pub max_new_lines: usize,
+    pub max_iterations: u32,
+    pub pareto_count: usize,
+    pub seed: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ParetoAlternativeDto {
+    pub id: u32,
+    pub label: String,
+    pub summary: String,
+    pub score: f64,
+    pub is_feasible: bool,
+    pub within_budget: bool,
+    pub line_count: usize,
+    pub depot_count: usize,
+    pub mode_counts: [usize; 4],
+    pub fast_metrics: FastEvalMetrics,
+    pub economics: EconomicsSummary,
+    pub validation: ValidationReport,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OptimizationPayloadDto {
+    pub evaluated_candidates: u32,
+    pub feasible_candidates: u32,
+    pub duration_ms: f64,
+    pub baseline_avg_time_min: f32,
+    pub baseline_car_vkt_km: f64,
+    pub alternatives: Vec<ParetoAlternativeDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApplyParetoPayloadDto {
+    pub snapshot: TransitNetworkSnapshotDto,
+    pub economics: EconomicsSummary,
+}
+
+fn current_boardings_and_vkt_saved(state: &AppState) -> (u32, f64) {
+    let sim_opt = state.current_sim();
+    let base_vkt = state
+        .baseline_scenario
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|b| b.metrics.total_vkt_km));
+    match sim_opt {
+        Some(sim) => {
+            let boardings: u32 = sim
+                .metrics
+                .line_ridership
+                .iter()
+                .map(|r| r.daily_boardings)
+                .sum::<u32>()
+                .max(sim.metrics.transit_trips);
+            let vkt_saved = match base_vkt {
+                Some(bv) => (bv - sim.metrics.total_vkt_km).max(0.0),
+                None => (sim.metrics.transit_trips as f64) * 3.8,
+            };
+            (boardings, vkt_saved)
+        }
+        None => (0, 0.0),
+    }
+}
+
+#[tauri::command]
+pub fn evaluate_transit_economics(
+    req: EconParamsRequest,
+    state: State<'_, AppState>,
+) -> Result<EconomicsSummary, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let net = state.current_transit();
+    let cfg = req.to_econ_config();
+    let (boardings, vkt_saved) = current_boardings_and_vkt_saved(&state);
+    Ok(evaluate_economics(&world, &net, &cfg, boardings, vkt_saved))
+}
+
+#[tauri::command]
+pub fn cancel_optimizer(state: State<'_, AppState>) {
+    state.cancel_opt();
+}
+
+#[tauri::command]
+pub async fn run_optimizer_cmd(
+    req: RunOptimizerRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<OptimizationPayloadDto, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let existing_demand = state.current_demand();
+    let existing_sim = state.current_sim();
+    let base_net = state.current_transit();
+    let cancel = state.start_opt_cancel();
+
+    let app_for_progress = app.clone();
+    let progress = Arc::new(move |p: OptimizerProgress| {
+        let _ = app_for_progress.emit("opt:progress", p);
+    });
+
+    let world_bg = Arc::clone(&world);
+    let opt_res = tokio::task::spawn_blocking(move || {
+        // Reuse active demand if already synthesized for this population, else synthesize deterministically
+        let demand = match existing_demand {
+            Some(d) => d,
+            None => {
+                let d_cfg = DemandConfig {
+                    population: req.population.clamp(5_000, 500_000),
+                    agent_scale: 0,
+                    external_commuter_share: 0.14,
+                    max_desire_lines: 160,
+                    seed: req.seed,
+                    brushes: Vec::new(),
+                };
+                Arc::new(generate_demand(&world_bg, &d_cfg).map_err(|e| e.to_string())?)
+            }
+        };
+
+        let opt_cfg = OptimizerConfig {
+            econ: req.econ.to_econ_config(),
+            weights: req.weights,
+            allowed_modes: req.allowed_modes,
+            max_new_lines: req.max_new_lines.clamp(1, 10),
+            max_iterations: req.max_iterations.clamp(8, 120),
+            pareto_count: req.pareto_count.clamp(2, 6),
+            seed: req.seed,
+        };
+        let tt_opt = existing_sim.as_ref().map(|s| s.period_road_tt.as_slice());
+
+        optimize_transit_network(
+            &world_bg,
+            &demand,
+            &base_net,
+            SimConfig::default(),
+            tt_opt,
+            &opt_cfg,
+            Some(&cancel),
+            Some(progress),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let alt_dtos: Vec<ParetoAlternativeDto> = opt_res
+        .alternatives
+        .iter()
+        .map(|a| {
+            let mut mode_counts = [0usize; 4];
+            for l in &a.network.lines {
+                mode_counts[l.mode as usize] += 1;
+            }
+            ParetoAlternativeDto {
+                id: a.id,
+                label: a.label.clone(),
+                summary: a.summary.clone(),
+                score: a.score,
+                is_feasible: a.is_feasible,
+                within_budget: a.within_budget,
+                line_count: a.network.lines.len(),
+                depot_count: a.network.depots.len(),
+                mode_counts,
+                fast_metrics: a.fast_metrics.clone(),
+                economics: a.economics.clone(),
+                validation: a.validation.clone(),
+            }
+        })
+        .collect();
+
+    if let Ok(mut guard) = state.active_pareto.write() {
+        *guard = opt_res.alternatives;
+    }
+
+    Ok(OptimizationPayloadDto {
+        evaluated_candidates: opt_res.evaluated_candidates,
+        feasible_candidates: opt_res.feasible_candidates,
+        duration_ms: opt_res.duration_ms,
+        baseline_avg_time_min: opt_res.baseline_avg_time_min,
+        baseline_car_vkt_km: opt_res.baseline_car_vkt_km,
+        alternatives: alt_dtos,
+    })
+}
+
+#[tauri::command]
+pub fn apply_pareto_solution(
+    solution_id: u32,
+    state: State<'_, AppState>,
+) -> Result<ApplyParetoPayloadDto, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let alt = state
+        .active_pareto
+        .read()
+        .map_err(|_| "pareto lock poisoned".to_string())?
+        .iter()
+        .find(|a| a.id == solution_id)
+        .cloned()
+        .ok_or_else(|| format!("Pareto alternative #{solution_id} not found"))?;
+
+    let snapshot = build_transit_snapshot(&world, &alt.network);
+    if let Ok(mut guard) = state.active_transit.write() {
+        *guard = alt.network;
+    }
+
+    Ok(ApplyParetoPayloadDto {
+        snapshot,
+        economics: alt.economics,
+    })
+}
+
+#[tauri::command]
+pub fn pin_scenario_baseline(
+    name: String,
+    req: EconParamsRequest,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let sim = state
+        .current_sim()
+        .ok_or_else(|| "run a 24h simulation before pinning Scenario A baseline".to_string())?;
+    let net = state.current_transit();
+    let cfg = req.to_econ_config();
+    let boardings: u32 = sim
+        .metrics
+        .line_ridership
+        .iter()
+        .map(|r| r.daily_boardings)
+        .sum::<u32>()
+        .max(sim.metrics.transit_trips);
+    let economics = evaluate_economics(&world, &net, &cfg, boardings, 0.0);
+    let pinned_name = if name.trim().is_empty() {
+        "Baseline A".to_string()
+    } else {
+        name.trim().to_string()
+    };
+
+    if let Ok(mut g) = state.baseline_scenario.write() {
+        *g = Some(PinnedScenario {
+            name: pinned_name.clone(),
+            metrics: sim.metrics.clone(),
+            economics,
+        });
+    }
+    Ok(pinned_name)
+}
+
+#[tauri::command]
+pub fn clear_scenario_baseline(state: State<'_, AppState>) {
+    if let Ok(mut g) = state.baseline_scenario.write() {
+        *g = None;
+    }
+}
+
+#[tauri::command]
+pub fn get_scenario_diff(
+    req: EconParamsRequest,
+    state: State<'_, AppState>,
+) -> Result<Option<ScenarioDiff>, String> {
+    let Some(world) = state.current_world() else {
+        return Ok(None);
+    };
+    let Some(sim) = state.current_sim() else {
+        return Ok(None);
+    };
+    let baseline = match state.baseline_scenario.read() {
+        Ok(g) => g.clone(),
+        Err(_) => None,
+    };
+    let Some(base) = baseline else {
+        return Ok(None);
+    };
+
+    let net = state.current_transit();
+    let cfg = req.to_econ_config();
+    let boardings: u32 = sim
+        .metrics
+        .line_ridership
+        .iter()
+        .map(|r| r.daily_boardings)
+        .sum::<u32>()
+        .max(sim.metrics.transit_trips);
+    let vkt_saved = (base.metrics.total_vkt_km - sim.metrics.total_vkt_km).max(0.0);
+    let cand_econ = evaluate_economics(&world, &net, &cfg, boardings, vkt_saved);
+
+    Ok(Some(ScenarioDiff {
+        baseline_name: base.name,
+        candidate_name: format!("Current ({} lines)", net.lines.len()),
+        delta_avg_travel_time_min: sim.metrics.avg_travel_time_min
+            - base.metrics.avg_travel_time_min,
+        delta_p90_travel_time_min: sim.metrics.p90_travel_time_min
+            - base.metrics.p90_travel_time_min,
+        delta_transit_share_pct: sim.metrics.transit_share_pct - base.metrics.transit_share_pct,
+        delta_car_share_pct: sim.metrics.car_share_pct - base.metrics.car_share_pct,
+        delta_car_vkt_km: sim.metrics.total_vkt_km - base.metrics.total_vkt_km,
+        delta_congestion_pct: (sim.metrics.congestion_index - base.metrics.congestion_index)
+            * 100.0,
+        delta_capex_m: cand_econ.capex_total_m - base.economics.capex_total_m,
+        delta_annual_opex_m: cand_econ.net_annual_subsidy_m - base.economics.net_annual_subsidy_m,
+        delta_npv_net_m: cand_econ.npv_net_cost_m - base.economics.npv_net_cost_m,
+        delta_annual_co2_saved_tons: cand_econ.annual_co2_saved_tons
+            - base.economics.annual_co2_saved_tons,
+    }))
 }

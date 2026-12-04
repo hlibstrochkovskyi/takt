@@ -10,8 +10,11 @@ import {
   type DecodedTrajectories,
 } from "./binary";
 import type {
+  ApplyParetoPayloadDto,
   BBox,
   CachedCitySummary,
+  EconParamsRequest,
+  EconomicsSummary,
   ElevationSample,
   GtfsImportDto,
   IngestProgress,
@@ -19,6 +22,10 @@ import type {
   IsochroneResult,
   LineProfileDto,
   LoadedCityPayload,
+  ObjectiveWeights,
+  OptimizationPayloadDto,
+  OptimizerProgress,
+  ScenarioDiff,
   SimProgress,
   SimulationPayload,
   TransitMode,
@@ -257,4 +264,67 @@ export async function onSimProgress(
   handler: (progress: SimProgress) => void,
 ): Promise<UnlistenFn> {
   return listen<SimProgress>("sim:progress", (ev) => handler(ev.payload));
+}
+
+export async function onOptProgress(
+  handler: (progress: OptimizerProgress) => void,
+): Promise<UnlistenFn> {
+  return listen<OptimizerProgress>("opt:progress", (ev) => handler(ev.payload));
+}
+
+export async function evaluateTransitEconomics(
+  req: EconParamsRequest,
+): Promise<EconomicsSummary> {
+  return invoke<EconomicsSummary>("evaluate_transit_economics", { req });
+}
+
+export async function runOptimizer(params: {
+  population: number;
+  econ: EconParamsRequest;
+  weights: ObjectiveWeights;
+  allowedModes: TransitMode[];
+  maxNewLines: number;
+  maxIterations: number;
+  paretoCount: number;
+  seed: number;
+}): Promise<OptimizationPayloadDto> {
+  return invoke<OptimizationPayloadDto>("run_optimizer_cmd", {
+    req: {
+      population: params.population,
+      econ: params.econ,
+      weights: params.weights,
+      allowed_modes: params.allowedModes,
+      max_new_lines: params.maxNewLines,
+      max_iterations: params.maxIterations,
+      pareto_count: params.paretoCount,
+      seed: params.seed,
+    },
+  });
+}
+
+export async function cancelOptimizer(): Promise<void> {
+  return invoke<void>("cancel_optimizer");
+}
+
+export async function applyParetoSolution(
+  solutionId: number,
+): Promise<ApplyParetoPayloadDto> {
+  return invoke<ApplyParetoPayloadDto>("apply_pareto_solution", { solutionId });
+}
+
+export async function pinScenarioBaseline(
+  name: string,
+  req: EconParamsRequest,
+): Promise<string> {
+  return invoke<string>("pin_scenario_baseline", { name, req });
+}
+
+export async function clearScenarioBaseline(): Promise<void> {
+  return invoke<void>("clear_scenario_baseline");
+}
+
+export async function getScenarioDiff(
+  req: EconParamsRequest,
+): Promise<ScenarioDiff | null> {
+  return invoke<ScenarioDiff | null>("get_scenario_diff", { req });
 }

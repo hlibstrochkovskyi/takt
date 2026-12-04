@@ -3,17 +3,21 @@ import {
   AlertTriangle,
   BoxSelect,
   CheckCircle2,
+  Coins,
   Compass,
   Database,
   Download,
   Eye,
   FileUp,
+  GitCompare,
   Layers,
   Lock,
   MapPin,
   Mountain,
+  Pin,
   Play,
   Route,
+  Sparkles,
   TrainFront,
   Trash2,
   Undo2,
@@ -24,6 +28,7 @@ import {
 import type { EditorTool, TransitMode } from "../ipc/types";
 import { estimateBboxAreaKm2, useAppStore } from "../store/appStore";
 import { CrossSectionPanel } from "./CrossSectionPanel";
+import { OptimizerDock } from "./OptimizerDock";
 import { TimelineDock } from "./TimelineDock";
 
 const QUICK_CITIES = [
@@ -115,6 +120,11 @@ export function HudOverlay() {
     isochroneMode,
     isochroneResult,
     gtfsStatusMessage,
+    econParams,
+    economicsSummary,
+    optimizerOpen,
+    pinnedBaselineName,
+    scenarioDiff,
     selectionMode,
     selectedBbox,
     cityNameInput,
@@ -144,6 +154,9 @@ export function HudOverlay() {
     selectLineForProfile,
     setIsochroneMode,
     clearIsochrone,
+    setOptimizerOpen,
+    pinCurrentAsBaselineA,
+    clearBaselineA,
     setSelectionMode,
     setCityNameInput,
     setFetchDem,
@@ -175,8 +188,8 @@ export function HudOverlay() {
           <span className="text-xs font-semibold tracking-wide text-zinc-100 uppercase">
             Urban Mobility Engine
           </span>
-          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono text-violet-400">
-            Stage 3
+          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono text-amber-400">
+            Stage 4
           </span>
           {activeCity && (
             <span className="ml-2 border-l border-zinc-800 pl-2 text-xs text-sky-300 font-medium">
@@ -261,6 +274,41 @@ export function HudOverlay() {
             <Eye className="h-3.5 w-3.5" />
             X-Ray
           </button>
+          {activeCity && (
+            <>
+              <button
+                onClick={() => setOptimizerOpen(!optimizerOpen)}
+                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
+                  optimizerOpen
+                    ? "bg-amber-400 text-zinc-950"
+                    : "bg-violet-600 text-white hover:bg-violet-500"
+                }`}
+                title="Open Lock & Optimize multi-objective Pareto studio"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Optimize
+              </button>
+              <button
+                disabled={!simResult}
+                onClick={() =>
+                  void (pinnedBaselineName ? clearBaselineA() : pinCurrentAsBaselineA())
+                }
+                className={`flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors disabled:opacity-35 ${
+                  pinnedBaselineName
+                    ? "bg-emerald-500/25 border border-emerald-500/50 text-emerald-200"
+                    : "bg-zinc-800/90 text-zinc-200 hover:bg-zinc-700"
+                }`}
+                title={
+                  pinnedBaselineName
+                    ? `Clear pinned baseline (${pinnedBaselineName})`
+                    : "Pin current 24h simulation as Scenario A for A/B diff"
+                }
+              >
+                <Pin className="h-3.5 w-3.5" />
+                {pinnedBaselineName ? "A Pinned" : "Pin A"}
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -823,6 +871,11 @@ export function HudOverlay() {
           </div>
         </div>
 
+        {/* Center-Right Floating Optimizer & Pareto Studio Drawer */}
+        <div className="flex flex-1 justify-end overflow-hidden">
+          <OptimizerDock />
+        </div>
+
         {/* Right Panel: Layers, KPIs & Telemetry */}
         <div className="pointer-events-auto flex max-h-full w-76 flex-col gap-2.5 overflow-y-auto rounded-xl border border-zinc-800/90 bg-zinc-950/85 p-3 backdrop-blur-md shadow-xl">
           <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-300">
@@ -947,6 +1000,132 @@ export function HudOverlay() {
                     {isochroneResult.pct_buildings_45m.toFixed(0)}%
                   </div>
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* A/B Scenario Diff Card */}
+          {scenarioDiff && (
+            <div className="space-y-1.5 border-t border-zinc-800/80 pt-2">
+              <div className="flex items-center justify-between">
+                <h3 className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+                  <GitCompare className="h-3 w-3" />
+                  A/B Diff vs {scenarioDiff.baseline_name}
+                </h3>
+                <button
+                  onClick={() => void clearBaselineA()}
+                  className="rounded p-0.5 text-zinc-500 hover:text-white"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-1 font-mono text-[10px]">
+                <div className="rounded bg-zinc-900/70 p-1">
+                  <div className="text-[9px] text-zinc-500">Δ Avg Time</div>
+                  <div
+                    className={
+                      scenarioDiff.delta_avg_travel_time_min <= 0
+                        ? "text-emerald-300 font-semibold"
+                        : "text-rose-300 font-semibold"
+                    }
+                  >
+                    {scenarioDiff.delta_avg_travel_time_min >= 0 ? "+" : ""}
+                    {scenarioDiff.delta_avg_travel_time_min.toFixed(1)} min
+                  </div>
+                </div>
+                <div className="rounded bg-zinc-900/70 p-1">
+                  <div className="text-[9px] text-zinc-500">Δ Transit Share</div>
+                  <div
+                    className={
+                      scenarioDiff.delta_transit_share_pct >= 0
+                        ? "text-emerald-300 font-semibold"
+                        : "text-rose-300 font-semibold"
+                    }
+                  >
+                    {scenarioDiff.delta_transit_share_pct >= 0 ? "+" : ""}
+                    {scenarioDiff.delta_transit_share_pct.toFixed(1)}%
+                  </div>
+                </div>
+                <div className="rounded bg-zinc-900/70 p-1">
+                  <div className="text-[9px] text-zinc-500">Δ Car VKT</div>
+                  <div
+                    className={
+                      scenarioDiff.delta_car_vkt_km <= 0
+                        ? "text-emerald-300"
+                        : "text-rose-300"
+                    }
+                  >
+                    {scenarioDiff.delta_car_vkt_km >= 0 ? "+" : ""}
+                    {Math.round(scenarioDiff.delta_car_vkt_km).toLocaleString()} km
+                  </div>
+                </div>
+                <div className="rounded bg-zinc-900/70 p-1">
+                  <div className="text-[9px] text-zinc-500">Δ Net NPV</div>
+                  <div className="text-amber-300">
+                    {scenarioDiff.delta_npv_net_m >= 0 ? "+" : ""}$
+                    {scenarioDiff.delta_npv_net_m.toFixed(0)}M
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Live Financial Economics (CAPEX / OPEX / Farebox / NPV) */}
+          {economicsSummary && economicsSummary.lines.length > 0 && (
+            <div className="space-y-1.5 border-t border-zinc-800/80 pt-2">
+              <div className="flex items-center justify-between">
+                <h3 className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                  <Coins className="h-3 w-3" />
+                  Economics ({economicsSummary.horizon_years}y NPV)
+                </h3>
+                {econParams.realistic_budget && (
+                  <span
+                    className={`rounded px-1.5 py-0.5 font-mono text-[9px] ${
+                      economicsSummary.within_budget
+                        ? "bg-emerald-500/20 text-emerald-300"
+                        : "bg-rose-500/20 text-rose-300"
+                    }`}
+                  >
+                    {economicsSummary.within_budget ? "In Budget" : "Over Cap"}
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 font-mono text-[10px]">
+                <span className="text-zinc-500">Total CAPEX</span>
+                <span className="text-right text-amber-200">
+                  ${economicsSummary.capex_total_m.toFixed(1)}M
+                </span>
+                <span className="text-zinc-500">Annual OPEX</span>
+                <span className="text-right text-zinc-200">
+                  ${economicsSummary.annual_opex_m.toFixed(1)}M/yr
+                </span>
+                {economicsSummary.annual_farebox_m > 0 && (
+                  <>
+                    <span className="text-zinc-500">Farebox Rev.</span>
+                    <span className="text-right text-emerald-300">
+                      -${economicsSummary.annual_farebox_m.toFixed(1)}M/yr
+                    </span>
+                  </>
+                )}
+                <span className="text-zinc-500">Net Subsidy</span>
+                <span className="text-right text-sky-300">
+                  ${economicsSummary.net_annual_subsidy_m.toFixed(1)}M/yr
+                </span>
+                <span className="text-zinc-500">Net {economicsSummary.horizon_years}y NPV</span>
+                <span className="text-right font-semibold text-zinc-100">
+                  ${economicsSummary.npv_net_cost_m.toFixed(1)}M
+                </span>
+                <span className="text-zinc-500">Annual CO₂ Δ</span>
+                <span
+                  className={`text-right ${
+                    economicsSummary.annual_co2_saved_tons >= 0
+                      ? "text-emerald-300"
+                      : "text-rose-300"
+                  }`}
+                >
+                  {economicsSummary.annual_co2_saved_tons >= 0 ? "-" : "+"}
+                  {Math.abs(economicsSummary.annual_co2_saved_tons / 1000).toFixed(1)} kt/yr
+                </span>
               </div>
             </div>
           )}

@@ -41,6 +41,13 @@ pub fn run() {
             commands::import_gtfs_cmd,
             commands::get_line_vertical_profile,
             commands::compute_isochrone_cmd,
+            commands::evaluate_transit_economics,
+            commands::run_optimizer_cmd,
+            commands::cancel_optimizer,
+            commands::apply_pareto_solution,
+            commands::pin_scenario_baseline,
+            commands::clear_scenario_baseline,
+            commands::get_scenario_diff,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

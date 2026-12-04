@@ -8,6 +8,8 @@ import * as api from "../ipc/client";
 import type {
   BBox,
   CachedCitySummary,
+  EconParamsRequest,
+  EconomicsSummary,
   EditorTool,
   ElevationSample,
   H3MetricMode,
@@ -16,7 +18,11 @@ import type {
   IsochroneResult,
   LineProfileDto,
   LoadedCityPayload,
+  ObjectiveWeights,
+  OptimizationPayloadDto,
+  OptimizerProgress,
   RoadColorMode,
+  ScenarioDiff,
   SimProgress,
   SimulationPayload,
   TransitMode,
@@ -74,6 +80,21 @@ interface AppStoreState {
   isochroneOriginLonLat: [number, number] | null;
   gtfsStatusMessage: string | null;
 
+  // Stage 4: Economics (CAPEX/OPEX/NPV), Lock & Optimize Pareto Front, A/B Scenario Diff
+  econParams: EconParamsRequest;
+  economicsSummary: EconomicsSummary | null;
+  optimizerOpen: boolean;
+  optAllowedModes: TransitMode[];
+  optMaxNewLines: number;
+  optIterations: number;
+  optWeights: ObjectiveWeights;
+  isOptimizing: boolean;
+  optProgress: OptimizerProgress | null;
+  optResult: OptimizationPayloadDto | null;
+  appliedParetoId: number | null;
+  pinnedBaselineName: string | null;
+  scenarioDiff: ScenarioDiff | null;
+
   selectionMode: boolean;
   selectedBbox: BBox | null;
   cityNameInput: string;
@@ -128,6 +149,21 @@ interface AppStoreState {
   computeIsochroneAt: (lon: number, lat: number) => Promise<void>;
   clearIsochrone: () => void;
 
+  setOptimizerOpen: (open: boolean) => void;
+  updateEconParams: (patch: Partial<EconParamsRequest>) => void;
+  toggleOptMode: (mode: TransitMode) => void;
+  setOptMaxNewLines: (n: number) => void;
+  setOptIterations: (n: number) => void;
+  setOptWeight: (key: keyof ObjectiveWeights, val: number) => void;
+  setOptProgress: (p: OptimizerProgress | null) => void;
+  refreshEconomics: () => Promise<void>;
+  runLockAndOptimize: () => Promise<void>;
+  cancelCurrentOptimizer: () => Promise<void>;
+  applyParetoAlt: (solutionId: number) => Promise<void>;
+  pinCurrentAsBaselineA: () => Promise<void>;
+  clearBaselineA: () => Promise<void>;
+  refreshScenarioDiff: () => Promise<void>;
+
   setSelectionMode: (active: boolean) => void;
   setSelectedBbox: (bbox: BBox | null) => void;
   setCityNameInput: (name: string) => void;
@@ -178,6 +214,34 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   isochroneResult: null,
   isochroneOriginLonLat: null,
   gtfsStatusMessage: null,
+
+  econParams: {
+    realistic_budget: false,
+    max_capex_m: 600,
+    max_annual_opex_m: 45,
+    horizon_years: 25,
+    discount_rate: 0.04,
+    fare_per_boarding_usd: 1.75,
+    include_farebox_revenue: true,
+  },
+  economicsSummary: null,
+  optimizerOpen: false,
+  optAllowedModes: ["Bus", "Brt", "Tram", "Metro"],
+  optMaxNewLines: 5,
+  optIterations: 36,
+  optWeights: {
+    travel_time: 0.3,
+    transit_share: 0.25,
+    npv_cost: 0.2,
+    equity_p90: 0.15,
+    co2_reduction: 0.1,
+  },
+  isOptimizing: false,
+  optProgress: null,
+  optResult: null,
+  appliedParetoId: null,
+  pinnedBaselineName: null,
+  scenarioDiff: null,
 
   selectionMode: false,
   selectedBbox: null,
@@ -238,6 +302,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         isochroneResult: null,
         isochroneOriginLonLat: null,
         gtfsStatusMessage: null,
+        economicsSummary: null,
+        optResult: null,
+        appliedParetoId: null,
+        pinnedBaselineName: null,
+        scenarioDiff: null,
         simResult: null,
         edgeLoads: null,
         trajectories: null,
@@ -397,6 +466,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         simTimeSec: 7.75 * 3600,
         isPlaying: true,
       });
+      await Promise.all([get().refreshEconomics(), get().refreshScenarioDiff()]);
     } catch (err) {
       set({ error: String(err), isSimulating: false, simProgress: null });
     }
@@ -470,6 +540,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         draftWaypoints: [],
         error: null,
       });
+      void get().refreshEconomics();
       if (created) {
         void get().selectLineForProfile(created.id);
       }
@@ -631,6 +702,138 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   clearIsochrone: () => set({ isochroneResult: null, isochroneOriginLonLat: null }),
+
+  setOptimizerOpen: (open) => set({ optimizerOpen: open }),
+  updateEconParams: (patch) => {
+    set((s) => ({ econParams: { ...s.econParams, ...patch } }));
+    void get().refreshEconomics();
+    void get().refreshScenarioDiff();
+  },
+  toggleOptMode: (mode) =>
+    set((s) => {
+      const has = s.optAllowedModes.includes(mode);
+      if (has && s.optAllowedModes.length === 1) return s;
+      return {
+        optAllowedModes: has
+          ? s.optAllowedModes.filter((m) => m !== mode)
+          : [...s.optAllowedModes, mode],
+      };
+    }),
+  setOptMaxNewLines: (n) => set({ optMaxNewLines: n }),
+  setOptIterations: (n) => set({ optIterations: n }),
+  setOptWeight: (key, val) =>
+    set((s) => ({ optWeights: { ...s.optWeights, [key]: val } })),
+  setOptProgress: (p) => set({ optProgress: p }),
+
+  refreshEconomics: async () => {
+    if (!get().activeCity) return;
+    try {
+      const sum = await api.evaluateTransitEconomics(get().econParams);
+      set({ economicsSummary: sum });
+    } catch {
+      // Ignore transient errors before city load
+    }
+  },
+
+  runLockAndOptimize: async () => {
+    const {
+      activeCity,
+      simPopulation,
+      econParams,
+      optWeights,
+      optAllowedModes,
+      optMaxNewLines,
+      optIterations,
+    } = get();
+    if (!activeCity) {
+      set({ error: "Load or ingest a city before running the optimizer." });
+      return;
+    }
+    set({
+      error: null,
+      isOptimizing: true,
+      optProgress: {
+        iteration: 0,
+        total_iterations: optIterations,
+        evaluated_candidates: 0,
+        pareto_size: 0,
+        best_score: 0,
+        fraction: 0.02,
+        message: "Starting Lock & Optimize ALNS search...",
+      },
+    });
+    try {
+      const res = await api.runOptimizer({
+        population: simPopulation,
+        econ: econParams,
+        weights: optWeights,
+        allowedModes: optAllowedModes,
+        maxNewLines: optMaxNewLines,
+        maxIterations: optIterations,
+        paretoCount: 4,
+        seed: 2026,
+      });
+      set({
+        optResult: res,
+        isOptimizing: false,
+        optProgress: null,
+      });
+    } catch (err) {
+      set({ error: String(err), isOptimizing: false, optProgress: null });
+    }
+  },
+
+  cancelCurrentOptimizer: async () => {
+    await api.cancelOptimizer();
+  },
+
+  applyParetoAlt: async (solutionId) => {
+    try {
+      const res = await api.applyParetoSolution(solutionId);
+      set({
+        transitSnapshot: res.snapshot,
+        economicsSummary: res.economics,
+        appliedParetoId: solutionId,
+        selectedLineId: null,
+        selectedLineProfile: null,
+        error: null,
+      });
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  pinCurrentAsBaselineA: async () => {
+    const { activeCity, simResult, transitSnapshot, econParams } = get();
+    if (!activeCity || !simResult) {
+      set({ error: "Run a 24h simulation first to pin Scenario A baseline." });
+      return;
+    }
+    const lineCnt = transitSnapshot?.lines.length ?? 0;
+    const label = lineCnt === 0 ? "Car Baseline A" : `Scenario A (${lineCnt} lines)`;
+    try {
+      const pinned = await api.pinScenarioBaseline(label, econParams);
+      set({ pinnedBaselineName: pinned, scenarioDiff: null, error: null });
+      await get().refreshScenarioDiff();
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  clearBaselineA: async () => {
+    await api.clearScenarioBaseline();
+    set({ pinnedBaselineName: null, scenarioDiff: null });
+  },
+
+  refreshScenarioDiff: async () => {
+    if (!get().pinnedBaselineName || !get().simResult) return;
+    try {
+      const diff = await api.getScenarioDiff(get().econParams);
+      set({ scenarioDiff: diff });
+    } catch {
+      // Ignore if baseline not ready
+    }
+  },
 
   setSelectionMode: (active) =>
     set({ selectionMode: active, editorTool: active ? "inspect" : get().editorTool }),

@@ -329,3 +329,133 @@ export type EditorTool =
 
 export type RoadColorMode = "roadClass" | "grade" | "congestion";
 export type H3MetricMode = "residents" | "jobs";
+
+// Stage 4: Economics, Lock & Optimize Pareto Front, A/B Scenario Diff
+export interface EconParamsRequest {
+  realistic_budget: boolean;
+  max_capex_m: number;
+  max_annual_opex_m: number;
+  horizon_years: number;
+  discount_rate: number;
+  fare_per_boarding_usd: number;
+  include_farebox_revenue: boolean;
+}
+
+export interface LineEconBreakdown {
+  line_id: number;
+  name: string;
+  mode: TransitMode;
+  is_existing: boolean;
+  length_km: number;
+  total_fleet: number;
+  infra_capex_m: number;
+  station_capex_m: number;
+  fleet_capex_m: number;
+  total_capex_m: number;
+  annual_veh_km: number;
+  annual_opex_m: number;
+  annual_co2_tons: number;
+}
+
+export interface EconomicsSummary {
+  horizon_years: number;
+  discount_rate: number;
+  capex_infra_m: number;
+  capex_stations_m: number;
+  capex_fleet_m: number;
+  capex_depots_m: number;
+  capex_total_m: number;
+  annual_opex_m: number;
+  annual_farebox_m: number;
+  net_annual_subsidy_m: number;
+  npv_gross_cost_m: number;
+  npv_net_cost_m: number;
+  cost_per_boarding_usd: number;
+  farebox_recovery_ratio: number;
+  annual_transit_co2_tons: number;
+  annual_co2_saved_tons: number;
+  within_budget: boolean;
+  capex_utilization_pct: number;
+  opex_utilization_pct: number;
+  lines: LineEconBreakdown[];
+}
+
+export interface ObjectiveWeights {
+  travel_time: number;
+  transit_share: number;
+  npv_cost: number;
+  equity_p90: number;
+  co2_reduction: number;
+}
+
+export interface OptimizerProgress {
+  iteration: number;
+  total_iterations: number;
+  evaluated_candidates: number;
+  pareto_size: number;
+  best_score: number;
+  fraction: number;
+  message: string;
+}
+
+export interface FastEvalMetrics {
+  total_trips: number;
+  transit_riders: number;
+  daily_boardings: number;
+  car_share_pct: number;
+  walk_share_pct: number;
+  transit_share_pct: number;
+  avg_travel_time_min: number;
+  p90_travel_time_min: number;
+  avg_transit_transfers: number;
+  peak_crowding_ratio: number;
+  denied_boardings: number;
+  car_vkt_km: number;
+  car_vkt_saved_km: number;
+  eval_ms: number;
+  line_ridership: LineRidershipSummary[];
+}
+
+export interface ParetoAlternativeDto {
+  id: number;
+  label: string;
+  summary: string;
+  score: number;
+  is_feasible: boolean;
+  within_budget: boolean;
+  line_count: number;
+  depot_count: number;
+  mode_counts: [number, number, number, number];
+  fast_metrics: FastEvalMetrics;
+  economics: EconomicsSummary;
+  validation: ValidationReport;
+}
+
+export interface OptimizationPayloadDto {
+  evaluated_candidates: number;
+  feasible_candidates: number;
+  duration_ms: number;
+  baseline_avg_time_min: number;
+  baseline_car_vkt_km: number;
+  alternatives: ParetoAlternativeDto[];
+}
+
+export interface ApplyParetoPayloadDto {
+  snapshot: TransitNetworkSnapshotDto;
+  economics: EconomicsSummary;
+}
+
+export interface ScenarioDiff {
+  baseline_name: string;
+  candidate_name: string;
+  delta_avg_travel_time_min: number;
+  delta_p90_travel_time_min: number;
+  delta_transit_share_pct: number;
+  delta_car_share_pct: number;
+  delta_car_vkt_km: number;
+  delta_congestion_pct: number;
+  delta_capex_m: number;
+  delta_annual_opex_m: number;
+  delta_npv_net_m: number;
+  delta_annual_co2_saved_tons: number;
+}

@@ -4807,6 +4807,7 @@ dependencies = [
  "city-store",
  "core-types",
  "demand-gen",
+ "econ-model",
  "rayon",
  "serde",
  "serde_json",
@@ -4818,6 +4819,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "transit-model",
+ "transit-opt",
  "uuid",
 ]
 
