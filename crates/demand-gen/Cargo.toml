@@ -1,0 +1,12 @@
+[package]
+name = "demand-gen"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+core-types.workspace = true
+h3o.workspace = true
+rayon.workspace = true
+rstar.workspace = true
+serde.workspace = true
+thiserror.workspace = true

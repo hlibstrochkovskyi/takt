@@ -1,0 +1,322 @@
+use crate::error::DemandError;
+use core_types::{AccessMask, BuildingUse, CityWorld, MetersXY, NodeId, PoiKind, RoadClass};
+use rstar::{PointDistance, RTree, RTreeObject, AABB};
+use serde::{Deserialize, Serialize};
+
+/// Optional interactive sandbox brush allowing users to boost or inject population/jobs in a district.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DemandBrush {
+    pub center: MetersXY,
+    pub radius_m: f32,
+    pub residents_multiplier: f32,
+    pub jobs_multiplier: f32,
+    pub added_residents: f32,
+    pub added_jobs: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeActivityWeights {
+    /// Routable road nodes participating in car/walk demand generation.
+    pub routable_nodes: Vec<NodeId>,
+    /// Parallel to `graph.num_nodes()`: relative residential weight per road node.
+    pub home_weight: Vec<f64>,
+    /// Parallel to `graph.num_nodes()`: relative workplace/education weight per road node.
+    pub work_weight: Vec<f64>,
+    /// Parallel to `graph.num_nodes()`: relative retail/errand/leisure attraction weight per road node.
+    pub errand_weight: Vec<f64>,
+    /// True if a node has at least one outgoing CAR edge.
+    pub is_car_node: Vec<bool>,
+}
+
+struct NodePoint {
+    node: NodeId,
+    xy: [f32; 2],
+}
+
+impl RTreeObject for NodePoint {
+    type Envelope = AABB<[f32; 2]>;
+    fn envelope(&self) -> Self::Envelope {
+        AABB::from_point(self.xy)
+    }
+}
+
+impl PointDistance for NodePoint {
+    fn distance_2(&self, point: &[f32; 2]) -> f32 {
+        let dx = self.xy[0] - point[0];
+        let dy = self.xy[1] - point[1];
+        dx * dx + dy * dy
+    }
+}
+
+/// Computes per-road-node residential, workplace, and errand weights from OSM buildings, POIs,
+/// and optional user `DemandBrush` overrides, with automatic road-network fallback when buildings are sparse.
+pub fn compute_node_weights(
+    world: &CityWorld,
+    brushes: &[DemandBrush],
+) -> Result<NodeActivityWeights, DemandError> {
+    let n = world.graph.num_nodes();
+    if n == 0 {
+        return Err(DemandError::NoRoutableNodes);
+    }
+
+    // Identify car-routable and walk-routable nodes (prefer snapping demand to nodes that have
+    // both outgoing and incoming connectivity inside the user's bbox!)
+    let mut has_car_out = vec![false; n];
+    let mut has_car_in = vec![false; n];
+    let mut has_walk = vec![false; n];
+    let mut node_best_class = vec![RoadClass::Track; n];
+
+    for e in 0..world.graph.num_edges() {
+        let u = world.graph.edge_sources[e].as_usize();
+        let v = world.graph.edge_targets[e].as_usize();
+        let acc = world.graph.edge_access[e];
+        let rc = world.graph.edge_road_class[e];
+        if acc.contains(AccessMask::CAR) {
+            has_car_out[u] = true;
+            has_car_in[v] = true;
+        }
+        if acc.contains(AccessMask::WALK) {
+            has_walk[u] = true;
+            has_walk[v] = true;
+        }
+        if rc < node_best_class[u] {
+            node_best_class[u] = rc;
+        }
+        if rc < node_best_class[v] {
+            node_best_class[v] = rc;
+        }
+    }
+
+    let is_car_node: Vec<bool> = (0..n).map(|i| has_car_out[i] && has_car_in[i]).collect();
+
+    // Prefer snapping buildings to car+walk nodes inside user_bbox; fall back to any routable node
+    let mut snap_points = Vec::new();
+    let mut routable_nodes = Vec::new();
+    for i in 0..n {
+        if !is_car_node[i] && !has_walk[i] {
+            continue;
+        }
+        let xy = world.graph.node_xy[i];
+        let ll = world.meta.proj.to_lon_lat(xy);
+        if !world.meta.bbox.contains(ll) {
+            continue;
+        }
+        let nid = NodeId::new(i as u32);
+        routable_nodes.push(nid);
+        // Prefer car-connected nodes as snapping targets for buildings so trips can use either Car or Walk
+        if is_car_node[i] {
+            snap_points.push(NodePoint {
+                node: nid,
+                xy: [xy.x, xy.y],
+            });
+        }
+    }
+
+    if snap_points.is_empty() {
+        for &nid in &routable_nodes {
+            let xy = world.graph.node_xy[nid.as_usize()];
+            snap_points.push(NodePoint {
+                node: nid,
+                xy: [xy.x, xy.y],
+            });
+        }
+    }
+    if routable_nodes.is_empty() || snap_points.is_empty() {
+        return Err(DemandError::NoRoutableNodes);
+    }
+
+    let snap_tree = RTree::bulk_load(snap_points);
+
+    let mut home_weight = vec![0.0f64; n];
+    let mut work_weight = vec![0.0f64; n];
+    let mut errand_weight = vec![0.0f64; n];
+
+    // 1. Accumulate building floor-area weights onto nearest snapped road node
+    for b in &world.buildings {
+        let ll = world.meta.proj.to_lon_lat(b.centroid);
+        if !world.meta.bbox.contains(ll) {
+            continue;
+        }
+        let Some(nearest) = snap_tree.nearest_neighbor(&[b.centroid.x, b.centroid.y]) else {
+            continue;
+        };
+        if nearest.distance_2(&[b.centroid.x, b.centroid.y]) > 350.0 * 350.0 {
+            continue;
+        }
+        let idx = nearest.node.as_usize();
+        // Effective gross floor area capped gently so single giant factories don't skew everything
+        let gfa = ((b.footprint_area_m2 as f64) * (b.levels.max(1.0) as f64)).min(120_000.0);
+
+        match b.use_type {
+            BuildingUse::Residential => {
+                home_weight[idx] += gfa * 1.0;
+                errand_weight[idx] += gfa * 0.03;
+            }
+            BuildingUse::Mixed => {
+                home_weight[idx] += gfa * 0.55;
+                work_weight[idx] += gfa * 0.45;
+                errand_weight[idx] += gfa * 0.35;
+            }
+            BuildingUse::Office => {
+                work_weight[idx] += gfa * 1.3;
+                errand_weight[idx] += gfa * 0.15;
+            }
+            BuildingUse::Commercial => {
+                work_weight[idx] += gfa * 0.9;
+                errand_weight[idx] += gfa * 0.7;
+            }
+            BuildingUse::Retail => {
+                work_weight[idx] += gfa * 0.5;
+                errand_weight[idx] += gfa * 1.4;
+            }
+            BuildingUse::Industrial => {
+                work_weight[idx] += gfa * 0.45;
+            }
+            BuildingUse::Education => {
+                work_weight[idx] += gfa * 1.1;
+                errand_weight[idx] += gfa * 0.3;
+            }
+            BuildingUse::Healthcare => {
+                work_weight[idx] += gfa * 0.9;
+                errand_weight[idx] += gfa * 0.8;
+            }
+            BuildingUse::Civic => {
+                work_weight[idx] += gfa * 0.7;
+                errand_weight[idx] += gfa * 0.5;
+            }
+            BuildingUse::Unknown => {
+                home_weight[idx] += gfa * 0.5;
+                work_weight[idx] += gfa * 0.25;
+                errand_weight[idx] += gfa * 0.1;
+            }
+        }
+    }
+
+    // 2. Accumulate POI attraction weights (works even when building polygons are missing!)
+    for poi in &world.pois {
+        let ll = world.meta.proj.to_lon_lat(poi.xy);
+        if !world.meta.bbox.contains(ll) {
+            continue;
+        }
+        let Some(nearest) = snap_tree.nearest_neighbor(&[poi.xy.x, poi.xy.y]) else {
+            continue;
+        };
+        let idx = nearest.node.as_usize();
+        let w = (poi.weight as f64) * 500.0;
+        match poi.kind {
+            PoiKind::OfficeCluster | PoiKind::University | PoiKind::School => {
+                work_weight[idx] += w * 1.5;
+                errand_weight[idx] += w * 0.3;
+            }
+            PoiKind::Hospital | PoiKind::TransitHub | PoiKind::Airport => {
+                work_weight[idx] += w * 1.2;
+                errand_weight[idx] += w * 1.0;
+            }
+            PoiKind::Mall | PoiKind::Stadium | PoiKind::Park | PoiKind::Other => {
+                work_weight[idx] += w * 0.4;
+                errand_weight[idx] += w * 1.4;
+            }
+        }
+    }
+
+    // 3. Fallback when OSM buildings are missing or very sparse (< 20 weighted nodes):
+    // synthesize plausible residential vs commercial distribution from road hierarchy + spatial centrality
+    let total_home: f64 = home_weight.iter().sum();
+    let total_work: f64 = work_weight.iter().sum();
+
+    if total_home < 1e-3 || total_work < 1e-3 {
+        let mut max_r = 1.0f32;
+        for &nid in &routable_nodes {
+            let xy = world.graph.node_xy[nid.as_usize()];
+            let r = (xy.x * xy.x + xy.y * xy.y).sqrt();
+            if r > max_r {
+                max_r = r;
+            }
+        }
+        for &nid in &routable_nodes {
+            let idx = nid.as_usize();
+            if !is_car_node[idx] {
+                continue;
+            }
+            let xy = world.graph.node_xy[idx];
+            let norm_r = ((xy.x * xy.x + xy.y * xy.y).sqrt() / max_r).clamp(0.0, 1.0) as f64;
+            let rc = node_best_class[idx];
+            if total_home < 1e-3 {
+                // Residential density stronger on residential/tertiary streets and mid-outer ring
+                let street_mult = match rc {
+                    RoadClass::Residential | RoadClass::LivingStreet => 2.2,
+                    RoadClass::Tertiary => 1.5,
+                    RoadClass::Secondary => 1.0,
+                    _ => 0.3,
+                };
+                home_weight[idx] += street_mult * (0.4 + 0.8 * norm_r) * 100.0;
+            }
+            if total_work < 1e-3 {
+                // Workplaces stronger near urban center and primary/secondary arterials
+                let street_mult = match rc {
+                    RoadClass::Primary => 2.5,
+                    RoadClass::Secondary => 1.8,
+                    RoadClass::Tertiary => 1.0,
+                    _ => 0.3,
+                };
+                let center_bias = (-2.2 * norm_r * norm_r).exp();
+                work_weight[idx] += street_mult * (0.25 + 1.5 * center_bias) * 100.0;
+            }
+            errand_weight[idx] += 20.0;
+        }
+    }
+
+    // Ensure errand_weight is non-zero wherever work_weight exists
+    let total_errand: f64 = errand_weight.iter().sum();
+    if total_errand < 1e-3 {
+        for i in 0..n {
+            errand_weight[i] = work_weight[i] * 0.5 + home_weight[i] * 0.1;
+        }
+    }
+
+    // 4. Apply user interactive DemandBrush overrides (deterministic order)
+    for brush in brushes {
+        let r2 = (brush.radius_m.max(10.0)) * (brush.radius_m.max(10.0));
+        let mut affected = Vec::new();
+        for &nid in &routable_nodes {
+            let xy = world.graph.node_xy[nid.as_usize()];
+            let dx = xy.x - brush.center.x;
+            let dy = xy.y - brush.center.y;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= r2 {
+                // Smooth quadratic kernel falloff
+                let falloff = (1.0 - d2 / r2).max(0.05) as f64;
+                affected.push((nid.as_usize(), falloff));
+            }
+        }
+        if affected.is_empty() {
+            continue;
+        }
+        let sum_f: f64 = affected.iter().map(|&(_, f)| f).sum();
+        for (idx, falloff) in affected {
+            let share = falloff / sum_f;
+            if brush.residents_multiplier > 0.0 && (brush.residents_multiplier - 1.0).abs() > 1e-4 {
+                let m = 1.0 + ((brush.residents_multiplier as f64) - 1.0) * falloff;
+                home_weight[idx] *= m.max(0.0);
+            }
+            if brush.jobs_multiplier > 0.0 && (brush.jobs_multiplier - 1.0).abs() > 1e-4 {
+                let m = 1.0 + ((brush.jobs_multiplier as f64) - 1.0) * falloff;
+                work_weight[idx] *= m.max(0.0);
+            }
+            if brush.added_residents > 0.0 {
+                home_weight[idx] += (brush.added_residents as f64) * 35.0 * share;
+            }
+            if brush.added_jobs > 0.0 {
+                work_weight[idx] += (brush.added_jobs as f64) * 35.0 * share;
+            }
+        }
+    }
+
+    Ok(NodeActivityWeights {
+        routable_nodes,
+        home_weight,
+        work_weight,
+        errand_weight,
+        is_car_node,
+    })
+}

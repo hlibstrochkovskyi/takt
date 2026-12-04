@@ -4,6 +4,7 @@ members = [
     "crates/core-types",
     "crates/city-store",
     "crates/city-ingest",
+    "crates/demand-gen",
     "tools/cli",
     "apps/desktop/src-tauri",
 ]
@@ -16,6 +17,8 @@ edition = "2021"
 core-types = { path = "crates/core-types" }
 city-store = { path = "crates/city-store" }
 city-ingest = { path = "crates/city-ingest" }
+demand-gen = { path = "crates/demand-gen" }
+h3o = { version = "0.6", features = ["serde"] }
 
 bitflags = { version = "2.6", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
