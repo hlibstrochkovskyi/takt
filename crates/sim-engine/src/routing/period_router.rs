@@ -816,8 +816,132 @@ impl WalkRouter {
         }
     }
 
+    /// Single-pass bounded One-to-Many walk Dijkstra from `origin` that computes exact walk times
+    /// for ALL `targets` AND reconstructs `(edge, dt_s)` paths ONLY for `want_path[i] == true`
+    /// (eliminating the entire second walk-routing pass during `sim_metrics_export`!).
+    pub fn batch_origin_times_and_sampled_paths(
+        &self,
+        graph: &RoadGraph,
+        origin: NodeId,
+        targets: &[NodeId],
+        want_path: &[bool],
+        scratch: &mut SearchScratch,
+        out_times: &mut Vec<Option<f32>>,
+        out_paths: &mut Vec<Option<Vec<(EdgeId, f32)>>>,
+    ) {
+        out_times.clear();
+        out_times.reserve(targets.len());
+        out_paths.clear();
+        out_paths.reserve(targets.len());
+        let s = origin.as_usize();
+        if self.fwd_offsets.is_empty() || targets.is_empty() {
+            out_times.resize(targets.len(), None);
+            out_paths.resize(targets.len(), None);
+            return;
+        }
+        let gen = scratch.next_gen();
+        let mut remaining_targets = 0usize;
+        for &tgt in targets {
+            let t = tgt.as_usize();
+            if scratch.seen_b[t] != gen {
+                scratch.seen_b[t] = gen;
+                remaining_targets += 1;
+            }
+        }
+
+        let any_path_wanted = want_path.iter().any(|&w| w);
+        scratch.seen_f[s] = gen;
+        scratch.dist_f[s] = 0.0;
+        if any_path_wanted {
+            scratch.parent_edge_f[s] = EdgeId::INVALID;
+        }
+        scratch.heap_f.push(HeapItem {
+            key: 0.0,
+            node: s as u32,
+        });
+
+        while let Some(item) = scratch.heap_f.pop() {
+            if item.key > self.max_walk_time_s {
+                break;
+            }
+            let u = item.node as usize;
+            if scratch.closed_f[u] == gen {
+                continue;
+            }
+            scratch.closed_f[u] = gen;
+            if scratch.seen_b[u] == gen {
+                remaining_targets -= 1;
+                if remaining_targets == 0 {
+                    break;
+                }
+            }
+            let du = scratch.dist_f[u];
+
+            let f0 = self.fwd_offsets[u] as usize;
+            let f1 = self.fwd_offsets[u + 1] as usize;
+            for &(v_raw, e_raw, w) in &self.fwd_edges[f0..f1] {
+                let v = v_raw as usize;
+                if scratch.closed_f[v] == gen {
+                    continue;
+                }
+                let cand = du + w;
+                if cand <= self.max_walk_time_s {
+                    let cur_v = if scratch.seen_f[v] == gen {
+                        scratch.dist_f[v]
+                    } else {
+                        f32::INFINITY
+                    };
+                    if cand < cur_v {
+                        scratch.seen_f[v] = gen;
+                        scratch.dist_f[v] = cand;
+                        if any_path_wanted {
+                            scratch.parent_edge_f[v] = EdgeId::new(e_raw);
+                        }
+                        scratch.heap_f.push(HeapItem {
+                            key: cand,
+                            node: v_raw,
+                        });
+                    }
+                }
+            }
+        }
+
+        for (i, &tgt) in targets.iter().enumerate() {
+            let t = tgt.as_usize();
+            if scratch.seen_f[t] == gen && scratch.dist_f[t] <= self.max_walk_time_s {
+                out_times.push(Some(scratch.dist_f[t]));
+                if want_path[i] && t != s {
+                    let mut path = Vec::new();
+                    let mut cur = t;
+                    while cur != s {
+                        let e = scratch.parent_edge_f[cur];
+                        if !e.is_valid() {
+                            path.clear();
+                            break;
+                        }
+                        let dt = walk_edge_time_s(graph, e.as_usize(), self.walk_speed_mps).max(1.0);
+                        path.push((e, dt));
+                        cur = graph.edge_sources[e.as_usize()].as_usize();
+                    }
+                    if path.is_empty() {
+                        out_paths.push(None);
+                    } else {
+                        path.reverse();
+                        out_paths.push(Some(path));
+                    }
+                } else {
+                    out_paths.push(None);
+                }
+            } else {
+                out_times.push(None);
+                out_paths.push(None);
+            }
+        }
+    }
+
     /// Bounded One-to-Many walk Dijkstra from `origin` up to `max_walk_time_s`, returning exact
-    /// walk time for every requested destination node in `targets` in ONE local search!
+    /// walk time for every requested destination node in `targets` in ONE local search, with
+    /// early exit as soon as every requested target has been settled!
     pub fn batch_origin_times(
         &self,
         origin: NodeId,
@@ -828,11 +952,21 @@ impl WalkRouter {
         out_times.clear();
         out_times.reserve(targets.len());
         let s = origin.as_usize();
-        if self.fwd_offsets.is_empty() {
+        if self.fwd_offsets.is_empty() || targets.is_empty() {
             out_times.resize(targets.len(), None);
             return;
         }
         let gen = scratch.next_gen();
+        // Mark distinct target nodes in `seen_b` so we can terminate early once all are settled!
+        let mut remaining_targets = 0usize;
+        for &tgt in targets {
+            let t = tgt.as_usize();
+            if scratch.seen_b[t] != gen {
+                scratch.seen_b[t] = gen;
+                remaining_targets += 1;
+            }
+        }
+
         scratch.seen_f[s] = gen;
         scratch.dist_f[s] = 0.0;
         scratch.heap_f.push(HeapItem {
@@ -849,6 +983,12 @@ impl WalkRouter {
                 continue;
             }
             scratch.closed_f[u] = gen;
+            if scratch.seen_b[u] == gen {
+                remaining_targets -= 1;
+                if remaining_targets == 0 {
+                    break;
+                }
+            }
             let du = scratch.dist_f[u];
 
             let f0 = self.fwd_offsets[u] as usize;
@@ -885,6 +1025,112 @@ impl WalkRouter {
                 out_times.push(None);
             }
         }
+    }
+
+    /// Bounded One-to-Many walk Dijkstra returning reconstructed `(edge, dt_s)` paths for every
+    /// requested destination from `origin` in ONE local search (capped at `max_time_s`!).
+    pub fn batch_origin_paths(
+        &self,
+        graph: &RoadGraph,
+        origin: NodeId,
+        targets: &[NodeId],
+        max_time_s: f32,
+        scratch: &mut SearchScratch,
+    ) -> Vec<Option<Vec<(EdgeId, f32)>>> {
+        let s = origin.as_usize();
+        if self.fwd_offsets.is_empty() || targets.is_empty() {
+            return vec![None; targets.len()];
+        }
+        let limit_s = max_time_s.min(self.max_walk_time_s) + 1.0;
+        let gen = scratch.next_gen();
+        let mut remaining_targets = 0usize;
+        for &tgt in targets {
+            let t = tgt.as_usize();
+            if scratch.seen_b[t] != gen {
+                scratch.seen_b[t] = gen;
+                remaining_targets += 1;
+            }
+        }
+
+        scratch.seen_f[s] = gen;
+        scratch.dist_f[s] = 0.0;
+        scratch.parent_edge_f[s] = EdgeId::INVALID;
+        scratch.heap_f.push(HeapItem {
+            key: 0.0,
+            node: s as u32,
+        });
+
+        while let Some(item) = scratch.heap_f.pop() {
+            if item.key > limit_s {
+                break;
+            }
+            let u = item.node as usize;
+            if scratch.closed_f[u] == gen {
+                continue;
+            }
+            scratch.closed_f[u] = gen;
+            if scratch.seen_b[u] == gen {
+                remaining_targets -= 1;
+                if remaining_targets == 0 {
+                    break;
+                }
+            }
+            let du = scratch.dist_f[u];
+
+            let f0 = self.fwd_offsets[u] as usize;
+            let f1 = self.fwd_offsets[u + 1] as usize;
+            for &(v_raw, e_raw, w) in &self.fwd_edges[f0..f1] {
+                let v = v_raw as usize;
+                if scratch.closed_f[v] == gen {
+                    continue;
+                }
+                let cand = du + w;
+                if cand <= limit_s {
+                    let cur_v = if scratch.seen_f[v] == gen {
+                        scratch.dist_f[v]
+                    } else {
+                        f32::INFINITY
+                    };
+                    if cand < cur_v {
+                        scratch.seen_f[v] = gen;
+                        scratch.dist_f[v] = cand;
+                        scratch.parent_edge_f[v] = EdgeId::new(e_raw);
+                        scratch.heap_f.push(HeapItem {
+                            key: cand,
+                            node: v_raw,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(targets.len());
+        for &tgt in targets {
+            let t = tgt.as_usize();
+            if t == s || scratch.seen_f[t] != gen || scratch.dist_f[t] > self.max_walk_time_s {
+                out.push(None);
+                continue;
+            }
+            let mut path = Vec::new();
+            let mut cur = t;
+            while cur != s {
+                let e = scratch.parent_edge_f[cur];
+                if !e.is_valid() {
+                    path.clear();
+                    break;
+                }
+                let dt = walk_edge_time_s(graph, e.as_usize(), self.walk_speed_mps).max(1.0);
+                path.push((e, dt));
+                cur = graph.edge_sources[e.as_usize()].as_usize();
+            }
+            if path.is_empty() {
+                out.push(None);
+            } else {
+                path.reverse();
+                out.push(Some(path));
+            }
+        }
+        out
     }
 
     pub fn route(

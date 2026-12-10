@@ -972,8 +972,10 @@ pub fn optimize_transit_network_with_policy(
         };
 
         let key = genome_key(&cand);
-        let (spec_lines, ev) = if let Some((cached_lines, cached_ev)) = eval_cache.get(&key) {
-            (cached_lines.clone(), cached_ev.clone())
+        let (spec_lines, ev, is_new_eval) = if let Some((cached_lines, cached_ev)) =
+            eval_cache.get(&key)
+        {
+            (cached_lines.clone(), cached_ev.clone(), false)
         } else {
             let (net, spec_lines) =
                 materialize_network_mapped(world, &retained_base, &corridors, &depot_sites, &cand);
@@ -985,7 +987,7 @@ pub fn optimize_transit_network_with_policy(
             let ev = eval_network(world, &fast_ctx, config, net);
             evaluated_count += 1;
             eval_cache.insert(key, (spec_lines.clone(), ev.clone()));
-            (spec_lines, ev)
+            (spec_lines, ev, true)
         };
 
         let cur_score = cur_eval.score;
@@ -1017,7 +1019,9 @@ pub fn optimize_transit_network_with_policy(
                 eval: ev.clone(),
             });
         }
-        archive.push(ev);
+        if is_new_eval {
+            archive.push(ev);
+        }
 
         if iter % 3 == 0 || iter == total_iters {
             let bs = best_state.as_ref().map(|b| b.eval.score).unwrap_or(0.0);

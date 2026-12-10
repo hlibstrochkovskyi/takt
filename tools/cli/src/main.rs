@@ -119,6 +119,18 @@ enum Commands {
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
+    /// Benchmark EVERY subsystem end-to-end (demand, baseline sim, multimodal transit sim, isochrones, optimizer, RL, binary export)
+    BenchAll {
+        /// Cached city UUID (omit to benchmark Instant Demo Sandbox City)
+        #[arg(long)]
+        id: Option<Uuid>,
+        #[arg(long, default_value_t = 60_000)]
+        population: u32,
+        #[arg(long, default_value_t = 6)]
+        iters: u32,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
 }
 
 fn parse_budget_mode(
@@ -443,6 +455,192 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     alt.id, alt.label, alt.summary
                 );
             }
+        }
+        Commands::BenchAll {
+            id,
+            population,
+            iters,
+            seed,
+        } => {
+            let t_load = Instant::now();
+            let world = match id {
+                Some(uid) => store.load_city(uid)?,
+                None => core_types::synthetic::build_demo_sandbox_city(),
+            };
+            let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "=== FULL-PIPELINE BENCHMARK: '{}' ({:.2} km², {} nodes, {} edges) ===",
+                world.meta.name,
+                world.meta.area_km2,
+                world.graph.num_nodes(),
+                world.graph.num_edges()
+            );
+            println!("1. Load City:                 {:>8.1} ms", load_ms);
+
+            let t_dem = Instant::now();
+            let demand = demand_gen::generate_demand(
+                &world,
+                &demand_gen::DemandConfig {
+                    population,
+                    seed,
+                    ..Default::default()
+                },
+            )?;
+            let dem_ms = t_dem.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "2. Demand Gen ({:>6} trips): {:>8.1} ms",
+                demand.trips.len(),
+                dem_ms
+            );
+
+            // 3. Baseline Car + Walk 24h Equilibrium Sim
+            let sim_cfg = sim_engine::SimConfig {
+                equilibrium_iters: iters,
+                seed,
+                ..Default::default()
+            };
+            let t_base = Instant::now();
+            let base_sim =
+                sim_engine::run_meso_simulation(&world, &demand, &sim_cfg, None, None)?;
+            let base_ms = t_base.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "3. Baseline 24h Sim ({} it):  {:>8.1} ms | Car {:.1}% | Walk {:.1}% | Avg {:.1}m | {:.1} km/h | Gridlock {}",
+                iters,
+                base_ms,
+                base_sim.metrics.car_share_pct,
+                base_sim.metrics.walk_share_pct,
+                base_sim.metrics.avg_travel_time_min,
+                base_sim.metrics.avg_car_speed_kmh,
+                base_sim.metrics.gridlock_releases
+            );
+            for st in &base_sim.timings {
+                println!("     - {:<22} {:>8.1} ms", st.stage, st.duration_ms);
+            }
+
+            // 4. Pareto Optimizer + Multi-Modal Network Synthesis (ALNS + Hybrid RL Policy!)
+            let opt_cfg = transit_opt::OptimizerConfig {
+                econ: econ_model::EconConfig::default(),
+                max_new_lines: 4,
+                max_iterations: 24,
+                pareto_count: 4,
+                seed,
+                ..Default::default()
+            };
+            let empty_net = transit_model::TransitNetwork::default();
+            let t_opt = Instant::now();
+            let opt_res = transit_opt::optimize_transit_network_with_policy(
+                &world,
+                &demand,
+                &empty_net,
+                sim_engine::SimConfig::default(),
+                Some(&base_sim.period_road_tt),
+                &opt_cfg,
+                None,
+                None,
+                None,
+            )?;
+            let opt_ms = t_opt.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "4. Pareto Optimizer (ALNS):   {:>8.1} ms | {} tested, {} feasible, {} Pareto pts",
+                opt_ms,
+                opt_res.evaluated_candidates,
+                opt_res.feasible_candidates,
+                opt_res.alternatives.len()
+            );
+            for alt in &opt_res.alternatives {
+                println!("     #{} {} | {}", alt.id, alt.label, alt.summary);
+            }
+
+            // Pick the richest multi-modal transit alternative (highest line count) for full 24h Transit+RAPTOR sim!
+            let transit_net = opt_res
+                .alternatives
+                .iter()
+                .max_by_key(|a| a.network.lines.len())
+                .map(|a| a.network.clone())
+                .unwrap_or_default();
+
+            // 5. Multi-Modal 24h Sim WITH Transit + RAPTOR Crowding Feedback
+            let t_mm = Instant::now();
+            let mm_sim = sim_engine::run_meso_simulation_with_transit(
+                &world,
+                &demand,
+                if transit_net.lines.is_empty() {
+                    None
+                } else {
+                    Some(&transit_net)
+                },
+                &sim_cfg,
+                None,
+                None,
+            )?;
+            let mm_ms = t_mm.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "5. MultiModal Sim ({} lines): {:>8.1} ms | Car {:.1}% | PT {:.1}% | Walk {:.1}% | Avg {:.1}m | {:.1} km/h | PeakLoad {:.2}",
+                transit_net.lines.len(),
+                mm_ms,
+                mm_sim.metrics.car_share_pct,
+                mm_sim.metrics.transit_share_pct,
+                mm_sim.metrics.walk_share_pct,
+                mm_sim.metrics.avg_travel_time_min,
+                mm_sim.metrics.avg_car_speed_kmh,
+                mm_sim.metrics.peak_crowding_ratio
+            );
+            for st in &mm_sim.timings {
+                println!("     - {:<22} {:>8.1} ms", st.stage, st.duration_ms);
+            }
+
+            // 6. Isochrones (Car + Transit)
+            let center = core_types::MetersXY::new(0.0, 0.0);
+            let t_iso = Instant::now();
+            let iso_car = sim_engine::compute_isochrone(
+                &world,
+                Some(&transit_net),
+                Some(&mm_sim.period_road_tt),
+                center,
+                8 * 3600,
+                sim_engine::IsochroneMode::Car,
+            );
+            let iso_pt = sim_engine::compute_isochrone(
+                &world,
+                Some(&transit_net),
+                Some(&mm_sim.period_road_tt),
+                center,
+                8 * 3600,
+                sim_engine::IsochroneMode::Transit,
+            );
+            let iso_ms = t_iso.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "6. Isochrones (Car + PT):     {:>8.1} ms | 30m reach: Car {:.0}%, PT {:.0}%",
+                iso_ms,
+                iso_car.pct_buildings_30m,
+                iso_pt.pct_buildings_30m
+            );
+
+            // 7. Validation + Economics + Binary GPU Export (URTL + URTR)
+            let t_val = Instant::now();
+            let val = transit_model::validate_transit_network(&world, &transit_net);
+            let econ = econ_model::evaluate_economics(
+                &world,
+                &transit_net,
+                &econ_model::EconConfig::default(),
+                mm_sim.metrics.transit_trips,
+                (base_sim.metrics.total_vkt_km - mm_sim.metrics.total_vkt_km).max(0.0),
+            );
+            let val_ms = t_val.elapsed().as_secs_f64() * 1000.0;
+            let t_bin = Instant::now();
+            let urtl = sim_engine::encode_edge_loads_binary(&world, &mm_sim);
+            let urtr = sim_engine::encode_trajectories_binary(&world, &mm_sim);
+            let bin_ms = t_bin.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "7. Validate + Economics:      {:>8.1} ms | valid={} | CAPEX ${:.0}M | OPEX ${:.1}M/yr",
+                val_ms, val.is_valid, econ.capex_total_m, econ.annual_opex_m
+            );
+            println!(
+                "8. Binary GPU Export:         {:>8.1} ms | URTL {:.1} KB, URTR {:.1} KB",
+                bin_ms,
+                (urtl.len() as f64) / 1024.0,
+                (urtr.len() as f64) / 1024.0
+            );
         }
         Commands::RlServer {
             id,

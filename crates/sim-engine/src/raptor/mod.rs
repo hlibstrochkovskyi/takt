@@ -1,7 +1,6 @@
 use crate::common::{routing_period, NUM_ROUTING_PERIODS};
 use core_types::{CityWorld, EdgeId, LineId, MetersXY, StopId};
 use rstar::{PointDistance, RTree, RTreeObject, AABB};
-use std::collections::BTreeMap;
 use transit_model::{
     kinematic_segment_time_s, station_vertical_egress_s, ServiceProfile, TransitMode,
     TransitNetwork,
@@ -395,44 +394,58 @@ impl RaptorNetwork {
         }
 
         let transfer_penalty_s = 210.0f32;
+        let num_routes = self.routes.len();
+        let mut prev_gen = vec![f32::INFINITY; n];
+        let mut prev_clock = vec![f32::INFINITY; n];
+        let mut prev_board_round = vec![0u8; n];
+        let mut prev_board_xfer = vec![false; n];
+        let mut ride_gen = vec![f32::INFINITY; n];
+        let mut ride_clock = vec![f32::INFINITY; n];
+        let mut ride_improved = vec![false; n];
+        let mut route_min_pos = vec![u16::MAX; num_routes];
+        let mut active_routes: Vec<u32> = Vec::with_capacity(num_routes.min(32));
 
         for round in 1..=3usize {
             if !any_marked {
                 break;
             }
-            let prev_gen = round_gen.clone();
-            let prev_clock = round_clock.clone();
-            let prev_board_round = board_round.clone();
-            let prev_board_xfer = board_via_xfer.clone();
+            prev_gen.copy_from_slice(&round_gen);
+            prev_clock.copy_from_slice(&round_clock);
+            prev_board_round.copy_from_slice(&board_round);
+            prev_board_xfer.copy_from_slice(&board_via_xfer);
 
-            // Accumulate routes served by marked stops: route_idx -> earliest marked stop position
-            let mut q_routes: BTreeMap<u32, u16> = BTreeMap::new();
+            // Accumulate routes served by marked stops using flat O(1) array instead of BTreeMap!
+            active_routes.clear();
             for s in 0..n {
                 if !marked_stops[s] {
                     continue;
                 }
                 for &(r_idx, pos) in &self.stop_to_routes[s] {
-                    q_routes
-                        .entry(r_idx)
-                        .and_modify(|e| {
-                            if pos < *e {
-                                *e = pos;
-                            }
-                        })
-                        .or_insert(pos);
+                    let ri = r_idx as usize;
+                    if route_min_pos[ri] == u16::MAX {
+                        route_min_pos[ri] = pos;
+                        active_routes.push(r_idx);
+                    } else if pos < route_min_pos[ri] {
+                        route_min_pos[ri] = pos;
+                    }
                 }
+            }
+            if active_routes.len() > 1 {
+                active_routes.sort_unstable();
             }
 
             marked_stops.fill(false);
             any_marked = false;
 
             // Separate per-round ride arrival arrays (`tau_k`) so footpaths NEVER mutate ride parents!
-            let mut ride_gen = vec![f32::INFINITY; n];
-            let mut ride_clock = vec![f32::INFINITY; n];
-            let mut ride_improved = vec![false; n];
+            ride_gen.fill(f32::INFINITY);
+            ride_clock.fill(f32::INFINITY);
+            ride_improved.fill(false);
 
             // Scan each active route linearly from its earliest marked stop
-            for (r_idx, start_pos) in q_routes {
+            for &r_idx in &active_routes {
+                let start_pos = route_min_pos[r_idx as usize];
+                route_min_pos[r_idx as usize] = u16::MAX;
                 let route = &self.routes[r_idx as usize];
 
                 // Active boarded state: (board_pos, board_stop, board_period, b_gen_with_wait, b_clock_with_wait, b_round, b_via_xfer, acc_gen_inveh, acc_clock_inveh)

@@ -282,32 +282,98 @@ impl PointDistance for WalkNodeItem {
     }
 }
 
-/// Snaps a local ENU point to the nearest road graph node matching `required_access`.
-/// For surface transit modes (Bus/BRT/Tram), prefers strongly connected public street nodes
-/// (both incoming and outgoing access, avoiding dead-end service alleys and one-way sinks)
-/// before falling back to any matching node.
-pub fn snap_to_road_node(world: &CityWorld, xy: MetersXY, required_access: AccessMask) -> NodeId {
+/// Computes a boolean mask of nodes belonging to the main strongly connected component (SCC)
+/// of `required_access` edges via two fast BFS passes from the highest-degree public street node.
+/// Prevents surface transit stops from snapping into disconnected one-way loops or cul-de-sacs!
+fn main_scc_mask(world: &CityWorld, required_access: AccessMask) -> Vec<bool> {
+    let g = &world.graph;
+    let n = g.num_nodes();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    // Build reverse adjacency for matching edges + pick highest-degree public arterial seed
+    let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut out_deg = vec![0u32; n];
+    let mut pub_deg = vec![0u32; n];
+    for e in 0..g.num_edges() {
+        if g.edge_access[e].intersects(required_access) {
+            let s = g.edge_sources[e].as_usize();
+            let t = g.edge_targets[e].as_usize();
+            out_deg[s] += 1;
+            if (g.edge_road_class[e] as u8) <= (core_types::RoadClass::Residential as u8) {
+                pub_deg[s] += 1;
+            }
+            rev_adj[t].push(s);
+        }
+    }
+
+    // Pick seed with best bidirectional connectivity near city center (highest `pub_deg + in_deg`)
+    let mut best_seed = None;
+    let mut best_score = 0u32;
+    for u in 0..n {
+        let in_d = rev_adj[u].len() as u32;
+        if out_deg[u] > 0 && in_d > 0 {
+            let sc = pub_deg[u] * 4 + out_deg[u] + in_d;
+            if sc > best_score {
+                best_score = sc;
+                best_seed = Some(u);
+            }
+        }
+    }
+    let Some(seed) = best_seed else {
+        return vec![false; n];
+    };
+
+    // Forward BFS from seed
+    let mut fwd = vec![false; n];
+    let mut q = std::collections::VecDeque::with_capacity(n / 4 + 16);
+    fwd[seed] = true;
+    q.push_back(seed);
+    while let Some(u) = q.pop_front() {
+        for e in g.outgoing_edge_range(NodeId::new(u as u32)) {
+            if g.edge_access[e].intersects(required_access) {
+                let v = g.edge_targets[e].as_usize();
+                if !fwd[v] {
+                    fwd[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+    }
+
+    // Backward BFS from seed
+    let mut bwd = vec![false; n];
+    bwd[seed] = true;
+    q.push_back(seed);
+    while let Some(v) = q.pop_front() {
+        for &u in &rev_adj[v] {
+            if !bwd[u] {
+                bwd[u] = true;
+                q.push_back(u);
+            }
+        }
+    }
+
+    (0..n).map(|u| fwd[u] && bwd[u]).collect()
+}
+
+fn snap_with_scc_mask(
+    world: &CityWorld,
+    xy: MetersXY,
+    required_access: AccessMask,
+    in_scc: Option<&[bool]>,
+) -> NodeId {
     let g = &world.graph;
     let n = g.num_nodes();
     if n == 0 {
         return NodeId::new(0);
     }
 
-    let prefer_connected_street = !required_access.contains(AccessMask::WALK);
-    let mut has_in = Vec::new();
-    if prefer_connected_street {
-        has_in.resize(n, false);
-        for e in 0..g.num_edges() {
-            if g.edge_access[e].intersects(required_access) {
-                has_in[g.edge_targets[e].as_usize()] = true;
-            }
-        }
-    }
-
-    let mut best_public = NodeId::new(0);
-    let mut best_public_d2 = f32::INFINITY;
-    let mut best_conn = NodeId::new(0);
-    let mut best_conn_d2 = f32::INFINITY;
+    let mut best_scc_pub = NodeId::new(0);
+    let mut best_scc_pub_d2 = f32::INFINITY;
+    let mut best_scc = NodeId::new(0);
+    let mut best_scc_d2 = f32::INFINITY;
     let mut best_match = NodeId::new(0);
     let mut best_match_d2 = f32::INFINITY;
     let mut best_any = NodeId::new(0);
@@ -334,30 +400,27 @@ pub fn snap_to_road_node(world: &CityWorld, xy: MetersXY, required_access: Acces
                 best_match_d2 = d2;
                 best_match = NodeId::new(u as u32);
             }
-            if prefer_connected_street && has_in[u] {
-                if d2 < best_conn_d2 {
-                    best_conn_d2 = d2;
-                    best_conn = NodeId::new(u as u32);
-                }
-                if has_public && d2 < best_public_d2 {
-                    best_public_d2 = d2;
-                    best_public = NodeId::new(u as u32);
+            if let Some(scc) = in_scc {
+                if scc[u] {
+                    if d2 < best_scc_d2 {
+                        best_scc_d2 = d2;
+                        best_scc = NodeId::new(u as u32);
+                    }
+                    if has_public && d2 < best_scc_pub_d2 {
+                        best_scc_pub_d2 = d2;
+                        best_scc_pub = NodeId::new(u as u32);
+                    }
                 }
             }
         }
     }
 
-    if prefer_connected_street {
-        // Prefer a bidirectional public street within 250m of the closest raw match
-        if best_public_d2.is_finite()
-            && (!best_match_d2.is_finite() || best_public_d2.sqrt() <= best_match_d2.sqrt() + 250.0)
-        {
-            return best_public;
+    if in_scc.is_some() {
+        if best_scc_pub_d2.is_finite() {
+            return best_scc_pub;
         }
-        if best_conn_d2.is_finite()
-            && (!best_match_d2.is_finite() || best_conn_d2.sqrt() <= best_match_d2.sqrt() + 250.0)
-        {
-            return best_conn;
+        if best_scc_d2.is_finite() {
+            return best_scc;
         }
     }
     if best_match_d2.is_finite() {
@@ -365,6 +428,19 @@ pub fn snap_to_road_node(world: &CityWorld, xy: MetersXY, required_access: Acces
     } else {
         best_any
     }
+}
+
+/// Snaps a local ENU point to the nearest road graph node matching `required_access`.
+/// For surface transit modes (Bus/BRT/Tram), prefers nodes inside the main bidirectional
+/// strongly connected component (SCC) of public streets so every stop pair is mutually reachable!
+pub fn snap_to_road_node(world: &CityWorld, xy: MetersXY, required_access: AccessMask) -> NodeId {
+    let prefer_scc = !required_access.contains(AccessMask::WALK);
+    let scc_buf = if prefer_scc {
+        Some(main_scc_mask(world, required_access))
+    } else {
+        None
+    };
+    snap_with_scc_mask(world, xy, required_access, scc_buf.as_deref())
 }
 
 /// Estimates land-acquisition cost multiplier for a depot based on nearby building density.
@@ -690,9 +766,14 @@ impl TransitNetwork {
             AccessMask::BUS | AccessMask::CAR | AccessMask::TRAM
         };
 
+        let scc_buf = if !snap_mask.contains(AccessMask::WALK) {
+            Some(main_scc_mask(world, snap_mask))
+        } else {
+            None
+        };
         let stop_nodes: Vec<NodeId> = waypoints
             .iter()
-            .map(|&xy| snap_to_road_node(world, xy, snap_mask))
+            .map(|&xy| snap_with_scc_mask(world, xy, snap_mask, scc_buf.as_deref()))
             .collect();
         let mut rev_nodes = stop_nodes.clone();
         rev_nodes.reverse();

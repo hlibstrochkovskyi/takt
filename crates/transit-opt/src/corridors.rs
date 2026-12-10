@@ -121,11 +121,30 @@ pub fn discover_candidate_corridors(
     let zones = &demand.patterns.zones;
     let desires = &demand.patterns.top_desire_lines;
 
+    // Compute city spatial span so compact historic centers (~1.5 km) discover diverse multi-modal
+    // corridors instead of collapsing everything under large-city 900m/550m thresholds!
+    let mut city_span = 2400.0f32;
+    if zones.len() >= 2 {
+        let mut gx0 = f32::INFINITY;
+        let mut gx1 = f32::NEG_INFINITY;
+        let mut gy0 = f32::INFINITY;
+        let mut gy1 = f32::NEG_INFINITY;
+        for z in zones {
+            gx0 = gx0.min(z.center_xy.x);
+            gx1 = gx1.max(z.center_xy.x);
+            gy0 = gy0.min(z.center_xy.y);
+            gy1 = gy1.max(z.center_xy.y);
+        }
+        city_span = (gx1 - gx0).max(gy1 - gy0).max(800.0);
+    }
+    let min_corridor_len = (city_span * 0.28).clamp(450.0, 900.0);
+    let dedup_radius = (city_span * 0.16).clamp(220.0, 550.0);
+
     let mut raw: Vec<(MetersXY, MetersXY, f32)> = Vec::new();
 
     // 1. Seed from top H3 desire lines (longest high-volume flows)
     for dl in desires.iter().take(60) {
-        if dl.distance_m >= 900.0 && dl.daily_trips > 0 {
+        if dl.distance_m >= min_corridor_len && dl.daily_trips > 0 {
             // Weight strongly by passenger-km potential
             let score = (dl.daily_trips as f32) * (dl.distance_m / 1000.0).clamp(0.8, 6.0);
             raw.push((dl.from_xy, dl.to_xy, score));
@@ -155,8 +174,8 @@ pub fn discover_candidate_corridors(
         }
         let cx = 0.5 * (min_x + max_x);
         let cy = 0.5 * (min_y + max_y);
-        let span_x = (max_x - min_x).max(1200.0);
-        let span_y = (max_y - min_y).max(1200.0);
+        let span_x = (max_x - min_x).max(min_corridor_len * 1.2);
+        let span_y = (max_y - min_y).max(min_corridor_len * 1.2);
 
         // 4 canonical diametral axes (E-W, N-S, NE-SW, NW-SE) + 2 orbital/crosstown chords
         let synth_axes = [
@@ -198,7 +217,7 @@ pub fn discover_candidate_corridors(
             .fold(0.0f32, f32::max)
             .max(500.0);
         for (a, b, mult) in synth_axes {
-            if a.distance_to(b) >= 1000.0 {
+            if a.distance_to(b) >= min_corridor_len {
                 // Keep synthetic axes below strongest real desire corridors so real demand leads
                 raw.push((a, b, base_score * (mult * 0.65)));
             }
@@ -214,16 +233,16 @@ pub fn discover_candidate_corridors(
             break;
         }
         let len = a.distance_to(b);
-        if len < 900.0 {
+        if len < min_corridor_len {
             continue;
         }
 
         // Check spatial diversity against already-selected corridors (avoid duplicate parallel axes)
         let dup = selected.iter().any(|c| {
             let same_dir =
-                c.start_xy.distance_to(a) < 550.0 && c.end_xy.distance_to(b) < 550.0;
+                c.start_xy.distance_to(a) < dedup_radius && c.end_xy.distance_to(b) < dedup_radius;
             let rev_dir =
-                c.start_xy.distance_to(b) < 550.0 && c.end_xy.distance_to(a) < 550.0;
+                c.start_xy.distance_to(b) < dedup_radius && c.end_xy.distance_to(a) < dedup_radius;
             same_dir || rev_dir
         });
         if dup {

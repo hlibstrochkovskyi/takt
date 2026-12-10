@@ -26,7 +26,9 @@ pub use meso::{
 pub use raptor::{
     RaptorNetwork, RaptorObjective, RaptorResult, RaptorRoute, TransitJourney, TransitLeg,
 };
-pub use routing::{walk_edge_time_s, CarAltRouter, SearchScratch, WalkRouter};
+pub use routing::{
+    walk_edge_time_s, CarAltRouter, CarCch, CchMetric, CchScratch, SearchScratch, WalkRouter,
+};
 
 #[cfg(test)]
 mod tests {
@@ -137,22 +139,24 @@ mod tests {
         let (_, path) = router
             .route(g, &ff, NodeId::new(0), NodeId::new(15), &mut scratch)
             .unwrap();
-        let expected_ticks: u32 = path
+        let expected_s = path
             .iter()
-            .map(|e| (ff[e.as_usize()].round() as u32).max(1))
-            .sum();
+            .map(|e| ff[e.as_usize()])
+            .sum::<f32>()
+            .round() as u32;
 
         let dep = 28_800u32;
         let batch = RoutedCarBatch {
             trip_indices: vec![0],
             departure_s: vec![dep],
             path_offsets: vec![0, path.len() as u32],
+            path_ranges: Vec::new(),
             path_edges: path,
             record_visual: vec![false],
         };
         let res = run_spatial_fifo_queues(g, &ff, &batch, 4, 25, false, None).unwrap();
         assert_eq!(res.completed_count, 1);
-        assert_eq!(res.arrival_s[0] - dep, expected_ticks);
+        assert_eq!(res.arrival_s[0] - dep, expected_s);
     }
 
     #[test]
@@ -391,5 +395,118 @@ mod tests {
         assert!(with_metro.avg_travel_time_min > 1.0);
         // Car VKT must drop when transit attracts riders
         assert!(with_metro.car_vkt_km < base_eval.car_vkt_km);
+    }
+
+    #[test]
+    fn cch_matches_exact_dijkstra_on_freeflow_and_congested_directed_weights() {
+        let city = build_grid_city(8, 220.0);
+        let g = &city.graph;
+        let ff: Vec<f32> = (0..g.num_edges())
+            .map(|e| g.free_flow_time_s(EdgeId::new(e as u32)).max(0.5))
+            .collect();
+        let mut rng = SplitMix64::new(777);
+        let congested: Vec<f32> = ff
+            .iter()
+            .map(|&t| t * (1.0 + 7.5 * rng.next_f32()))
+            .collect();
+
+        let cch = CarCch::build(g);
+        let m_ff = cch.customize(&ff);
+        let m_cong = cch.customize(&congested);
+        let mut scratch = CchScratch::new(g.num_nodes());
+        let n = g.num_nodes();
+
+        for i in 0..40u64 {
+            let s = (rng.next_u64() as usize) % n;
+            let t = (rng.next_u64() as usize) % n;
+            let weights = if i % 2 == 0 { &ff } else { &congested };
+            let metric = if i % 2 == 0 { &m_ff } else { &m_cong };
+
+            let ref_dist = full_forward_dijkstra(g, weights, s)[t];
+            let cch_dist = cch.query_dist(metric, NodeId::new(s as u32), NodeId::new(t as u32), &mut scratch);
+            let cch_path = cch.query_path(
+                metric,
+                weights,
+                NodeId::new(s as u32),
+                NodeId::new(t as u32),
+                &mut scratch,
+            );
+
+            if ref_dist.is_finite() {
+                let d_only = cch_dist.expect("CCH dist must find reachable path");
+                let (d_path, edges) = cch_path.expect("CCH path must find reachable path");
+                assert!(
+                    (d_only - ref_dist).abs() < 1e-3 * ref_dist.max(1.0),
+                    "CCH dist mismatch: {d_only} vs {ref_dist}"
+                );
+                assert!(
+                    (d_path - ref_dist).abs() < 1e-3 * ref_dist.max(1.0),
+                    "CCH path cost mismatch: {d_path} vs {ref_dist}"
+                );
+                // Verify unpacked edge chain is physically continuous s -> t
+                let mut cur = NodeId::new(s as u32);
+                for e in &edges {
+                    assert_eq!(g.edge_sources[e.as_usize()], cur);
+                    cur = g.edge_targets[e.as_usize()];
+                }
+                assert_eq!(cur, NodeId::new(t as u32));
+            } else {
+                assert!(cch_dist.is_none());
+                assert!(cch_path.is_none());
+            }
+        }
+
+        // Also verify batched one-to-many elimination-tree queries match exact Dijkstra with cutoff
+        let s0 = NodeId::new(0);
+        let ref0 = full_forward_dijkstra(g, &congested, 0);
+        let targets: Vec<NodeId> = (0..n).map(|u| NodeId::new(u as u32)).collect();
+        let mut out_all = vec![None; n];
+        cch.query_dist_batch_from_origin(&m_cong, s0, &targets, f32::INFINITY, &mut scratch, &mut out_all);
+        for t in 0..n {
+            if ref0[t].is_finite() {
+                let d = out_all[t].expect("batched CCH must find reachable node");
+                assert!((d - ref0[t]).abs() < 1e-3 * ref0[t].max(1.0));
+            } else {
+                assert!(out_all[t].is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_spatial_queue_engine_is_deterministic_and_conserves_mass() {
+        // 20x20 grid has 400 nodes and 1,520 directed edges -> triggers 6-core 1-barrier parallel engine!
+        let city = build_grid_city(20, 120.0);
+        assert!(city.graph.num_edges() >= 1024);
+        let demand = generate_demand(
+            &city,
+            &DemandConfig {
+                population: 12_000,
+                agent_scale: 2,
+                seed: 77,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cfg = SimConfig {
+            equilibrium_iters: 2,
+            seed: 77,
+            max_visual_trips: 128,
+            ..Default::default()
+        };
+        let r1 = run_meso_simulation(&city, &demand, &cfg, None, None).unwrap();
+        let r2 = run_meso_simulation(&city, &demand, &cfg, None, None).unwrap();
+
+        assert!(r1.metrics.car_trips >= 2000, "must exercise parallel spatial path");
+        assert_eq!(r1.metrics.car_trips, r2.metrics.car_trips);
+        assert_eq!(r1.metrics.walk_trips, r2.metrics.walk_trips);
+        assert_eq!(r1.metrics.completed_car_trips, r2.metrics.completed_car_trips);
+        assert_eq!(r1.metrics.active_at_midnight, r2.metrics.active_at_midnight);
+        assert_eq!(r1.metrics.gridlock_releases, r2.metrics.gridlock_releases);
+        assert_eq!(
+            r1.metrics.completed_car_trips + r1.metrics.active_at_midnight,
+            r1.metrics.car_trips
+        );
+        assert_eq!(r1.edge_congestion_x1000, r2.edge_congestion_x1000);
+        assert!((r1.metrics.avg_travel_time_min - r2.metrics.avg_travel_time_min).abs() < 1e-6);
     }
 }
