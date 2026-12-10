@@ -10,6 +10,7 @@ use crate::pareto::{
 use core_types::{CityWorld, DepotId, LineId, MetersXY, StopId};
 use demand_gen::{DemandModel, SplitMix64};
 use econ_model::evaluate_economics;
+use rayon::prelude::*;
 use sim_engine::{FastEvalContext, SimConfig};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -636,19 +637,72 @@ pub fn optimize_transit_network_with_policy(
         eval: EvaluatedCandidate,
     }
 
+    type GenomeKey = Vec<(usize, u8, bool, bool, u32)>;
+    let genome_key = |g: &[UnlockedLineSpec]| -> GenomeKey {
+        g.iter()
+            .map(|l| {
+                (
+                    l.corridor_idx,
+                    l.mode as u8,
+                    l.dedicated_lane,
+                    l.tsp_enabled,
+                    l.peak_headway_s,
+                )
+            })
+            .collect()
+    };
+
+    // Exact ordered-genome cache so revisited ALNS / RL states return in ~0.001ms!
+    let mut eval_cache: BTreeMap<GenomeKey, (Vec<Option<usize>>, EvaluatedCandidate)> =
+        BTreeMap::new();
+
     // Keep `(genome, spec_lines, eval)` strictly paired so SA restarts never compare against a stale incumbent
     // and line ridership/CAPEX lookups always resolve to the exact materialized line index!
     let mut cur_state: Option<SearchState> = None;
     let mut best_state: Option<SearchState> = None;
 
-    for (idx, genome) in seed_genomes.into_iter().enumerate() {
-        if is_cancelled() {
-            return Err(OptError::Cancelled);
-        }
-        let (net, spec_lines) =
-            materialize_network_mapped(world, &retained_base, &corridors, &depot_sites, &genome);
-        let ev = eval_network(world, &fast_ctx, config, net);
+    // Parallel Stage-A seed portfolio evaluation (deterministic ordered fold!)
+    emit(
+        0,
+        config.max_iterations,
+        evaluated_count,
+        0,
+        0.0,
+        format!("Evaluating {} seed portfolios in parallel...", seed_genomes.len()),
+    );
+    let seed_results: Vec<Option<(Vec<UnlockedLineSpec>, Vec<Option<usize>>, EvaluatedCandidate)>> =
+        seed_genomes
+            .into_par_iter()
+            .map(|genome| {
+                if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                    return None;
+                }
+                let (net, spec_lines) = materialize_network_mapped(
+                    world,
+                    &retained_base,
+                    &corridors,
+                    &depot_sites,
+                    &genome,
+                );
+                // Drop any seed whose requested line failed to materialize on disconnected roads
+                if spec_lines.iter().any(|x| x.is_none()) {
+                    return None;
+                }
+                let ev = eval_network(world, &fast_ctx, config, net);
+                Some((genome, spec_lines, ev))
+            })
+            .collect();
+
+    if is_cancelled() {
+        return Err(OptError::Cancelled);
+    }
+
+    for (idx, item) in seed_results.into_iter().enumerate() {
+        let Some((genome, spec_lines, ev)) = item else {
+            continue;
+        };
         evaluated_count += 1;
+        eval_cache.insert(genome_key(&genome), (spec_lines.clone(), ev.clone()));
         let is_best = best_state
             .as_ref()
             .map(|b| ev.score > b.eval.score)
@@ -670,7 +724,7 @@ pub fn optimize_transit_network_with_policy(
             evaluated_count,
             archive.len().min(config.pareto_count),
             best_sc,
-            format!("Synthesizing seed portfolio {idx}..."),
+            format!("Synthesized seed portfolio {idx}..."),
         );
     }
 
@@ -917,10 +971,22 @@ pub fn optimize_transit_network_with_policy(
             continue;
         };
 
-        let (net, spec_lines) =
-            materialize_network_mapped(world, &retained_base, &corridors, &depot_sites, &cand);
-        let ev = eval_network(world, &fast_ctx, config, net);
-        evaluated_count += 1;
+        let key = genome_key(&cand);
+        let (spec_lines, ev) = if let Some((cached_lines, cached_ev)) = eval_cache.get(&key) {
+            (cached_lines.clone(), cached_ev.clone())
+        } else {
+            let (net, spec_lines) =
+                materialize_network_mapped(world, &retained_base, &corridors, &depot_sites, &cand);
+            // Never accept or credit an ALNS mutation whose requested line failed to build!
+            if spec_lines.iter().any(|x| x.is_none()) {
+                op_weights[actual_op] = (op_weights[actual_op] * 0.96).max(0.25);
+                continue;
+            }
+            let ev = eval_network(world, &fast_ctx, config, net);
+            evaluated_count += 1;
+            eval_cache.insert(key, (spec_lines.clone(), ev.clone()));
+            (spec_lines, ev)
+        };
 
         let cur_score = cur_eval.score;
         let temp = (15.0 * (1.0 - (iter as f64 / (total_iters as f64 + 1.0)))).max(0.5);

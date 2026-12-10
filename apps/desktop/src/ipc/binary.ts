@@ -212,19 +212,32 @@ function congestionColor(slowRatio: number, isWalkOnly: boolean): [number, numbe
   return [244, 63, 94, 255];                        // Gridlock
 }
 
+export interface RoadColorWidthBuffers {
+  numVertices: number;
+  colors: Uint8Array;
+  widths: Float32Array;
+}
+
 /**
  * Expands per-edge attributes into flat vertex-aligned TypedArrays for deck.gl's
  * binary PathLayer without creating per-edge JS objects.
+ * Pass a ping-pong `reuse` pair to eliminate heap allocations during 15-min scrubbing.
  */
 export function buildDeckPathBinary(
   roads: DecodedRoadBuffers,
   mode: RoadColorMode,
   edgeLoads?: DecodedEdgeLoads | null,
   timeBin = 32,
+  reuse?: RoadColorWidthBuffers | null,
 ): DeckBinaryPathData {
   const { numEdges, numVertices, offsets, positions, roadClasses, gradesX10 } = roads;
-  const colors = new Uint8Array(numVertices * 4);
-  const widths = new Float32Array(numVertices);
+  const canReuse =
+    reuse != null &&
+    reuse.numVertices === numVertices &&
+    reuse.colors.length === numVertices * 4 &&
+    reuse.widths.length === numVertices;
+  const colors = canReuse ? reuse.colors : new Uint8Array(numVertices * 4);
+  const widths = canReuse ? reuse.widths : new Float32Array(numVertices);
 
   const hasLoads =
     mode === "congestion" &&

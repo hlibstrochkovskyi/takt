@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   CheckCircle2,
   Coins,
@@ -185,7 +186,39 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
     unloadPolicy,
     hydrateRlPolicyStatus,
     setUseRlPolicy,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      activeCity: s.activeCity,
+      optimizerOpen: s.optimizerOpen,
+      econParams: s.econParams,
+      optAllowedModes: s.optAllowedModes,
+      optMaxNewLines: s.optMaxNewLines,
+      optIterations: s.optIterations,
+      optWeights: s.optWeights,
+      isOptimizing: s.isOptimizing,
+      isSimulating: s.isSimulating,
+      optProgress: s.optProgress,
+      optResult: s.optResult,
+      appliedParetoId: s.appliedParetoId,
+      transitSnapshot: s.transitSnapshot,
+      loadedPolicy: s.loadedPolicy,
+      useRlPolicy: s.useRlPolicy,
+      setOptimizerOpen: s.setOptimizerOpen,
+      updateEconParams: s.updateEconParams,
+      toggleOptMode: s.toggleOptMode,
+      setOptMaxNewLines: s.setOptMaxNewLines,
+      setOptIterations: s.setOptIterations,
+      setOptWeight: s.setOptWeight,
+      runLockAndOptimize: s.runLockAndOptimize,
+      cancelCurrentOptimizer: s.cancelCurrentOptimizer,
+      applyParetoAlt: s.applyParetoAlt,
+      run24hSimulation: s.run24hSimulation,
+      loadPolicyFromDisk: s.loadPolicyFromDisk,
+      unloadPolicy: s.unloadPolicy,
+      hydrateRlPolicyStatus: s.hydrateRlPolicyStatus,
+      setUseRlPolicy: s.setUseRlPolicy,
+    })),
+  );
 
   useEffect(() => {
     if (embedded || optimizerOpen) {

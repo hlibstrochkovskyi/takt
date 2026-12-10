@@ -9,8 +9,12 @@ import {
 } from "@deck.gl/layers";
 import { MapboxOverlay } from "@deck.gl/mapbox";
 import maplibregl from "maplibre-gl";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { buildDeckPathBinary, buildDeckTripsBinary } from "../ipc/binary";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  buildDeckPathBinary,
+  buildDeckTripsBinary,
+  type RoadColorWidthBuffers,
+} from "../ipc/binary";
 import { isTauriRuntime, sampleElevation } from "../ipc/client";
 import type {
   DepotDto,
@@ -37,7 +41,12 @@ export function MapCanvas() {
   const simResult = useAppStore((s) => s.simResult);
   const edgeLoads = useAppStore((s) => s.edgeLoads);
   const trajectories = useAppStore((s) => s.trajectories);
-  const simTimeSec = useAppStore((s) => s.simTimeSec);
+  // Subscribe ONLY to the 15-minute bin when congestion coloring is active — NEVER to raw 60fps `simTimeSec`!
+  const effectiveTimeBin = useAppStore((s) =>
+    s.colorMode === "congestion"
+      ? Math.min(95, Math.max(0, Math.floor(s.simTimeSec / 900)))
+      : 0,
+  );
   const isPlaying = useAppStore((s) => s.isPlaying);
   const playbackSpeed = useAppStore((s) => s.playbackSpeed);
   const h3Metric = useAppStore((s) => s.h3Metric);
@@ -65,19 +74,104 @@ export function MapCanvas() {
   const computeIsochroneAt = useAppStore((s) => s.computeIsochroneAt);
   const selectLineForProfile = useAppStore((s) => s.selectLineForProfile);
 
-  const currentTimeBin = Math.min(95, Math.max(0, Math.floor(simTimeSec / 900)));
+  // Ping-pong pre-allocated TypedArray pair: 0 heap allocations on 15-min scrubbing,
+  // while guaranteeing alternating array identities so deck.gl uploads ONLY color/width to GPU.
+  const roadAttrPoolRef = useRef<{
+    numVertices: number;
+    parity: number;
+    buffers: [RoadColorWidthBuffers, RoadColorWidthBuffers];
+  } | null>(null);
 
-  // Rebuild binary deck.gl path buffers ONLY when roads, colorMode, edgeLoads, or 15-min bin changes
+  // Rebuild binary deck.gl path attributes ONLY when roads, colorMode, edgeLoads, or active congestion bin changes
   const binaryPathData = useMemo(() => {
     if (!roadBuffers) return null;
-    return buildDeckPathBinary(roadBuffers, colorMode, edgeLoads, currentTimeBin);
-  }, [roadBuffers, colorMode, edgeLoads, currentTimeBin]);
+    const nv = roadBuffers.numVertices;
+    let pool = roadAttrPoolRef.current;
+    if (!pool || pool.numVertices !== nv) {
+      pool = {
+        numVertices: nv,
+        parity: 0,
+        buffers: [
+          {
+            numVertices: nv,
+            colors: new Uint8Array(nv * 4),
+            widths: new Float32Array(nv),
+          },
+          {
+            numVertices: nv,
+            colors: new Uint8Array(nv * 4),
+            widths: new Float32Array(nv),
+          },
+        ],
+      };
+      roadAttrPoolRef.current = pool;
+    }
+    const targetBuf = pool.buffers[pool.parity];
+    pool.parity ^= 1;
+    return buildDeckPathBinary(roadBuffers, colorMode, edgeLoads, effectiveTimeBin, targetBuf);
+  }, [roadBuffers, colorMode, edgeLoads, effectiveTimeBin]);
 
   // Build binary TripsLayer buffer ONCE per simulation run
   const binaryTripsData = useMemo(() => {
     if (!trajectories || trajectories.numTrips === 0) return null;
     return buildDeckTripsBinary(trajectories);
   }, [trajectories]);
+
+  // Memoize all derived deck.gl data arrays so layer updates never trigger false GPU diffs
+  const activeCityOrigin = useMemo<[number, number, number] | null>(
+    () =>
+      activeCity
+        ? [activeCity.meta.proj.origin.lon, activeCity.meta.proj.origin.lat, 0]
+        : null,
+    [activeCity],
+  );
+
+  const desireLinesTop80 = useMemo(
+    () => (simResult ? simResult.patterns.top_desire_lines.slice(0, 80) : []),
+    [simResult],
+  );
+
+  const surfaceLines = useMemo(
+    () => (transitSnapshot ? transitSnapshot.lines.filter((l) => l.mode !== "Metro") : []),
+    [transitSnapshot],
+  );
+
+  const metroLines = useMemo(
+    () => (transitSnapshot ? transitSnapshot.lines.filter((l) => l.mode === "Metro") : []),
+    [transitSnapshot],
+  );
+
+  const metroStops = useMemo(
+    () => (transitSnapshot ? transitSnapshot.stops.filter((s) => s.mode === "Metro") : []),
+    [transitSnapshot],
+  );
+
+  const isochroneOriginData = useMemo(
+    () => (isochroneResult ? [isochroneResult.origin_xy] : []),
+    [isochroneResult],
+  );
+
+  const bboxRingData = useMemo(() => {
+    const boxToDraw = draftBbox ?? selectedBbox;
+    if (!boxToDraw) return null;
+    const ring: [number, number][] = [
+      [boxToDraw.min_lon, boxToDraw.min_lat],
+      [boxToDraw.max_lon, boxToDraw.min_lat],
+      [boxToDraw.max_lon, boxToDraw.max_lat],
+      [boxToDraw.min_lon, boxToDraw.max_lat],
+      [boxToDraw.min_lon, boxToDraw.min_lat],
+    ];
+    return [{ polygon: ring }];
+  }, [draftBbox, selectedBbox]);
+
+  const draftPathData = useMemo(() => {
+    if (draftWaypoints.length === 0) return null;
+    const previewPath =
+      cursorLonLat && editorTool.startsWith("draw_")
+        ? [...draftWaypoints, cursorLonLat]
+        : draftWaypoints;
+    return previewPath.length >= 2 ? [{ path: previewPath }] : null;
+  }, [draftWaypoints, cursorLonLat, editorTool]);
 
   // Precompute max H3 value for clean height normalization
   const h3MaxVal = useMemo(() => {
@@ -95,23 +189,95 @@ export function MapCanvas() {
     return Math.max(1, simResult.patterns.top_desire_lines[0].daily_trips);
   }, [simResult]);
 
-  // On-demand playback loop: runs ONLY while `isPlaying` is true (zero idle GPU spin)
+  // Keep non-trip layers in refs so 60fps TripsLayer playback updates ONLY the TripsLayer uniform!
+  const baseLayersBeforeTripsRef = useRef<Layer[]>([]);
+  const baseLayersAfterTripsRef = useRef<Layer[]>([]);
+  const liveTimeRef = useRef<number>(useAppStore.getState().simTimeSec);
+  const agentsVisibleRef = useRef<boolean>(layers.agents);
+  agentsVisibleRef.current = layers.agents;
+  const binaryTripsRef = useRef(binaryTripsData);
+  binaryTripsRef.current = binaryTripsData;
+  const originRef = useRef(activeCityOrigin);
+  originRef.current = activeCityOrigin;
+
+  const pushDeckLayers = useCallback((timeSec: number) => {
+    const overlay = overlayRef.current;
+    if (!overlay) return;
+    const before = baseLayersBeforeTripsRef.current;
+    const after = baseLayersAfterTripsRef.current;
+    const tripsData = binaryTripsRef.current;
+    const origin = originRef.current;
+
+    if (agentsVisibleRef.current && tripsData && origin) {
+      const tripsLayer = new TripsLayer({
+        id: "sim-agent-trips",
+        data: tripsData as never,
+        coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+        coordinateOrigin: origin,
+        currentTime: timeSec,
+        trailLength: 160,
+        widthUnits: "meters",
+        getWidth: 4.5,
+        widthMinPixels: 2,
+        widthMaxPixels: 6,
+        capRounded: true,
+        jointRounded: true,
+        fadeTrail: true,
+        opacity: 0.95,
+      });
+      overlay.setProps({ layers: [...before, tripsLayer, ...after] });
+    } else {
+      overlay.setProps({ layers: [...before, ...after] });
+    }
+  }, []);
+
+  // Imperatively mirror manual TimelineDock scrubs/jumps onto GPU TripsLayer with zero React re-renders
+  useEffect(() => {
+    return useAppStore.subscribe((state, prev) => {
+      if (state.simTimeSec !== prev.simTimeSec) {
+        liveTimeRef.current = state.simTimeSec;
+        if (!state.isPlaying) {
+          pushDeckLayers(state.simTimeSec);
+        }
+      }
+    });
+  }, [pushDeckLayers]);
+
+  // True 60 FPS GPU playback loop: updates TripsLayer directly on deck.gl,
+  // while throttling Zustand store updates (for TimelineDock clock/slider) to ~10 Hz
+  // or immediately on a 15-min congestion bin crossing.
   useEffect(() => {
     if (!isPlaying || !trajectories) return;
     let rafId = 0;
     let lastTs = performance.now();
+    let lastStoreSyncTs = lastTs;
+    liveTimeRef.current = useAppStore.getState().simTimeSec;
+    let lastSyncedBin = Math.floor(liveTimeRef.current / 900);
 
     const tick = (now: number) => {
       const dtSec = Math.min(0.1, (now - lastTs) / 1000);
       lastTs = now;
-      const cur = useAppStore.getState().simTimeSec;
-      setSimTimeSec(cur + dtSec * playbackSpeed);
+      let nextTime = liveTimeRef.current + dtSec * playbackSpeed;
+      if (nextTime >= 86400) nextTime %= 86400;
+      liveTimeRef.current = nextTime;
+
+      pushDeckLayers(nextTime);
+
+      const nextBin = Math.floor(nextTime / 900);
+      if (now - lastStoreSyncTs >= 100 || nextBin !== lastSyncedBin) {
+        lastStoreSyncTs = now;
+        lastSyncedBin = nextBin;
+        setSimTimeSec(nextTime);
+      }
       rafId = requestAnimationFrame(tick);
     };
 
     rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, playbackSpeed, trajectories, setSimTimeSec]);
+    return () => {
+      cancelAnimationFrame(rafId);
+      setSimTimeSec(liveTimeRef.current);
+    };
+  }, [isPlaying, playbackSpeed, trajectories, setSimTimeSec, pushDeckLayers]);
 
   // Initialize MapLibre GL + deck.gl overlay once
   useEffect(() => {
@@ -317,19 +483,15 @@ export function MapCanvas() {
     computeIsochroneAt,
   ]);
 
-  // Update deck.gl GPU layers
+  // Build non-trip deck.gl GPU layers ONLY when static/structural state or the 15-min congestion bin changes
   useEffect(() => {
-    const overlay = overlayRef.current;
-    if (!overlay) return;
-
-    const deckLayers: Layer[] = [];
-    const origin: [number, number, number] | null = activeCity
-      ? [activeCity.meta.proj.origin.lon, activeCity.meta.proj.origin.lat, 0]
-      : null;
+    const beforeTrips: Layer[] = [];
+    const afterTrips: Layer[] = [];
+    const origin = activeCityOrigin;
 
     if (activeCity && origin) {
       if (layers.water && activeCity.water_bodies.length > 0) {
-        deckLayers.push(
+        beforeTrips.push(
           new PolygonLayer({
             id: "city-water-bodies",
             data: activeCity.water_bodies,
@@ -346,9 +508,9 @@ export function MapCanvas() {
       }
 
       if (layers.h3Hexes && simResult && simResult.patterns.zones.length > 0) {
-        deckLayers.push(
+        beforeTrips.push(
           new PolygonLayer<H3ZoneSummary>({
-            id: `h3-demand-${h3Metric}`,
+            id: "h3-demand-hexes",
             data: simResult.patterns.zones,
             coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
             coordinateOrigin: origin,
@@ -377,14 +539,18 @@ export function MapCanvas() {
                 145,
               ];
             },
+            updateTriggers: {
+              getElevation: [h3Metric, h3MaxVal],
+              getFillColor: [h3Metric, h3MaxVal],
+            },
           }),
         );
       }
 
       if (layers.isochrone && isochroneResult && isochroneResult.hexes.length > 0) {
-        deckLayers.push(
+        beforeTrips.push(
           new PolygonLayer<IsochroneHex>({
-            id: `isochrone-hexes-${isochroneResult.mode}`,
+            id: "isochrone-hexes",
             data: isochroneResult.hexes,
             coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
             coordinateOrigin: origin,
@@ -406,10 +572,10 @@ export function MapCanvas() {
             filled: true,
           }),
         );
-        deckLayers.push(
+        beforeTrips.push(
           new ScatterplotLayer({
             id: "isochrone-origin-pin",
-            data: [isochroneResult.origin_xy],
+            data: isochroneOriginData,
             coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
             coordinateOrigin: origin,
             getPosition: (d) => [d.x, d.y, 12],
@@ -425,9 +591,10 @@ export function MapCanvas() {
       }
 
       if (layers.roads && binaryPathData) {
-        deckLayers.push(
+        // Stable `id: "city-roads"` preserves GPU path tessellation across 15-min congestion scrubs!
+        beforeTrips.push(
           new PathLayer({
-            id: `city-roads-${colorMode}-${colorMode === "congestion" ? currentTimeBin : 0}`,
+            id: "city-roads",
             data: binaryPathData,
             coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
             coordinateOrigin: origin,
@@ -437,36 +604,19 @@ export function MapCanvas() {
             capRounded: false,
             jointRounded: false,
             opacity: layers.xray ? 0.5 : 0.88,
+            updateTriggers: {
+              getColor: [colorMode, effectiveTimeBin, binaryPathData],
+              getWidth: [colorMode, effectiveTimeBin, binaryPathData],
+            },
           }),
         );
       }
 
-      if (layers.agents && binaryTripsData) {
-        deckLayers.push(
-          new TripsLayer({
-            id: "sim-agent-trips",
-            data: binaryTripsData as never,
-            coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
-            coordinateOrigin: origin,
-            currentTime: simTimeSec,
-            trailLength: 160,
-            widthUnits: "meters",
-            getWidth: 4.5,
-            widthMinPixels: 2,
-            widthMaxPixels: 6,
-            capRounded: true,
-            jointRounded: true,
-            fadeTrail: true,
-            opacity: 0.95,
-          }),
-        );
-      }
-
-      if (layers.desireLines && simResult && simResult.patterns.top_desire_lines.length > 0) {
-        deckLayers.push(
+      if (layers.desireLines && desireLinesTop80.length > 0) {
+        afterTrips.push(
           new ArcLayer<DesireLine>({
             id: "demand-desire-lines",
-            data: simResult.patterns.top_desire_lines.slice(0, 80),
+            data: desireLinesTop80,
             coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
             coordinateOrigin: origin,
             getSourcePosition: (d) => [d.from_xy.x, d.from_xy.y, 12],
@@ -481,13 +631,10 @@ export function MapCanvas() {
       }
 
       if (layers.transit && transitSnapshot) {
-        const surfaceLines = transitSnapshot.lines.filter((l) => l.mode !== "Metro");
-        const metroLines = transitSnapshot.lines.filter((l) => l.mode === "Metro");
-
         if (surfaceLines.length > 0) {
-          deckLayers.push(
+          afterTrips.push(
             new PathLayer<TransitLineDto>({
-              id: `transit-surface-lines-${selectedLineId ?? "none"}`,
+              id: "transit-surface-lines",
               data: surfaceLines,
               coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
               coordinateOrigin: origin,
@@ -526,6 +673,10 @@ export function MapCanvas() {
               widthMaxPixels: 14,
               capRounded: true,
               jointRounded: true,
+              updateTriggers: {
+                getColor: [selectedLineId],
+                getWidth: [selectedLineId],
+              },
             }),
           );
         }
@@ -534,9 +685,9 @@ export function MapCanvas() {
           // X-Ray 3D lift: place surface reference at z=100m so underground depths render cleanly
           // above MapLibre's terrain clipping plane at z = 100 - depth_m!
           const xrayLift = layers.xray ? 100 : 0;
-          deckLayers.push(
+          afterTrips.push(
             new PathLayer<TransitLineDto>({
-              id: `transit-metro-lines-${layers.xray ? "xray" : "flat"}-${selectedLineId ?? "none"}`,
+              id: "transit-metro-lines",
               data: metroLines,
               coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
               coordinateOrigin: origin,
@@ -580,34 +731,36 @@ export function MapCanvas() {
               widthMaxPixels: 16,
               capRounded: true,
               jointRounded: true,
+              updateTriggers: {
+                getPath: [layers.xray],
+                getColor: [selectedLineId],
+                getWidth: [selectedLineId],
+              },
             }),
           );
 
           // In X-Ray mode, draw glowing vertical elevator/escalator shafts from street level down to deep metro platforms
-          if (layers.xray) {
-            const metroStops = transitSnapshot.stops.filter((s) => s.mode === "Metro");
-            if (metroStops.length > 0) {
-              deckLayers.push(
-                new LineLayer<TransitStopDto>({
-                  id: "transit-metro-xray-shafts",
-                  data: metroStops,
-                  coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
-                  coordinateOrigin: origin,
-                  getSourcePosition: (d) => [d.x, d.y, xrayLift],
-                  getTargetPosition: (d) => [d.x, d.y, Math.max(4, xrayLift - d.depth_m)],
-                  getColor: [167, 139, 250, 235],
-                  getWidth: 4,
-                  widthUnits: "pixels",
-                }),
-              );
-            }
+          if (layers.xray && metroStops.length > 0) {
+            afterTrips.push(
+              new LineLayer<TransitStopDto>({
+                id: "transit-metro-xray-shafts",
+                data: metroStops,
+                coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+                coordinateOrigin: origin,
+                getSourcePosition: (d) => [d.x, d.y, xrayLift],
+                getTargetPosition: (d) => [d.x, d.y, Math.max(4, xrayLift - d.depth_m)],
+                getColor: [167, 139, 250, 235],
+                getWidth: 4,
+                widthUnits: "pixels",
+              }),
+            );
           }
         }
 
         if (transitSnapshot.stops.length > 0) {
-          deckLayers.push(
+          afterTrips.push(
             new ScatterplotLayer<TransitStopDto>({
-              id: `transit-stops-${layers.xray ? "xray" : "flat"}`,
+              id: "transit-stops",
               data: transitSnapshot.stops,
               coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
               coordinateOrigin: origin,
@@ -645,12 +798,15 @@ export function MapCanvas() {
                       : [56, 189, 248, 255],
               lineWidthMinPixels: 2,
               stroked: true,
+              updateTriggers: {
+                getPosition: [layers.xray],
+              },
             }),
           );
         }
 
         if (transitSnapshot.depots.length > 0) {
-          deckLayers.push(
+          afterTrips.push(
             new ScatterplotLayer<DepotDto>({
               id: "transit-depots",
               data: transitSnapshot.depots,
@@ -685,7 +841,7 @@ export function MapCanvas() {
       }
 
       if (layers.gateways && activeCity.gateways.length > 0) {
-        deckLayers.push(
+        afterTrips.push(
           new ScatterplotLayer({
             id: "city-gateways",
             data: activeCity.gateways,
@@ -704,39 +860,30 @@ export function MapCanvas() {
       }
     }
 
-    const boxToDraw = draftBbox ?? selectedBbox;
-    if (boxToDraw) {
-      const ring: [number, number][] = [
-        [boxToDraw.min_lon, boxToDraw.min_lat],
-        [boxToDraw.max_lon, boxToDraw.min_lat],
-        [boxToDraw.max_lon, boxToDraw.max_lat],
-        [boxToDraw.min_lon, boxToDraw.max_lat],
-        [boxToDraw.min_lon, boxToDraw.min_lat],
-      ];
-      deckLayers.push(
+    if (bboxRingData) {
+      afterTrips.push(
         new PolygonLayer({
           id: "selection-bbox",
-          data: [{ polygon: ring }],
+          data: bboxRingData,
           getPolygon: (d) => d.polygon,
           getFillColor: draftBbox ? [56, 189, 248, 45] : [56, 189, 248, 18],
           getLineColor: [56, 189, 248, 235],
           lineWidthMinPixels: 2,
           stroked: true,
           filled: true,
+          updateTriggers: {
+            getFillColor: [Boolean(draftBbox)],
+          },
         }),
       );
     }
 
     if (draftWaypoints.length > 0) {
-      const previewPath =
-        cursorLonLat && editorTool.startsWith("draw_")
-          ? [...draftWaypoints, cursorLonLat]
-          : draftWaypoints;
-      if (previewPath.length >= 2) {
-        deckLayers.push(
+      if (draftPathData) {
+        afterTrips.push(
           new PathLayer({
             id: "transit-draft-path",
-            data: [{ path: previewPath }],
+            data: draftPathData,
             getPath: (d) => d.path,
             getColor: [56, 189, 248, 235],
             getWidth: 5,
@@ -746,7 +893,7 @@ export function MapCanvas() {
           }),
         );
       }
-      deckLayers.push(
+      afterTrips.push(
         new ScatterplotLayer({
           id: "transit-draft-points",
           data: draftWaypoints,
@@ -761,29 +908,36 @@ export function MapCanvas() {
       );
     }
 
-    overlay.setProps({ layers: deckLayers });
+    baseLayersBeforeTripsRef.current = beforeTrips;
+    baseLayersAfterTripsRef.current = afterTrips;
+    pushDeckLayers(liveTimeRef.current);
   }, [
     activeCity,
+    activeCityOrigin,
     binaryPathData,
     binaryTripsData,
     simResult,
-    simTimeSec,
-    currentTimeBin,
+    desireLinesTop80,
+    surfaceLines,
+    metroLines,
+    metroStops,
+    isochroneOriginData,
+    bboxRingData,
+    draftPathData,
+    effectiveTimeBin,
     h3Metric,
     h3MaxVal,
     maxDesireTrips,
     colorMode,
     layers,
-    selectedBbox,
     draftBbox,
     transitSnapshot,
     selectedLineId,
     isochroneResult,
     draftWaypoints,
-    cursorLonLat,
-    editorTool,
     selectLineForProfile,
     setHoveredEntity,
+    pushDeckLayers,
   ]);
 
   return <div ref={containerRef} className="w-full h-full" />;

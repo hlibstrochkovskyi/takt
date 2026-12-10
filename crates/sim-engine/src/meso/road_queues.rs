@@ -40,19 +40,46 @@ pub struct QueueRunResult {
     pub sampled_trajectories: Vec<SampledTrajectory>,
 }
 
+/// Cache-compact queued vehicle storing absolute `path_idx` & `path_end` directly so the
+/// hot 1-second tick loop never dereferences `batch.path_offsets`!
 #[derive(Debug, Clone, Copy)]
 struct QueuedVehicle {
     car_idx: u32,
-    path_pos: u32,
+    path_idx: u32,
+    path_end: u32,
     enter_t: u32,
     earliest_exit_t: u32,
     blocked_since_t: u32,
 }
 
-/// Runs a 24-hour (`0..86400` 1-second integer ticks) sparse active-edge spatial FIFO queue
-/// simulation with physical upstream spillback, exact fractional discharge budgeting,
-/// dedicated BRT/Tram lane car-capacity reduction, bounded anti-gridlock recovery,
-/// and midnight censored congestion accounting.
+/// 1024-slot L1-cache-resident ring timing wheel for exact event-driven edge scheduling.
+const WHEEL_SIZE: usize = 1024;
+const WHEEL_MASK: usize = WHEEL_SIZE - 1;
+
+#[inline]
+fn schedule_edge(
+    e: usize,
+    raw_wake_t: u32,
+    now: u32,
+    scheduled_t: &mut [u32],
+    wheel: &mut [Vec<u32>],
+) {
+    let wake_t = raw_wake_t.max(now + 1).min(now + (WHEEL_SIZE as u32 - 1));
+    if wake_t < SECONDS_PER_DAY && wake_t < scheduled_t[e] {
+        scheduled_t[e] = wake_t;
+        wheel[(wake_t as usize) & WHEEL_MASK].push(e as u32);
+    }
+}
+
+/// Runs a 24-hour (`0..86400` 1-second integer ticks) event-driven spatial FIFO queue
+/// simulation using a 1024-slot L1-resident ring timing wheel:
+/// - **Zero idle-edge polling**: edges sleep until their exact next free-flow exit, discharge
+///   budget completion, downstream space release (`blocked_on`), or stuck-release deadline!
+/// - **Per-first-edge event-woken deferred origin queues** (zero polling of full links!)
+/// - **Flat `q_len` mirror**: downstream storage-capacity checks never dereference `VecDeque`!
+/// - **Exact once-per-second fractional discharge credit** (never double-credits reactivation)
+/// - **Dedicated BRT/Tram lane car-capacity reduction**, bounded anti-gridlock recovery,
+///   and midnight censored congestion accounting.
 pub fn run_spatial_fifo_queues(
     graph: &RoadGraph,
     free_flow_s: &[f32],
@@ -66,15 +93,18 @@ pub fn run_spatial_fifo_queues(
     let num_cars = batch.trip_indices.len();
     let scale = (agent_scale.max(1)) as f32;
 
-    // Precompute edge storage capacity (vehicles) and exact outflow rate (sim-vehicles / second)
+    // Precompute edge storage capacity, outflow rate (sim-veh/s), free-flow ticks, and stuck timeout
     let mut storage_cap = vec![1u32; num_edges];
     let mut flow_cap_vps = vec![0.0f32; num_edges];
     let mut ff_ticks = vec![1u32; num_edges];
+    let mut eff_stuck_s = vec![stuck_time_s; num_edges];
 
     for e in 0..num_edges {
         let raw_lanes = graph.edge_lanes[e].max(1);
-        let has_dedicated = dedicated_lane_mask.and_then(|m| m.get(e)).copied().unwrap_or(false);
-        // Dedicated BRT or Tram lane physically claims 1 car lane from multi-lane streets
+        let has_dedicated = dedicated_lane_mask
+            .and_then(|m| m.get(e))
+            .copied()
+            .unwrap_or(false);
         let eff_lanes = if has_dedicated && raw_lanes >= 2 {
             raw_lanes - 1
         } else {
@@ -85,9 +115,11 @@ pub fn run_spatial_fifo_queues(
         let cap_veh = ((graph.edge_length_m[e] * (eff_lanes as f32)) / (7.5 * scale)).ceil();
         storage_cap[e] = (cap_veh as u32).max(1);
 
-        let vps = (graph.edge_outflow_capacity_vps(EdgeId::new(e as u32)) * lane_ratio) / scale;
-        flow_cap_vps[e] = vps.max(1e-4);
+        let vps = ((graph.edge_outflow_capacity_vps(EdgeId::new(e as u32)) * lane_ratio) / scale)
+            .max(1e-4);
+        flow_cap_vps[e] = vps;
         ff_ticks[e] = (free_flow_s[e].round() as u32).max(1);
+        eff_stuck_s[e] = stuck_time_s.max(((2.0 / vps).ceil() as u32).min(180));
     }
 
     // Bucket car departures by exact second `0..86400` (counting sort = O(N))
@@ -109,33 +141,25 @@ pub fn run_spatial_fifo_queues(
     }
 
     let mut queues: Vec<VecDeque<QueuedVehicle>> = vec![VecDeque::new(); num_edges];
+    let mut q_len = vec![0u32; num_edges];
     let mut flow_budget = vec![1.0f32; num_edges];
-    let mut last_active_t = vec![0u32; num_edges];
-    let mut in_active = vec![false; num_edges];
-    let mut active_edges: Vec<usize> = Vec::with_capacity(4096);
-    let mut next_active: Vec<usize> = Vec::with_capacity(4096);
-    let mut newly_activated: Vec<usize> = Vec::with_capacity(1024);
+    // Last tick `t` on which edge `e` received its 1-second `+cap` discharge credit (`u32::MAX` = idle since t=0)
+    let mut last_credited_t = vec![u32::MAX; num_edges];
 
-    // Helper: reactivate an idle edge lazily crediting elapsed time so lone cars NEVER wait
-    // a fake headway on empty streets, while closely-spaced platoons strictly obey 1/cap!
-    let activate_edge = |e: usize,
-                         t: u32,
-                         in_active: &mut [bool],
-                         flow_budget: &mut [f32],
-                         last_active_t: &[u32],
-                         flow_cap_vps: &[f32],
-                         target_list: &mut Vec<usize>| {
-        if !in_active[e] {
-            let elapsed = t.saturating_sub(last_active_t[e]) as f32;
-            flow_budget[e] = (flow_budget[e] + elapsed * flow_cap_vps[e]).min(1.0);
-            in_active[e] = true;
-            target_list.push(e);
-        }
-    };
+    // 1024-slot ring timing wheel + exact next-scheduled tick per edge (`u32::MAX` = unscheduled)
+    let mut wheel: Vec<Vec<u32>> = vec![Vec::new(); WHEEL_SIZE];
+    let mut scheduled_t = vec![u32::MAX; num_edges];
+    let mut due_edges: Vec<u32> = Vec::with_capacity(1024);
 
-    // Off-network origin holding queue: vehicles wait outside the road network until
-    // their first edge has physical storage capacity (never bypasses spillback!).
-    let mut deferred_entry: VecDeque<u32> = VecDeque::new();
+    // Per-edge list of upstream edges currently stalled waiting for space on `next_e`
+    let mut blocked_on: Vec<Vec<u32>> = vec![Vec::new(); num_edges];
+    let mut blocked_target = vec![u32::MAX; num_edges];
+
+    // Per-first-edge off-network origin holding queues: woken ONLY when `queues[e]` pops a car!
+    let mut deferred_by_edge: Vec<VecDeque<u32>> = vec![VecDeque::new(); num_edges];
+    let mut deferred_total = 0u32;
+    let mut wake_deferred: Vec<usize> = Vec::with_capacity(1024);
+    let mut in_wake_deferred = vec![false; num_edges];
 
     let mut arrival_s = vec![u32::MAX; num_cars];
     let mut completed_count = 0u32;
@@ -163,178 +187,175 @@ pub fn run_spatial_fifo_queues(
         }
     }
 
+    let path_offsets = &batch.path_offsets;
+    let path_edges = &batch.path_edges;
+    let edge_len_m = &graph.edge_length_m;
+
     for t in 0..SECONDS_PER_DAY {
-        // 1. Admit deferred origin vehicles strictly when their first link has free storage
-        let mut remaining_deferred = deferred_entry.len();
-        while remaining_deferred > 0 {
-            remaining_deferred -= 1;
-            let ci = deferred_entry.pop_front().unwrap();
-            let p0 = batch.path_offsets[ci as usize] as usize;
-            let p1 = batch.path_offsets[ci as usize + 1] as usize;
-            if p0 == p1 {
-                arrival_s[ci as usize] = t;
-                completed_count += 1;
-                continue;
+        // 1. Drain ONLY deferred origin queues whose first edge freed space on the previous tick!
+        if !wake_deferred.is_empty() {
+            if wake_deferred.len() > 1 {
+                wake_deferred.sort_unstable();
             }
-            let first_e = batch.path_edges[p0].as_usize();
-            if (queues[first_e].len() as u32) < storage_cap[first_e] {
-                queues[first_e].push_back(QueuedVehicle {
-                    car_idx: ci,
-                    path_pos: 0,
-                    enter_t: t,
-                    earliest_exit_t: t + ff_ticks[first_e],
-                    blocked_since_t: u32::MAX,
-                });
-                activate_edge(
-                    first_e,
-                    t,
-                    &mut in_active,
-                    &mut flow_budget,
-                    &last_active_t,
-                    &flow_cap_vps,
-                    &mut active_edges,
-                );
-            } else {
-                deferred_entry.push_back(ci);
+            for &e in &wake_deferred {
+                in_wake_deferred[e] = false;
+                let cap_s = storage_cap[e];
+                let q = &mut queues[e];
+                let def_q = &mut deferred_by_edge[e];
+                let ff = ff_ticks[e];
+                let was_empty = q_len[e] == 0;
+                let mut admitted = false;
+                while q_len[e] < cap_s {
+                    let Some(ci) = def_q.pop_front() else {
+                        break;
+                    };
+                    deferred_total -= 1;
+                    let p0 = path_offsets[ci as usize];
+                    let p1 = path_offsets[ci as usize + 1];
+                    q.push_back(QueuedVehicle {
+                        car_idx: ci,
+                        path_idx: p0,
+                        path_end: p1,
+                        enter_t: t,
+                        earliest_exit_t: t + ff,
+                        blocked_since_t: u32::MAX,
+                    });
+                    q_len[e] += 1;
+                    admitted = true;
+                }
+                if was_empty && admitted {
+                    schedule_edge(e, t + ff, t, &mut scheduled_t, &mut wheel);
+                }
             }
+            wake_deferred.clear();
         }
 
         // 2. Inject new departures scheduled for second `t`
         let d0 = dep_counts[t as usize] as usize;
         let d1 = dep_counts[t as usize + 1] as usize;
         for &ci in &dep_order[d0..d1] {
-            let p0 = batch.path_offsets[ci as usize] as usize;
-            let p1 = batch.path_offsets[ci as usize + 1] as usize;
+            let p0 = path_offsets[ci as usize];
+            let p1 = path_offsets[ci as usize + 1];
             if p0 == p1 {
                 arrival_s[ci as usize] = t;
                 completed_count += 1;
                 continue;
             }
-            let first_e = batch.path_edges[p0].as_usize();
-            if (queues[first_e].len() as u32) < storage_cap[first_e] {
+            let first_e = path_edges[p0 as usize].as_usize();
+            if deferred_by_edge[first_e].is_empty() && q_len[first_e] < storage_cap[first_e] {
+                let was_empty = q_len[first_e] == 0;
+                let exit_t = t + ff_ticks[first_e];
                 queues[first_e].push_back(QueuedVehicle {
                     car_idx: ci,
-                    path_pos: 0,
+                    path_idx: p0,
+                    path_end: p1,
                     enter_t: t,
-                    earliest_exit_t: t + ff_ticks[first_e],
+                    earliest_exit_t: exit_t,
                     blocked_since_t: u32::MAX,
                 });
-                activate_edge(
-                    first_e,
-                    t,
-                    &mut in_active,
-                    &mut flow_budget,
-                    &last_active_t,
-                    &flow_cap_vps,
-                    &mut active_edges,
-                );
+                q_len[first_e] += 1;
+                if was_empty {
+                    schedule_edge(first_e, exit_t, t, &mut scheduled_t, &mut wheel);
+                }
             } else {
-                deferred_entry.push_back(ci);
+                deferred_by_edge[first_e].push_back(ci);
+                deferred_total += 1;
             }
         }
 
-        if active_edges.is_empty() {
+        // 3. Pop ONLY edges whose scheduled wake-up tick is `t` from the ring timing wheel!
+        let slot = (t as usize) & WHEEL_MASK;
+        if wheel[slot].is_empty() {
             continue;
         }
-
-        // 3. Step ONLY active edges with deterministic per-tick rotation so lower-ID approaches
-        // never permanently starve higher-ID approaches at merges!
-        active_edges.sort_unstable();
-        let active_len = active_edges.len();
-        let rot = (t as usize) % active_len;
-        next_active.clear();
-        newly_activated.clear();
-
-        for step_idx in 0..active_len {
-            let e = active_edges[(rot + step_idx) % active_len];
-            if queues[e].is_empty() {
-                in_active[e] = false;
-                last_active_t[e] = t;
-                continue;
+        due_edges.clear();
+        for e_raw in wheel[slot].drain(..) {
+            let e = e_raw as usize;
+            if scheduled_t[e] == t {
+                scheduled_t[e] = u32::MAX;
+                if q_len[e] > 0 {
+                    due_edges.push(e_raw);
+                }
             }
+        }
+        if due_edges.is_empty() {
+            continue;
+        }
+        if due_edges.len() > 1 {
+            due_edges.sort_unstable();
+        }
 
-            // Retain exact fractional credit across ticks; cap idle banking cleanly at 1.0 + cap
-            let cap = flow_cap_vps[e];
-            flow_budget[e] = (flow_budget[e] + cap).min(1.0 + cap);
-            let mut stuck_released_this_tick = false;
+        // Deterministic dual-slice rotation over ONLY the edges due at second `t`
+        let due_len = due_edges.len();
+        let rot = (t as usize) % due_len;
 
-            while flow_budget[e] >= 1.0 {
-                let Some(&front) = queues[e].front() else {
-                    break;
-                };
-                if t < front.earliest_exit_t {
-                    flow_budget[e] = flow_budget[e].min(1.0);
-                    break;
+        for half in 0..2 {
+            let slice = if half == 0 {
+                &due_edges[rot..]
+            } else {
+                &due_edges[..rot]
+            };
+
+            for &e_raw in slice {
+                let e = e_raw as usize;
+                if q_len[e] == 0 {
+                    continue;
                 }
 
-                let ci = front.car_idx as usize;
-                let p0 = batch.path_offsets[ci] as usize;
-                let p1 = batch.path_offsets[ci + 1] as usize;
-                let next_pos = (front.path_pos as usize) + 1;
+                // Catch up idle discharge budget strictly prior to tick `t` (never double-credits `t`!)
+                let cap = flow_cap_vps[e];
+                let prev = last_credited_t[e];
+                if prev == u32::MAX {
+                    flow_budget[e] = 1.0;
+                } else {
+                    let idle = t.saturating_sub(prev).saturating_sub(1);
+                    if idle > 0 {
+                        flow_budget[e] = (flow_budget[e] + (idle as f32) * cap).min(1.0);
+                    }
+                }
+                last_credited_t[e] = t;
 
-                if p0 + next_pos >= p1 {
-                    let veh = queues[e].pop_front().unwrap();
-                    flow_budget[e] -= 1.0;
+                let front_peek = *queues[e].front().unwrap();
+                if t < front_peek.earliest_exit_t {
+                    flow_budget[e] = (flow_budget[e] + cap).min(1.0);
+                    schedule_edge(e, front_peek.earliest_exit_t, t, &mut scheduled_t, &mut wheel);
+                    continue;
+                }
 
-                    let bin = ((veh.enter_t / BIN_SECONDS) as usize).min(NUM_TIME_BINS - 1);
-                    let tt = t.saturating_sub(veh.enter_t).max(1) as f32;
-                    let flat = e * NUM_TIME_BINS + bin;
-                    edge_bin_tt_sum[flat] += tt;
-                    edge_bin_count[flat] += 1;
-                    total_vkt_m += graph.edge_length_m[e] as f64;
+                flow_budget[e] = (flow_budget[e] + cap).min(1.0 + cap);
+                let mut stuck_released_this_tick = false;
+                let mut popped_any = false;
+                let mut blocked_next: Option<(usize, u32)> = None;
 
-                    if capture_visual {
-                        let slot = visual_slot[ci];
-                        if slot != u32::MAX {
-                            sampled_trajectories[slot as usize].edges.push((
-                                EdgeId::new(e as u32),
-                                veh.enter_t as f32,
-                                t as f32,
-                            ));
-                        }
+                while flow_budget[e] >= 1.0 {
+                    let Some(&front) = queues[e].front() else {
+                        break;
+                    };
+                    if t < front.earliest_exit_t {
+                        flow_budget[e] = flow_budget[e].min(1.0);
+                        break;
                     }
 
-                    arrival_s[ci] = t;
-                    completed_count += 1;
-                } else {
-                    let next_e = batch.path_edges[p0 + next_pos].as_usize();
-                    let has_space = (queues[next_e].len() as u32) < storage_cap[next_e];
-                    // Scale effective stuck timeout cleanly with downstream headway at high agent_scale
-                    let eff_stuck_s = stuck_time_s
-                        .max(((2.0 / flow_cap_vps[next_e]).ceil() as u32).min(180));
-                    let is_stuck = if has_space || stuck_released_this_tick {
-                        false
-                    } else {
-                        let blocked_since = if front.blocked_since_t == u32::MAX {
-                            if let Some(f_mut) = queues[e].front_mut() {
-                                f_mut.blocked_since_t = t;
-                            }
-                            t
-                        } else {
-                            front.blocked_since_t
-                        };
-                        t.saturating_sub(blocked_since) >= eff_stuck_s
-                    };
+                    let ci = front.car_idx as usize;
+                    let next_idx = front.path_idx + 1;
 
-                    if has_space || is_stuck {
+                    if next_idx >= front.path_end {
                         let veh = queues[e].pop_front().unwrap();
+                        q_len[e] -= 1;
+                        popped_any = true;
                         flow_budget[e] -= 1.0;
-                        if is_stuck {
-                            gridlock_releases += 1;
-                            stuck_released_this_tick = true;
-                        }
 
                         let bin = ((veh.enter_t / BIN_SECONDS) as usize).min(NUM_TIME_BINS - 1);
                         let tt = t.saturating_sub(veh.enter_t).max(1) as f32;
                         let flat = e * NUM_TIME_BINS + bin;
                         edge_bin_tt_sum[flat] += tt;
                         edge_bin_count[flat] += 1;
-                        total_vkt_m += graph.edge_length_m[e] as f64;
+                        total_vkt_m += edge_len_m[e] as f64;
 
                         if capture_visual {
-                            let slot = visual_slot[ci];
-                            if slot != u32::MAX {
-                                sampled_trajectories[slot as usize].edges.push((
+                            let vslot = visual_slot[ci];
+                            if vslot != u32::MAX {
+                                sampled_trajectories[vslot as usize].edges.push((
                                     EdgeId::new(e as u32),
                                     veh.enter_t as f32,
                                     t as f32,
@@ -342,39 +363,127 @@ pub fn run_spatial_fifo_queues(
                             }
                         }
 
-                        queues[next_e].push_back(QueuedVehicle {
-                            car_idx: veh.car_idx,
-                            path_pos: next_pos as u32,
-                            enter_t: t,
-                            earliest_exit_t: t + ff_ticks[next_e],
-                            blocked_since_t: u32::MAX,
-                        });
-                        activate_edge(
-                            next_e,
-                            t,
-                            &mut in_active,
-                            &mut flow_budget,
-                            &last_active_t,
-                            &flow_cap_vps,
-                            &mut newly_activated,
-                        );
+                        arrival_s[ci] = t;
+                        completed_count += 1;
                     } else {
-                        flow_budget[e] = flow_budget[e].min(1.0);
-                        break;
+                        let next_e = path_edges[next_idx as usize].as_usize();
+                        let has_space = q_len[next_e] < storage_cap[next_e];
+                        let mut blocked_since_val = front.blocked_since_t;
+                        let is_stuck = if has_space {
+                            false
+                        } else {
+                            if blocked_since_val == u32::MAX {
+                                blocked_since_val = t;
+                                if let Some(f_mut) = queues[e].front_mut() {
+                                    f_mut.blocked_since_t = t;
+                                }
+                            }
+                            !stuck_released_this_tick
+                                && t.saturating_sub(blocked_since_val) >= eff_stuck_s[next_e]
+                        };
+
+                        if has_space || is_stuck {
+                            let veh = queues[e].pop_front().unwrap();
+                            q_len[e] -= 1;
+                            popped_any = true;
+                            flow_budget[e] -= 1.0;
+                            if is_stuck {
+                                gridlock_releases += 1;
+                                stuck_released_this_tick = true;
+                            }
+
+                            let bin = ((veh.enter_t / BIN_SECONDS) as usize).min(NUM_TIME_BINS - 1);
+                            let tt = t.saturating_sub(veh.enter_t).max(1) as f32;
+                            let flat = e * NUM_TIME_BINS + bin;
+                            edge_bin_tt_sum[flat] += tt;
+                            edge_bin_count[flat] += 1;
+                            total_vkt_m += edge_len_m[e] as f64;
+
+                            if capture_visual {
+                                let vslot = visual_slot[ci];
+                                if vslot != u32::MAX {
+                                    sampled_trajectories[vslot as usize].edges.push((
+                                        EdgeId::new(e as u32),
+                                        veh.enter_t as f32,
+                                        t as f32,
+                                    ));
+                                }
+                            }
+
+                            let next_was_empty = q_len[next_e] == 0;
+                            let next_exit_t = t + ff_ticks[next_e];
+                            queues[next_e].push_back(QueuedVehicle {
+                                car_idx: veh.car_idx,
+                                path_idx: next_idx,
+                                path_end: veh.path_end,
+                                enter_t: t,
+                                earliest_exit_t: next_exit_t,
+                                blocked_since_t: u32::MAX,
+                            });
+                            q_len[next_e] += 1;
+                            if next_was_empty {
+                                schedule_edge(
+                                    next_e,
+                                    next_exit_t,
+                                    t,
+                                    &mut scheduled_t,
+                                    &mut wheel,
+                                );
+                            }
+                        } else {
+                            flow_budget[e] = flow_budget[e].min(1.0);
+                            blocked_next = Some((next_e, blocked_since_val));
+                            break;
+                        }
                     }
                 }
-            }
 
-            if !queues[e].is_empty() {
-                next_active.push(e);
-            } else {
-                in_active[e] = false;
-                last_active_t[e] = t;
+                // If `e` popped any vehicle, wake both deferred origins AND upstream blocked links!
+                if popped_any {
+                    blocked_target[e] = u32::MAX;
+                    if q_len[e] < storage_cap[e] {
+                        if !deferred_by_edge[e].is_empty() && !in_wake_deferred[e] {
+                            in_wake_deferred[e] = true;
+                            wake_deferred.push(e);
+                        }
+                        if !blocked_on[e].is_empty() {
+                            for u_raw in blocked_on[e].drain(..) {
+                                let u = u_raw as usize;
+                                if blocked_target[u] == e as u32 {
+                                    blocked_target[u] = u32::MAX;
+                                    if q_len[u] > 0 {
+                                        schedule_edge(u, t + 1, t, &mut scheduled_t, &mut wheel);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Schedule edge `e`'s exact next wakeup tick (zero idle-tick polling!)
+                if q_len[e] > 0 {
+                    let front = *queues[e].front().unwrap();
+                    if t < front.earliest_exit_t {
+                        schedule_edge(e, front.earliest_exit_t, t, &mut scheduled_t, &mut wheel);
+                    } else if flow_budget[e] < 1.0 {
+                        let needed = (1.0 - flow_budget[e]).max(0.0);
+                        let dt = ((needed / cap).floor() as u32).max(1);
+                        schedule_edge(e, t + dt, t, &mut scheduled_t, &mut wheel);
+                    } else if let Some((next_e, blocked_since)) = blocked_next {
+                        if blocked_target[e] != next_e as u32 {
+                            blocked_target[e] = next_e as u32;
+                            blocked_on[next_e].push(e as u32);
+                        }
+                        let stuck_wake = blocked_since.saturating_add(eff_stuck_s[next_e]);
+                        schedule_edge(e, stuck_wake.max(t + 1), t, &mut scheduled_t, &mut wheel);
+                    } else {
+                        schedule_edge(e, t + 1, t, &mut scheduled_t, &mut wheel);
+                    }
+                } else {
+                    blocked_target[e] = u32::MAX;
+                }
             }
         }
-
-        next_active.extend_from_slice(&newly_activated);
-        std::mem::swap(&mut active_edges, &mut next_active);
     }
 
     // Record midnight-censored observations for vehicles still stuck in queues at 24:00 so
@@ -393,7 +502,7 @@ pub fn run_spatial_fifo_queues(
         }
     }
 
-    let active_at_midnight = in_queues + (deferred_entry.len() as u32);
+    let active_at_midnight = in_queues + deferred_total;
     if completed_count + active_at_midnight != num_cars as u32 {
         return Err(SimError::Invariant(format!(
             "mass conservation failed: completed ({completed_count}) + en_route ({active_at_midnight}) != total ({num_cars})"

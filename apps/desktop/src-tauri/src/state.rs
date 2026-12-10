@@ -28,14 +28,25 @@ pub struct ParetoArchive {
     pub alternatives: Vec<ParetoAlternative>,
 }
 
+/// Atomic paired simulation snapshot so `world`, `demand`, and `sim` can NEVER
+/// be observed mismatched across city switches or concurrent simulation runs.
+#[allow(dead_code)]
+pub struct SimSnapshot {
+    pub run_id: u64,
+    pub city_revision: u64,
+    pub network_revision: u64,
+    pub world: Arc<CityWorld>,
+    pub demand: Arc<DemandModel>,
+    pub sim: Arc<SimOutput>,
+}
+
 /// Shared lock-free-friendly application state.
 /// Readers immediately clone `Arc<...>` snapshots and drop the read guard so heavy
 /// background tasks never block interactive map queries.
 pub struct AppState {
     pub store: CityStore,
     pub active_world: RwLock<Option<Arc<CityWorld>>>,
-    pub active_demand: RwLock<Option<Arc<DemandModel>>>,
-    pub active_sim: RwLock<Option<Arc<SimOutput>>>,
+    pub active_sim_snapshot: RwLock<Option<Arc<SimSnapshot>>>,
     pub active_transit: RwLock<TransitNetwork>,
     pub active_pareto: RwLock<ParetoArchive>,
     pub active_policy: RwLock<Option<Arc<MlpPolicy>>>,
@@ -45,6 +56,7 @@ pub struct AppState {
     pub opt_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub city_revision: Arc<AtomicU64>,
     pub network_revision: Arc<AtomicU64>,
+    pub active_sim_run_id: Arc<AtomicU64>,
     pub active_opt_run_id: Arc<AtomicU64>,
 }
 
@@ -63,8 +75,7 @@ impl AppState {
         Ok(Self {
             store,
             active_world: RwLock::new(None),
-            active_demand: RwLock::new(None),
-            active_sim: RwLock::new(None),
+            active_sim_snapshot: RwLock::new(None),
             active_transit: RwLock::new(TransitNetwork::default()),
             active_pareto: RwLock::new(ParetoArchive::default()),
             active_policy: RwLock::new(None),
@@ -74,6 +85,7 @@ impl AppState {
             opt_cancel: Mutex::new(None),
             city_revision: Arc::new(AtomicU64::new(0)),
             network_revision: Arc::new(AtomicU64::new(0)),
+            active_sim_run_id: Arc::new(AtomicU64::new(0)),
             active_opt_run_id: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -87,6 +99,14 @@ impl AppState {
 
     pub fn bump_network_revision(&self) -> u64 {
         self.network_revision.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn next_sim_run_id(&self) -> u64 {
+        self.active_sim_run_id.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn current_sim_run_id(&self) -> u64 {
+        self.active_sim_run_id.load(Ordering::SeqCst)
     }
 
     pub fn next_opt_run_id(&self) -> u64 {
@@ -104,18 +124,19 @@ impl AppState {
             .and_then(|guard| guard.as_ref().map(Arc::clone))
     }
 
-    pub fn current_demand(&self) -> Option<Arc<DemandModel>> {
-        self.active_demand
+    pub fn current_sim_snapshot(&self) -> Option<Arc<SimSnapshot>> {
+        self.active_sim_snapshot
             .read()
             .ok()
             .and_then(|guard| guard.as_ref().map(Arc::clone))
     }
 
+    pub fn current_demand(&self) -> Option<Arc<DemandModel>> {
+        self.current_sim_snapshot().map(|s| Arc::clone(&s.demand))
+    }
+
     pub fn current_sim(&self) -> Option<Arc<SimOutput>> {
-        self.active_sim
-            .read()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(Arc::clone))
+        self.current_sim_snapshot().map(|s| Arc::clone(&s.sim))
     }
 
     pub fn current_transit(&self) -> TransitNetwork {
@@ -138,15 +159,14 @@ impl AppState {
         self.cancel_opt();
         self.city_revision.fetch_add(1, Ordering::SeqCst);
         self.network_revision.fetch_add(1, Ordering::SeqCst);
+        self.active_sim_run_id.fetch_add(1, Ordering::SeqCst);
+        self.active_opt_run_id.fetch_add(1, Ordering::SeqCst);
 
         if let Ok(mut guard) = self.active_world.write() {
             *guard = Some(world);
         }
         // Clear stale demand/sim/transit/optimizer/baseline snapshots when switching cities
-        if let Ok(mut g) = self.active_demand.write() {
-            *g = None;
-        }
-        if let Ok(mut g) = self.active_sim.write() {
+        if let Ok(mut g) = self.active_sim_snapshot.write() {
             *g = None;
         }
         if let Ok(mut g) = self.active_transit.write() {
@@ -160,12 +180,9 @@ impl AppState {
         }
     }
 
-    pub fn set_simulation(&self, demand: Arc<DemandModel>, sim: Arc<SimOutput>) {
-        if let Ok(mut g) = self.active_demand.write() {
-            *g = Some(demand);
-        }
-        if let Ok(mut g) = self.active_sim.write() {
-            *g = Some(sim);
+    pub fn set_sim_snapshot(&self, snapshot: SimSnapshot) {
+        if let Ok(mut g) = self.active_sim_snapshot.write() {
+            *g = Some(Arc::new(snapshot));
         }
     }
 

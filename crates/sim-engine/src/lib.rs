@@ -347,4 +347,49 @@ mod tests {
         assert!(!j_gen.legs.is_empty());
         assert!(j_clk.total_clock_s <= j_gen.total_clock_s + 1e-3);
     }
+
+    #[test]
+    fn regression_fast_eval_car_relief_never_below_free_flow_and_overlay_matches() {
+        use core_types::MetersXY;
+        use transit_model::{LockState, TransitMode, TransitNetwork};
+
+        let city = build_grid_city(8, 500.0);
+        let demand = generate_demand(
+            &city,
+            &DemandConfig {
+                population: 8_000,
+                agent_scale: 4,
+                seed: 99,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ctx = FastEvalContext::build(&city, &demand, SimConfig::default(), None);
+        let base_eval = ctx.evaluate(&city, &TransitNetwork::default());
+        assert!(base_eval.avg_travel_time_min > 0.0);
+
+        let mut net = TransitNetwork::default();
+        net.add_line_from_waypoints(
+            &city,
+            "M1 Express".into(),
+            TransitMode::Metro,
+            &[
+                MetersXY::new(-1500.0, 0.0),
+                MetersXY::new(0.0, 0.0),
+                MetersXY::new(1500.0, 0.0),
+            ],
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        );
+        let with_metro = ctx.evaluate(&city, &net);
+        assert!(with_metro.transit_share_pct > 0.0);
+        // Average travel time must remain physically finite and positive even under strong transit relief
+        assert!(with_metro.avg_travel_time_min.is_finite());
+        assert!(with_metro.avg_travel_time_min > 1.0);
+        // Car VKT must drop when transit attracts riders
+        assert!(with_metro.car_vkt_km < base_eval.car_vkt_km);
+    }
 }

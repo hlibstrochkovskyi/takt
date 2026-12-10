@@ -50,6 +50,30 @@ clap = { version = "4.5", features = ["derive"] }
 tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "sync"] }
 dirs = "5.0"
 
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.core-types]
+opt-level = 2
+
+[profile.dev.package.demand-gen]
+opt-level = 2
+
+[profile.dev.package.sim-engine]
+opt-level = 2
+
+[profile.dev.package.transit-model]
+opt-level = 2
+
+[profile.dev.package.econ-model]
+opt-level = 2
+
+[profile.dev.package.transit-opt]
+opt-level = 2
+
+[profile.dev.package.city-ingest]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "thin"

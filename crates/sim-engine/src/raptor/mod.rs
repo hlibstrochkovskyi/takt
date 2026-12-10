@@ -123,6 +123,18 @@ impl RaptorNetwork {
         net: &TransitNetwork,
         period_road_tt: &[Vec<f32>],
     ) -> Self {
+        Self::build_with_overlay(world, net, period_road_tt, None, [0.0; NUM_ROUTING_PERIODS])
+    }
+
+    /// Zero-clone variant that applies a sparse per-edge dedicated-lane car-penalty overlay directly
+    /// without cloning `period_road_tt`.
+    pub fn build_with_overlay(
+        world: &CityWorld,
+        net: &TransitNetwork,
+        period_road_tt: &[Vec<f32>],
+        edge_ded_penalty_s: Option<&[f32]>,
+        period_ded_scale: [f32; NUM_ROUTING_PERIODS],
+    ) -> Self {
         let num_stops = net.stops.len();
         let num_edges = world.graph.num_edges();
         let stop_xy: Vec<MetersXY> = net.stops.iter().map(|s| s.xy).collect();
@@ -190,11 +202,17 @@ impl RaptorNetwork {
                                 let cur = if edge_has_dedicated_sep {
                                     ff
                                 } else {
-                                    period_road_tt
+                                    let base_tt = period_road_tt
                                         .get(p)
                                         .and_then(|v| v.get(ei))
                                         .copied()
-                                        .unwrap_or(ff)
+                                        .unwrap_or(ff);
+                                    let extra = edge_ded_penalty_s
+                                        .and_then(|ov| ov.get(ei))
+                                        .copied()
+                                        .unwrap_or(0.0)
+                                        * period_ded_scale[p];
+                                    base_tt + extra
                                 };
                                 ff_sum += ff;
                                 cur_sum += cur;

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Arc;
 use transit_model::TransitNetwork;
 
 const FAST_PERIOD_REP_SECS: [u32; NUM_ROUTING_PERIODS] = [
@@ -79,9 +80,11 @@ struct OdEntry {
     represented_trips: f32,
     /// Baseline car travel time in this period (using measured Meso period times if supplied).
     car_period_s: Option<f32>,
+    /// Strict free-flow car travel time lower bound (BPR congestion relief NEVER undercuts free flow!).
+    car_free_flow_s: Option<f32>,
     car_dist_m: f32,
-    /// Directed road edges on the baseline car route (used to apply link-level dedicated-lane capacity loss!).
-    car_edges: Vec<EdgeId>,
+    /// Shared immutable directed road edges on the baseline car route (zero-copy across periods!).
+    car_edges: Arc<[EdgeId]>,
     walk_time_s: Option<f32>,
 }
 
@@ -369,6 +372,25 @@ impl FastEvalContext {
             }
         }
 
+        let empty_car_edges: Arc<[EdgeId]> = Arc::from([]);
+        let pair_paths_arc: BTreeMap<(u16, u16), (Arc<[EdgeId]>, f32, f32)> = pair_paths
+            .into_iter()
+            .filter_map(|(k, v)| {
+                v.map(|(edges, dist_m)| {
+                    let ff_s = if edges.is_empty() {
+                        65.0
+                    } else {
+                        edges
+                            .iter()
+                            .map(|e| free_flow_s[e.as_usize()])
+                            .sum::<f32>()
+                            .max(30.0)
+                    };
+                    (k, (Arc::<[EdgeId]>::from(edges), dist_m, ff_s))
+                })
+            })
+            .collect();
+
         // Build `(oz, period)` buckets using period-specific road times (measured Meso OR BPR baseline!)
         let mut grouped: BTreeMap<(u16, usize), Vec<OdEntry>> = BTreeMap::new();
         for ((oz, dz, p), reps) in od_counts {
@@ -383,26 +405,28 @@ impl FastEvalContext {
                 None
             };
 
-            let (car_period_s, car_dist_m, car_edges) = match pair_paths.get(&(oz, dz)) {
-                Some(Some((edges, dist_m))) => {
-                    let t_s = if edges.is_empty() {
-                        65.0
-                    } else {
-                        edges
-                            .iter()
-                            .map(|e| baseline_period_tt[p][e.as_usize()])
-                            .sum::<f32>()
-                            .max(30.0)
-                    };
-                    (Some(t_s), *dist_m, edges.clone())
-                }
-                _ => (None, straight * 1.25, Vec::new()),
-            };
+            let (car_period_s, car_free_flow_s, car_dist_m, car_edges) =
+                match pair_paths_arc.get(&(oz, dz)) {
+                    Some((edges, dist_m, ff_s)) => {
+                        let t_s = if edges.is_empty() {
+                            65.0
+                        } else {
+                            edges
+                                .iter()
+                                .map(|e| baseline_period_tt[p][e.as_usize()])
+                                .sum::<f32>()
+                                .max(*ff_s)
+                        };
+                        (Some(t_s), Some(*ff_s), *dist_m, Arc::clone(edges))
+                    }
+                    None => (None, None, straight * 1.25, Arc::clone(&empty_car_edges)),
+                };
 
             grouped.entry((oz, p)).or_default().push(OdEntry {
                 dest_xy: d_xy,
                 represented_trips: reps,
                 car_period_s,
+                car_free_flow_s,
                 car_dist_m,
                 car_edges,
                 walk_time_s,
@@ -477,19 +501,22 @@ impl FastEvalContext {
             }
         }
 
-        // Build period-adjusted road travel times (incorporating dedicated-lane squeeze on mixed buses too!)
-        let mut adj_period_tt = self.baseline_period_tt.clone();
-        if has_dedicated_lanes {
-            for p in 0..NUM_ROUTING_PERIODS {
-                let p_mult = (PERIOD_ROAD_CONG_MULT[p] - 1.0).max(0.15);
-                for ei in 0..num_edges {
-                    adj_period_tt[p][ei] += edge_ded_car_penalty_s[ei] * p_mult;
-                }
-            }
-        }
+        // Zero-clone RAPTOR build: pass dedicated-lane overlay directly without cloning `baseline_period_tt`!
+        let period_ded_scale: [f32; NUM_ROUTING_PERIODS] =
+            std::array::from_fn(|p| (PERIOD_ROAD_CONG_MULT[p] - 1.0).max(0.15));
 
         let mut rnet_opt = if has_transit {
-            Some(RaptorNetwork::build(world, transit, &adj_period_tt))
+            Some(RaptorNetwork::build_with_overlay(
+                world,
+                transit,
+                &self.baseline_period_tt,
+                if has_dedicated_lanes {
+                    Some(&edge_ded_car_penalty_s)
+                } else {
+                    None
+                },
+                period_ded_scale,
+            ))
         } else {
             None
         };
@@ -501,6 +528,32 @@ impl FastEvalContext {
             .map(|(i, l)| (l.id.0, i))
             .collect();
 
+        // Precompute per-bucket dedicated-lane car penalties ONCE instead of repeating across both passes!
+        let bucket_ded_penalties: Vec<Vec<f32>> = if has_dedicated_lanes {
+            let ded_pen_ref = &edge_ded_car_penalty_s;
+            self.buckets
+                .par_iter()
+                .map(|b| {
+                    let ded_p_scale = period_ded_scale[b.period];
+                    b.entries
+                        .iter()
+                        .map(|e| {
+                            if e.car_period_s.is_none() || e.car_edges.is_empty() {
+                                return 0.0;
+                            }
+                            let mut extra = 0.0f32;
+                            for &eid in e.car_edges.iter() {
+                                extra += ded_pen_ref[eid.as_usize()];
+                            }
+                            extra * ded_p_scale
+                        })
+                        .collect()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let passes = if has_transit { 2usize } else { 1usize };
         let mut period_car_relief = [1.0f32; NUM_ROUTING_PERIODS];
         let mut final_metrics = FastEvalMetrics::default();
@@ -508,16 +561,18 @@ impl FastEvalContext {
         for pass in 0..passes {
             let is_last_pass = pass + 1 == passes;
             let rnet_ref = rnet_opt.as_ref();
-            let ded_pen_ref = &edge_ded_car_penalty_s;
+            let ded_buckets_ref = &bucket_ded_penalties;
 
             let bucket_outputs: Vec<_> = self
                 .buckets
                 .par_iter()
-                .map(|b| {
+                .enumerate()
+                .map(|(bi, b)| {
                     let rap_res = rnet_ref
                         .map(|rn| rn.query_one_to_all(b.origin_xy, FAST_PERIOD_REP_SECS[b.period]));
                     let p_relief = period_car_relief[b.period];
-                    let ded_p_scale = (PERIOD_ROAD_CONG_MULT[b.period] - 1.0).max(0.15);
+                    let bpr_delay_scale = (p_relief.powi(4)).clamp(0.15, 2.2);
+                    let ded_slice = ded_buckets_ref.get(bi).map(|v| v.as_slice());
 
                     let mut b_car = 0.0f64;
                     let mut b_walk = 0.0f64;
@@ -528,19 +583,19 @@ impl FastEvalContext {
                     let mut time_samples: Vec<(f32, f64)> = Vec::new();
                     let mut leg_flows: Vec<(u32, u16, u16, f32)> = Vec::new();
 
-                    for e in &b.entries {
-                        // Compute period car time including link-level dedicated-lane squeeze & BPR relief
-                        let car_s = e.car_period_s.map(|base_s| {
-                            let mut extra_ded = 0.0f32;
-                            if has_dedicated_lanes {
-                                for &eid in &e.car_edges {
-                                    extra_ded += ded_pen_ref[eid.as_usize()];
-                                }
+                    for (ei_od, e) in b.entries.iter().enumerate() {
+                        // Apply BPR congestion relief STRICTLY to the congestion delay above free-flow
+                        // (cars can NEVER travel faster than free-flow speed!)
+                        let car_s = match (e.car_period_s, e.car_free_flow_s) {
+                            (Some(base_s), Some(ff_s)) => {
+                                let extra_ded = ded_slice.map(|s| s[ei_od]).unwrap_or(0.0);
+                                let squeezed = base_s + extra_ded;
+                                let cong_delay = (squeezed - ff_s).max(0.0);
+                                Some(ff_s + cong_delay * bpr_delay_scale)
                             }
-                            let squeezed = base_s + extra_ded * ded_p_scale;
-                            // BPR 4th-power congestion relief scale around baseline
-                            squeezed * (0.75 + 0.25 * p_relief.powi(4)).clamp(0.75, 1.35)
-                        });
+                            (Some(base_s), None) => Some(base_s),
+                            _ => None,
+                        };
                         let car_gen = car_s.map(|s| car_generalized_cost_min(s, &self.sim_config));
                         let walk_gen = e
                             .walk_time_s

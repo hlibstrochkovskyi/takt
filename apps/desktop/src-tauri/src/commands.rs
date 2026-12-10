@@ -1,5 +1,5 @@
 use crate::binary::encode_roads_binary;
-use crate::state::{AppState, PinnedScenario};
+use crate::state::{AppState, PinnedScenario, SimSnapshot};
 use city_ingest::{ingest_from_overpass, ingest_from_pbf, IngestOptions, IngestProgress};
 use city_store::CachedCitySummary;
 use core_types::{BBox, CityMeta, CityWorld, LonLat, StageTiming};
@@ -274,11 +274,13 @@ pub async fn load_demo_city(state: State<'_, AppState>) -> Result<LoadedCityPayl
 }
 
 #[tauri::command]
-pub fn get_roads_bin(state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
+pub async fn get_roads_bin(state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
     let world = state
         .current_world()
         .ok_or_else(|| "no active city loaded".to_string())?;
-    let bytes = encode_roads_binary(&world);
+    let bytes = tokio::task::spawn_blocking(move || encode_roads_binary(&world))
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -311,28 +313,42 @@ pub async fn run_simulation(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SimulationPayload, String> {
+    let (city_rev, net_rev) = state.current_revisions();
+    let run_id = state.next_sim_run_id();
     let world = state
         .current_world()
         .ok_or_else(|| "no active city loaded".to_string())?;
     let cancel = state.start_sim_cancel();
 
     let app_for_progress = app.clone();
+    let run_id_ref = Arc::clone(&state.active_sim_run_id);
+    let city_rev_ref = Arc::clone(&state.city_revision);
     let progress = Arc::new(move |p: SimProgress| {
-        let _ = app_for_progress.emit("sim:progress", p);
+        if run_id_ref.load(std::sync::atomic::Ordering::Relaxed) == run_id
+            && city_rev_ref.load(std::sync::atomic::Ordering::Relaxed) == city_rev
+        {
+            let _ = app_for_progress.emit("sim:progress", p);
+        }
     });
 
     let world_bg = Arc::clone(&world);
     let transit_snap = state.current_transit();
+    let run_id_init = Arc::clone(&state.active_sim_run_id);
+    let city_rev_init = Arc::clone(&state.city_revision);
     let (demand, sim) = tokio::task::spawn_blocking(move || {
-        let _ = app.emit(
-            "sim:progress",
-            SimProgress {
-                iteration: 0,
-                total_iterations: req.equilibrium_iters,
-                fraction: 0.02,
-                message: "Synthesizing population & H3 gravity OD matrix".into(),
-            },
-        );
+        if run_id_init.load(std::sync::atomic::Ordering::Relaxed) == run_id
+            && city_rev_init.load(std::sync::atomic::Ordering::Relaxed) == city_rev
+        {
+            let _ = app.emit(
+                "sim:progress",
+                SimProgress {
+                    iteration: 0,
+                    total_iterations: req.equilibrium_iters,
+                    fraction: 0.02,
+                    message: "Synthesizing population & H3 gravity OD matrix".into(),
+                },
+            );
+        }
         let d_cfg = DemandConfig {
             population: req.population,
             agent_scale: 0,
@@ -368,6 +384,18 @@ pub async fn run_simulation(
     .await
     .map_err(|e| e.to_string())??;
 
+    // Guard against stale runs: discard if user switched cities, edited transit, or launched a newer sim!
+    let (cur_city_rev, cur_net_rev) = state.current_revisions();
+    if cur_city_rev != city_rev
+        || cur_net_rev != net_rev
+        || state.current_sim_run_id() != run_id
+    {
+        return Err(
+            "Simulation result discarded because the city or transit network changed during the run."
+                .into(),
+        );
+    }
+
     let mut timings = demand.timings.clone();
     timings.extend(sim.timings.clone());
 
@@ -379,31 +407,41 @@ pub async fn run_simulation(
         sampled_visual_trips: sim.sampled_trajectories.len() + sim.transit_trajectories.len(),
     };
 
-    state.set_simulation(Arc::new(demand), Arc::new(sim));
+    state.set_sim_snapshot(SimSnapshot {
+        run_id,
+        city_revision: city_rev,
+        network_revision: net_rev,
+        world,
+        demand: Arc::new(demand),
+        sim: Arc::new(sim),
+    });
     Ok(payload)
 }
 
 #[tauri::command]
-pub fn get_edge_loads_bin(state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
-    let world = state
-        .current_world()
-        .ok_or_else(|| "no active city loaded".to_string())?;
-    let sim = state
-        .current_sim()
+pub async fn get_edge_loads_bin(
+    state: State<'_, AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    let snap = state
+        .current_sim_snapshot()
         .ok_or_else(|| "no simulation results available".to_string())?;
-    let bytes = encode_edge_loads_binary(&world, &sim);
+    let bytes = tokio::task::spawn_blocking(move || encode_edge_loads_binary(&snap.world, &snap.sim))
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
-pub fn get_trajectories_bin(state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
-    let world = state
-        .current_world()
-        .ok_or_else(|| "no active city loaded".to_string())?;
-    let sim = state
-        .current_sim()
+pub async fn get_trajectories_bin(
+    state: State<'_, AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    let snap = state
+        .current_sim_snapshot()
         .ok_or_else(|| "no simulation results available".to_string())?;
-    let bytes = encode_trajectories_binary(&world, &sim);
+    let bytes =
+        tokio::task::spawn_blocking(move || encode_trajectories_binary(&snap.world, &snap.sim))
+            .await
+            .map_err(|e| e.to_string())?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -691,10 +729,11 @@ pub fn get_transit_network(
 }
 
 #[tauri::command]
-pub fn add_transit_line(
+pub async fn add_transit_line(
     req: AddTransitLineRequest,
     state: State<'_, AppState>,
 ) -> Result<TransitNetworkSnapshotDto, String> {
+    let (city_rev, net_rev) = state.current_revisions();
     let world = state
         .current_world()
         .ok_or_else(|| "no active city loaded".to_string())?;
@@ -713,87 +752,113 @@ pub fn add_transit_line(
         LockState::Proposed
     };
 
-    let mut guard = state
-        .active_transit
-        .write()
-        .map_err(|_| "transit lock poisoned".to_string())?;
-    let next_id_num = guard
-        .lines
-        .iter()
-        .map(|l| l.id.0.saturating_add(1))
-        .max()
-        .unwrap_or(0);
-    let line_id = guard
-        .add_line_from_waypoints(
-            &world,
-            req.name,
-            req.mode,
-            &waypoints,
-            req.dedicated_lane,
-            req.tsp_enabled,
-            lock_state,
-            None,
-        )
-        .ok_or_else(|| "failed to build transit line".to_string())?;
+    // Perform heavy surface A* routing / 3D TBM metro profile solving OFF the main thread & OFF the write lock!
+    let mut candidate_net = state.current_transit();
+    let world_bg = Arc::clone(&world);
+    let (updated_net, snapshot) = tokio::task::spawn_blocking(move || {
+        let next_id_num = candidate_net
+            .lines
+            .iter()
+            .map(|l| l.id.0.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        let line_id = candidate_net
+            .add_line_from_waypoints(
+                &world_bg,
+                req.name,
+                req.mode,
+                &waypoints,
+                req.dedicated_lane,
+                req.tsp_enabled,
+                lock_state,
+                None,
+            )
+            .ok_or_else(|| "failed to build transit line".to_string())?;
 
-    if let Some(line) = guard.lines.last_mut() {
-        // Ensure unique monotonically increasing LineId even after deletions
-        line.id = core_types::LineId::new(next_id_num.max(line_id.0));
-        if let Some(hw) = req.peak_headway_s {
-            line.service.peak_headway_s = hw.clamp(90, 3600);
-            line.service.offpeak_headway_s = (line.service.peak_headway_s * 3 / 2).clamp(120, 3600);
+        if let Some(line) = candidate_net.lines.last_mut() {
+            // Ensure unique monotonically increasing LineId even after deletions
+            line.id = core_types::LineId::new(next_id_num.max(line_id.0));
+            if let Some(hw) = req.peak_headway_s {
+                line.service.peak_headway_s = hw.clamp(90, 3600);
+                line.service.offpeak_headway_s =
+                    (line.service.peak_headway_s * 3 / 2).clamp(120, 3600);
+            }
         }
+        let snap = build_transit_snapshot(&world_bg, &candidate_net);
+        Ok::<_, String>((candidate_net, snap))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let (cur_city_rev, cur_net_rev) = state.current_revisions();
+    if cur_city_rev != city_rev {
+        return Err("Active city changed while building transit line.".into());
+    }
+    if cur_net_rev != net_rev {
+        return Err("Transit network was modified concurrently; please retry.".into());
+    }
+    {
+        let mut guard = state
+            .active_transit
+            .write()
+            .map_err(|_| "transit lock poisoned".to_string())?;
+        *guard = updated_net;
     }
     state.bump_network_revision();
-    Ok(build_transit_snapshot(&world, &guard))
+    Ok(snapshot)
 }
 
 #[tauri::command]
-pub fn update_transit_line(
+pub async fn update_transit_line(
     req: UpdateTransitLineRequest,
     state: State<'_, AppState>,
 ) -> Result<TransitNetworkSnapshotDto, String> {
     let world = state
         .current_world()
         .ok_or_else(|| "no active city loaded".to_string())?;
-    let mut guard = state
-        .active_transit
-        .write()
-        .map_err(|_| "transit lock poisoned".to_string())?;
+    let updated_net = {
+        let mut guard = state
+            .active_transit
+            .write()
+            .map_err(|_| "transit lock poisoned".to_string())?;
 
-    let line = guard
-        .lines
-        .iter_mut()
-        .find(|l| l.id.0 == req.line_id)
-        .ok_or_else(|| format!("transit line #{} not found", req.line_id))?;
+        let line = guard
+            .lines
+            .iter_mut()
+            .find(|l| l.id.0 == req.line_id)
+            .ok_or_else(|| format!("transit line #{} not found", req.line_id))?;
 
-    if let Some(locked) = req.locked {
-        line.lock_state = if locked {
-            LockState::ManualLocked
-        } else {
-            LockState::Proposed
-        };
-    }
-    if let Some(ded) = req.dedicated_lane {
-        line.dedicated_lane = line.mode == TransitMode::Brt || ded;
-    }
-    if let Some(tsp) = req.tsp_enabled {
-        line.tsp_enabled = matches!(line.mode, TransitMode::Tram | TransitMode::Brt) && tsp;
-    }
-    if let Some(hw) = req.peak_headway_s {
-        line.service.peak_headway_s = hw.clamp(90, 3600);
-    }
-    if let Some(ohw) = req.offpeak_headway_s {
-        line.service.offpeak_headway_s = ohw.clamp(120, 3600);
-    }
-    if let Some(name) = req.name {
-        if !name.trim().is_empty() {
-            line.name = name.trim().to_string();
+        if let Some(locked) = req.locked {
+            line.lock_state = if locked {
+                LockState::ManualLocked
+            } else {
+                LockState::Proposed
+            };
         }
-    }
+        if let Some(ded) = req.dedicated_lane {
+            line.dedicated_lane = line.mode == TransitMode::Brt || ded;
+        }
+        if let Some(tsp) = req.tsp_enabled {
+            line.tsp_enabled = matches!(line.mode, TransitMode::Tram | TransitMode::Brt) && tsp;
+        }
+        if let Some(hw) = req.peak_headway_s {
+            line.service.peak_headway_s = hw.clamp(90, 3600);
+        }
+        if let Some(ohw) = req.offpeak_headway_s {
+            line.service.offpeak_headway_s = ohw.clamp(120, 3600);
+        }
+        if let Some(name) = req.name {
+            if !name.trim().is_empty() {
+                line.name = name.trim().to_string();
+            }
+        }
+        state.bump_network_revision();
+        guard.clone()
+    };
 
-    state.bump_network_revision();
-    Ok(build_transit_snapshot(&world, &guard))
+    tokio::task::spawn_blocking(move || build_transit_snapshot(&world, &updated_net))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -926,7 +991,7 @@ pub async fn import_gtfs_cmd(
 }
 
 #[tauri::command]
-pub fn get_line_vertical_profile(
+pub async fn get_line_vertical_profile(
     line_id: u16,
     state: State<'_, AppState>,
 ) -> Result<Option<LineProfileDto>, String> {
@@ -934,9 +999,17 @@ pub fn get_line_vertical_profile(
         .current_world()
         .ok_or_else(|| "no active city loaded".to_string())?;
     let net = state.current_transit();
-    let Some(line) = net.lines.iter().find(|l| l.id.0 == line_id) else {
-        return Ok(None);
-    };
+    tokio::task::spawn_blocking(move || build_line_vertical_profile(&world, &net, line_id))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn build_line_vertical_profile(
+    world: &CityWorld,
+    net: &TransitNetwork,
+    line_id: u16,
+) -> Option<LineProfileDto> {
+    let line = net.lines.iter().find(|l| l.id.0 == line_id)?;
 
     if let Some(ref prof) = line.metro_profile {
         let samples: Vec<ProfileSampleDto> = prof
@@ -978,7 +1051,7 @@ pub fn get_line_vertical_profile(
             })
             .collect();
 
-        return Ok(Some(LineProfileDto {
+        return Some(LineProfileDto {
             line_id: line.id.0,
             name: line.name.clone(),
             mode: line.mode,
@@ -990,7 +1063,7 @@ pub fn get_line_vertical_profile(
             deep_tbm_m: prof.deep_tbm_length_m,
             samples,
             stations,
-        }));
+        });
     }
 
     // Surface mode (Tram / BRT / Bus): build exact surface DEM longitudinal profile
@@ -1074,7 +1147,7 @@ pub fn get_line_vertical_profile(
         });
     }
 
-    Ok(Some(LineProfileDto {
+    Some(LineProfileDto {
         line_id: line.id.0,
         name: line.name.clone(),
         mode: line.mode,
@@ -1086,7 +1159,7 @@ pub fn get_line_vertical_profile(
         deep_tbm_m: 0.0,
         samples,
         stations,
-    }))
+    })
 }
 
 #[tauri::command]
@@ -1389,7 +1462,7 @@ pub async fn run_optimizer_cmd(
 }
 
 #[tauri::command]
-pub fn apply_pareto_solution(
+pub async fn apply_pareto_solution(
     solution_id: u32,
     state: State<'_, AppState>,
 ) -> Result<ApplyParetoPayloadDto, String> {
@@ -1398,35 +1471,60 @@ pub fn apply_pareto_solution(
         .ok_or_else(|| "no active city loaded".to_string())?;
     let (cur_city_rev, cur_net_rev) = state.current_revisions();
 
+    // Clone the chosen alternative under a brief read lock, then build the validation snapshot off-thread.
+    let (alt, opt_run_id) = {
+        let archive = state
+            .active_pareto
+            .read()
+            .map_err(|_| "pareto lock poisoned".to_string())?;
+        if archive.alternatives.is_empty() {
+            return Err("No Pareto optimization results available to apply.".into());
+        }
+        if archive.run_id != state.current_opt_run_id() {
+            return Err(
+                "Stale Pareto alternative rejected: a newer optimization run was started.".into(),
+            );
+        }
+        if archive.city_revision != cur_city_rev {
+            return Err("Stale Pareto alternative rejected: active city has changed.".into());
+        }
+        if archive.network_revision != cur_net_rev
+            && archive.last_applied_revision != Some(cur_net_rev)
+        {
+            return Err(
+                "Stale Pareto alternative rejected: transit lines or locks were edited after optimization. Please re-run Lock & Optimize."
+                    .into(),
+            );
+        }
+
+        let alt = archive
+            .alternatives
+            .iter()
+            .find(|a| a.id == solution_id)
+            .cloned()
+            .ok_or_else(|| format!("Pareto alternative #{solution_id} not found"))?;
+        (alt, archive.run_id)
+    };
+
+    let (alt, snapshot) = tokio::task::spawn_blocking(move || {
+        let snap = build_transit_snapshot(&world, &alt.network);
+        (alt, snap)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Re-validate revisions under write lock before committing
+    let (post_city_rev, post_net_rev) = state.current_revisions();
+    if post_city_rev != cur_city_rev
+        || post_net_rev != cur_net_rev
+        || state.current_opt_run_id() != opt_run_id
+    {
+        return Err("City or transit network changed while applying Pareto alternative.".into());
+    }
     let mut archive = state
         .active_pareto
         .write()
         .map_err(|_| "pareto lock poisoned".to_string())?;
-    if archive.alternatives.is_empty() {
-        return Err("No Pareto optimization results available to apply.".into());
-    }
-    if archive.run_id != state.current_opt_run_id() {
-        return Err("Stale Pareto alternative rejected: a newer optimization run was started.".into());
-    }
-    if archive.city_revision != cur_city_rev {
-        return Err("Stale Pareto alternative rejected: active city has changed.".into());
-    }
-    if archive.network_revision != cur_net_rev && archive.last_applied_revision != Some(cur_net_rev)
-    {
-        return Err(
-            "Stale Pareto alternative rejected: transit lines or locks were edited after optimization. Please re-run Lock & Optimize."
-                .into(),
-        );
-    }
-
-    let alt = archive
-        .alternatives
-        .iter()
-        .find(|a| a.id == solution_id)
-        .cloned()
-        .ok_or_else(|| format!("Pareto alternative #{solution_id} not found"))?;
-
-    let snapshot = build_transit_snapshot(&world, &alt.network);
     {
         let mut guard = state
             .active_transit
@@ -1489,14 +1587,11 @@ pub fn clear_scenario_baseline(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-pub fn get_scenario_diff(
+pub async fn get_scenario_diff(
     req: EconParamsRequest,
     state: State<'_, AppState>,
 ) -> Result<Option<ScenarioDiff>, String> {
-    let Some(world) = state.current_world() else {
-        return Ok(None);
-    };
-    let Some(sim) = state.current_sim() else {
+    let Some(snap) = state.current_sim_snapshot() else {
         return Ok(None);
     };
     let baseline = match state.baseline_scenario.read() {
@@ -1509,34 +1604,42 @@ pub fn get_scenario_diff(
 
     let net = state.current_transit();
     let cfg = req.to_econ_config();
-    let boardings: u32 = sim
-        .metrics
-        .line_ridership
-        .iter()
-        .map(|r| r.daily_boardings)
-        .sum::<u32>()
-        .max(sim.metrics.transit_trips);
-    let vkt_saved = (base.metrics.total_vkt_km - sim.metrics.total_vkt_km).max(0.0);
-    let cand_econ = evaluate_economics(&world, &net, &cfg, boardings, vkt_saved);
+    tokio::task::spawn_blocking(move || {
+        let boardings: u32 = snap
+            .sim
+            .metrics
+            .line_ridership
+            .iter()
+            .map(|r| r.daily_boardings)
+            .sum::<u32>()
+            .max(snap.sim.metrics.transit_trips);
+        let vkt_saved = (base.metrics.total_vkt_km - snap.sim.metrics.total_vkt_km).max(0.0);
+        let cand_econ = evaluate_economics(&snap.world, &net, &cfg, boardings, vkt_saved);
 
-    Ok(Some(ScenarioDiff {
-        baseline_name: base.name,
-        candidate_name: format!("Current ({} lines)", net.lines.len()),
-        delta_avg_travel_time_min: sim.metrics.avg_travel_time_min
-            - base.metrics.avg_travel_time_min,
-        delta_p90_travel_time_min: sim.metrics.p90_travel_time_min
-            - base.metrics.p90_travel_time_min,
-        delta_transit_share_pct: sim.metrics.transit_share_pct - base.metrics.transit_share_pct,
-        delta_car_share_pct: sim.metrics.car_share_pct - base.metrics.car_share_pct,
-        delta_car_vkt_km: sim.metrics.total_vkt_km - base.metrics.total_vkt_km,
-        delta_congestion_pct: (sim.metrics.congestion_index - base.metrics.congestion_index)
-            * 100.0,
-        delta_capex_m: cand_econ.capex_total_m - base.economics.capex_total_m,
-        delta_annual_opex_m: cand_econ.net_annual_subsidy_m - base.economics.net_annual_subsidy_m,
-        delta_npv_net_m: cand_econ.npv_net_cost_m - base.economics.npv_net_cost_m,
-        delta_annual_co2_saved_tons: cand_econ.annual_co2_saved_tons
-            - base.economics.annual_co2_saved_tons,
-    }))
+        Some(ScenarioDiff {
+            baseline_name: base.name,
+            candidate_name: format!("Current ({} lines)", net.lines.len()),
+            delta_avg_travel_time_min: snap.sim.metrics.avg_travel_time_min
+                - base.metrics.avg_travel_time_min,
+            delta_p90_travel_time_min: snap.sim.metrics.p90_travel_time_min
+                - base.metrics.p90_travel_time_min,
+            delta_transit_share_pct: snap.sim.metrics.transit_share_pct
+                - base.metrics.transit_share_pct,
+            delta_car_share_pct: snap.sim.metrics.car_share_pct - base.metrics.car_share_pct,
+            delta_car_vkt_km: snap.sim.metrics.total_vkt_km - base.metrics.total_vkt_km,
+            delta_congestion_pct: (snap.sim.metrics.congestion_index
+                - base.metrics.congestion_index)
+                * 100.0,
+            delta_capex_m: cand_econ.capex_total_m - base.economics.capex_total_m,
+            delta_annual_opex_m: cand_econ.net_annual_subsidy_m
+                - base.economics.net_annual_subsidy_m,
+            delta_npv_net_m: cand_econ.npv_net_cost_m - base.economics.npv_net_cost_m,
+            delta_annual_co2_saved_tons: cand_econ.annual_co2_saved_tons
+                - base.economics.annual_co2_saved_tons,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------

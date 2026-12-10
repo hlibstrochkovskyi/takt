@@ -342,16 +342,23 @@ impl MlpPolicy {
         self.validate()?;
         let mut rng = SplitMix64::new(seed ^ 0x524C_504F);
         let mut out: Vec<Vec<UnlockedLineSpec>> = Vec::with_capacity(num_rollouts * 2);
-        let mut seen: BTreeSet<Vec<(usize, u8, bool, u32)>> = BTreeSet::new();
+        let mut seen: BTreeSet<Vec<(usize, u8, bool, bool, u32)>> = BTreeSet::new();
         let max_steps = env.max_steps() as usize;
 
-        let signature = |g: &[UnlockedLineSpec]| -> Vec<(usize, u8, bool, u32)> {
-            let mut sig: Vec<(usize, u8, bool, u32)> = g
-                .iter()
-                .map(|l| (l.corridor_idx, l.mode as u8, l.dedicated_lane, l.peak_headway_s))
-                .collect();
-            sig.sort();
-            sig
+        // Preserve spec order & TSP flag because materialization order affects Metro crossing depth
+        // and depot residual capacity assignment!
+        let signature = |g: &[UnlockedLineSpec]| -> Vec<(usize, u8, bool, bool, u32)> {
+            g.iter()
+                .map(|l| {
+                    (
+                        l.corridor_idx,
+                        l.mode as u8,
+                        l.dedicated_lane,
+                        l.tsp_enabled,
+                        l.peak_headway_s,
+                    )
+                })
+                .collect()
         };
 
         let is_cancelled = || cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false);
