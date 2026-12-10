@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   Activity,
@@ -58,18 +58,30 @@ function HourlyTrafficChart({
   speeds: number[];
 }) {
   const maxDep = Math.max(1, ...departures);
-  const maxSpd = Math.max(10, ...speeds);
+  const activeSpeeds = speeds.filter((s, i) => s > 0 && (departures[i] ?? 0) > 0);
+  const maxSpd = Math.max(10, ...activeSpeeds);
   const w = 236;
   const h = 64;
   const barW = w / 24 - 1.5;
 
-  const speedPoints = speeds
-    .map((s, i) => {
+  // Build contiguous polyline segments ONLY across hours with actual traffic (never plot 0 km/h at night!)
+  const speedSegments: string[] = [];
+  let currentSeg: string[] = [];
+  for (let i = 0; i < speeds.length; i++) {
+    const s = speeds[i] ?? 0;
+    const dep = departures[i] ?? 0;
+    if (s > 0 && dep > 0) {
       const x = (i + 0.5) * (w / 24);
       const y = h - 4 - (s / maxSpd) * (h - 10);
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(" ");
+      currentSeg.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    } else if (currentSeg.length > 0) {
+      speedSegments.push(currentSeg.join(" "));
+      currentSeg = [];
+    }
+  }
+  if (currentSeg.length > 0) {
+    speedSegments.push(currentSeg.join(" "));
+  }
 
   return (
     <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/60 p-2">
@@ -92,12 +104,17 @@ function HourlyTrafficChart({
             />
           );
         })}
-        <polyline
-          fill="none"
-          stroke="#fbbf24"
-          strokeWidth={1.6}
-          points={speedPoints}
-        />
+        {speedSegments.map((pts, idx) => (
+          <polyline
+            key={idx}
+            fill="none"
+            stroke="#fbbf24"
+            strokeWidth={1.6}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            points={pts}
+          />
+        ))}
       </svg>
       <div className="flex justify-between font-mono text-[9px] text-zinc-500">
         <span>00h</span>
@@ -286,6 +303,11 @@ export function HudOverlay() {
   );
 
   const [ingestionExpanded, setIngestionExpanded] = useState(false);
+  useEffect(() => {
+    if (activeCity) {
+      setIngestionExpanded(false);
+    }
+  }, [activeCity?.meta.id]);
   const showIngestionBody = !activeCity || ingestionExpanded || isIngesting || selectionMode;
   const activeBoxForArea = draftBbox ?? selectedBbox;
   const selectedAreaKm2 = activeBoxForArea ? estimateBboxAreaKm2(activeBoxForArea) : 0;
@@ -411,13 +433,16 @@ export function HudOverlay() {
           {activeCity && (
             <>
               <button
-                onClick={() => setOptimizerOpen(!optimizerOpen)}
+                onClick={() => {
+                  setRightPanelOpen(true);
+                  setOptimizerOpen(!optimizerOpen);
+                }}
                 className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
                   optimizerOpen
-                    ? "bg-amber-400 text-zinc-950"
-                    : "bg-violet-600 text-white hover:bg-violet-500"
+                    ? "bg-violet-600 text-white ring-1 ring-violet-400/80"
+                    : "bg-zinc-800/90 text-violet-300 hover:bg-violet-600/30 hover:text-white"
                 }`}
-                title="Switch to Lock & Optimize Pareto studio"
+                title="Toggle Lock & Optimize Pareto studio"
               >
                 <Sparkles className="h-3.5 w-3.5" />
                 Optimize
@@ -574,7 +599,7 @@ export function HudOverlay() {
                         : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
                     }`}
                   >
-                    {m}
+                    {m === "Brt" ? "BRT" : m}
                   </button>
                 ))}
                 <button
@@ -932,7 +957,7 @@ export function HudOverlay() {
             </h2>
             {activeBoxForArea && (
               <span className="font-mono text-[11px] text-sky-300">
-                {selectedAreaKm2.toFixed(2)} km²
+                {selectedAreaKm2.toFixed(1)} km²
               </span>
             )}
           </button>
@@ -1113,7 +1138,7 @@ export function HudOverlay() {
             }`}
           >
             {activeCity && (
-              <div className="grid grid-cols-2 gap-1 rounded-lg bg-zinc-900 p-1 text-[11px]">
+              <div className="sticky top-0 z-10 -mx-3 -mt-3 mb-0.5 grid grid-cols-2 gap-1 border-b border-zinc-800/80 bg-zinc-950/95 p-2 text-[11px] backdrop-blur-md">
                 <button
                   onClick={() => setOptimizerOpen(false)}
                   className={`flex items-center justify-center gap-1 rounded-md py-1 font-medium transition-colors ${
@@ -1604,19 +1629,37 @@ export function HudOverlay() {
                 </>
               ) : (
                 <>
-                  <span className="text-zinc-500">Transit:</span>
+                  <span className="text-zinc-500">Roads:</span>
                   <span className="flex items-center gap-1">
-                    <span className="h-2 w-2 rounded-full bg-violet-500" /> Metro
+                    <span className="h-2 w-2 rounded-full bg-pink-400" /> Motorway
                   </span>
                   <span className="flex items-center gap-1">
-                    <span className="h-2 w-2 rounded-full bg-rose-500" /> Tram
+                    <span className="h-2 w-2 rounded-full bg-amber-400" /> Primary
                   </span>
                   <span className="flex items-center gap-1">
-                    <span className="h-2 w-2 rounded-full bg-amber-400" /> BRT
+                    <span className="h-2 w-2 rounded-full bg-sky-400" /> Secondary
                   </span>
                   <span className="flex items-center gap-1">
-                    <span className="h-2 w-2 rounded-full bg-sky-400" /> Bus
+                    <span className="h-2 w-2 rounded-full bg-zinc-500" /> Local
                   </span>
+                  {(transitSnapshot?.lines.length ?? 0) > 0 && (
+                    <>
+                      <span className="text-zinc-700">|</span>
+                      <span className="text-zinc-500">PT:</span>
+                      <span className="flex items-center gap-1">
+                        <span className="h-2 w-2 rounded-full bg-violet-500" /> Metro
+                      </span>
+                      <span className="flex items-center gap-1">
+                        <span className="h-2 w-2 rounded-full bg-rose-500" /> Tram
+                      </span>
+                      <span className="flex items-center gap-1">
+                        <span className="h-2 w-2 rounded-full bg-amber-400" /> BRT
+                      </span>
+                      <span className="flex items-center gap-1">
+                        <span className="h-2 w-2 rounded-full bg-sky-400" /> Bus
+                      </span>
+                    </>
+                  )}
                 </>
               )}
             </div>

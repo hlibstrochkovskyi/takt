@@ -149,18 +149,42 @@ pub fn select_pareto_alternatives(
         }
     }
 
-    // 2. Deduplicate near-identical points on the Pareto front, keeping the highest-scoring one!
-    non_dominated.sort_by(|&a, &b| pool[b].score.total_cmp(&pool[a].score));
+    // 2. Deduplicate near-identical points AND prune epsilon-dominated bloat (e.g. +$1B for +0.0% PT / 0.1m)!
+    // Sort by increasing NPV cost first so cheaper points protect against wasteful ultra-costly lookalikes.
+    non_dominated.sort_by(|&a, &b| {
+        pool[a]
+            .economics
+            .npv_net_cost_m
+            .total_cmp(&pool[b].economics.npv_net_cost_m)
+            .then_with(|| pool[b].score.total_cmp(&pool[a].score))
+    });
     let mut front_indices: Vec<usize> = Vec::new();
     for idx in non_dominated {
         let obj = pool[idx].pareto_objectives();
-        let dup = front_indices.iter().any(|&kept| {
+        let redundant = front_indices.iter().any(|&kept| {
             let o = pool[kept].pareto_objectives();
-            (o[0] - obj[0]).abs() < 1.5
+            let near_dup = (o[0] - obj[0]).abs() < 1.5
                 && (o[1] - obj[1]).abs() < 0.05
-                && (o[2] - obj[2]).abs() < 0.25
+                && (o[2] - obj[2]).abs() < 0.25;
+            if near_dup {
+                return true;
+            }
+            // Epsilon-dominance: if `idx` costs >15% (and >$15M) more than `kept`, it MUST deliver
+            // a material improvement in transit share, travel time, P90 equity, or CO2 savings.
+            let much_costlier = obj[0] > o[0] + (o[0].abs() * 0.15).max(15.0);
+            if much_costlier {
+                let pt_gain = (-obj[2]) - (-o[2]);
+                let time_gain = o[1] - obj[1];
+                let p90_gain = o[3] - obj[3];
+                let co2_gain_t = (-obj[4]) - (-o[4]);
+                return pt_gain < 0.4
+                    && time_gain < 0.20
+                    && p90_gain < 0.40
+                    && co2_gain_t < 500.0;
+            }
+            false
         });
-        if !dup {
+        if !redundant {
             front_indices.push(idx);
         }
     }
@@ -236,17 +260,25 @@ pub fn select_pareto_alternatives(
             .total_cmp(&pool[b].economics.npv_net_cost_m)
     });
 
-    let best_score_idx = final_indices
+    let best_transit_idx = final_indices
         .iter()
         .copied()
+        .filter(|&i| !pool[i].network.lines.is_empty())
         .max_by(|&a, &b| pool[a].score.total_cmp(&pool[b].score));
-    let max_ridership_idx = final_indices.iter().copied().max_by(|&a, &b| {
-        pool[a]
-            .fast_metrics
-            .transit_share_pct
-            .total_cmp(&pool[b].fast_metrics.transit_share_pct)
-    });
-    let min_cost_idx = final_indices.first().copied();
+    let max_ridership_idx = final_indices
+        .iter()
+        .copied()
+        .filter(|&i| !pool[i].network.lines.is_empty())
+        .max_by(|&a, &b| {
+            pool[a]
+                .fast_metrics
+                .transit_share_pct
+                .total_cmp(&pool[b].fast_metrics.transit_share_pct)
+        });
+    let min_transit_cost_idx = final_indices
+        .iter()
+        .copied()
+        .find(|&i| !pool[i].network.lines.is_empty());
 
     final_indices
         .into_iter()
@@ -283,11 +315,13 @@ pub fn select_pareto_alternatives(
                 "Baseline"
             };
 
-            let tier = if Some(idx) == best_score_idx {
+            let tier = if c.network.lines.is_empty() {
+                "Status Quo"
+            } else if Some(idx) == best_transit_idx {
                 "Recommended"
             } else if Some(idx) == max_ridership_idx {
                 "Max Ridership"
-            } else if Some(idx) == min_cost_idx {
+            } else if Some(idx) == min_transit_cost_idx {
                 "Low-Cost ROI"
             } else {
                 "Balanced"

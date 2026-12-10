@@ -106,6 +106,7 @@ export async function runSimulation(params: {
   externalCommuterShare: number;
   seed: number;
   maxVisualTrips: number;
+  transitFareUsd?: number;
 }): Promise<SimulationPayload> {
   return invoke<SimulationPayload>("run_simulation", {
     req: {
@@ -114,6 +115,7 @@ export async function runSimulation(params: {
       external_commuter_share: params.externalCommuterShare,
       seed: params.seed,
       max_visual_trips: params.maxVisualTrips,
+      transit_fare_usd: params.transitFareUsd ?? null,
     },
   });
 }

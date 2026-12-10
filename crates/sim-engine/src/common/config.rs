@@ -27,6 +27,21 @@ pub struct SimConfig {
     pub mnl_theta_per_min: f32,
     /// Value-of-time multiplier for walking discomfort relative to in-vehicle car time.
     pub walk_discomfort_mult: f32,
+    /// Effective per-trip transit fare in USD used identically by BOTH Meso and FastEval MNL choice.
+    #[serde(default = "default_transit_fare_usd")]
+    pub transit_fare_usd: f32,
+    /// Urban commuter Value of Time ($/hr) converting monetary transit fare into equivalent minutes
+    /// (reflects blended single-ticket & monthly-pass commuter perception).
+    #[serde(default = "default_value_of_time_usd_per_hr")]
+    pub value_of_time_usd_per_hr: f32,
+}
+
+fn default_transit_fare_usd() -> f32 {
+    1.75
+}
+
+fn default_value_of_time_usd_per_hr() -> f32 {
+    30.0
 }
 
 impl Default for SimConfig {
@@ -39,9 +54,11 @@ impl Default for SimConfig {
             walk_speed_mps: 1.28,
             max_walk_dist_m: 3200.0,
             car_parking_overhead_s: 240.0,
-            car_monetary_equiv_s: 420.0,
+            car_monetary_equiv_s: 630.0,
             mnl_theta_per_min: 0.18,
             walk_discomfort_mult: 1.35,
+            transit_fare_usd: default_transit_fare_usd(),
+            value_of_time_usd_per_hr: default_value_of_time_usd_per_hr(),
         }
     }
 }

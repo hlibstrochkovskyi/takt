@@ -232,7 +232,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   simIters: 5,
   simTimeSec: 8 * 3600, // Start timeline at 08:00 AM Peak
   isPlaying: false,
-  playbackSpeed: 180,
+  playbackSpeed: 120,
   h3Metric: "residents",
 
   editorTool: "inspect",
@@ -307,7 +307,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     xray: false,
     agents: true,
     h3Hexes: false,
-    desireLines: true,
+    desireLines: false,
     transit: true,
     isochrone: true,
   },
@@ -627,7 +627,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   run24hSimulation: async () => {
-    const { activeCity, simPopulation, simIters } = get();
+    const { activeCity, simPopulation, simIters, econParams } = get();
     if (!activeCity) {
       set({ error: "Load or ingest a city before running simulation." });
       return;
@@ -644,12 +644,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       },
     });
     try {
+      const transitFareUsd = econParams.include_farebox_revenue
+        ? econParams.fare_per_boarding_usd
+        : 0;
       const result = await api.runSimulation({
         population: simPopulation,
         equilibriumIters: simIters,
         externalCommuterShare: 0.14,
         seed: 42,
         maxVisualTrips: 24_000,
+        transitFareUsd,
       });
       const [edgeLoads, trajectories] = await Promise.all([
         api.getEdgeLoadsBinary(),
@@ -1013,6 +1017,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         isOptimizing: false,
         optProgress: null,
       });
+      // Immediately showcase the best non-empty Pareto network on the map so the user sees results right away!
+      const autoPick =
+        res.alternatives.find((a) => a.label.startsWith("Recommended") && a.line_count > 0) ??
+        res.alternatives.find((a) => a.line_count > 0) ??
+        res.alternatives[0];
+      if (autoPick) {
+        await get().applyParetoAlt(autoPick.id);
+      }
     } catch (err) {
       if (get().activeCity?.meta.id !== startCityId) {
         return;

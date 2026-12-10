@@ -55,6 +55,15 @@ pub fn walk_generalized_cost_min(walk_s: f32, cfg: &SimConfig) -> f32 {
     (walk_s * cfg.walk_discomfort_mult) / 60.0
 }
 
+/// Computes generalized cost in equivalent minutes for Transit travel (access + wait + ride + transfers + fare).
+/// Shared identically by BOTH full 24h Meso simulation and `FastEvalContext` so Optimizer & Verify always agree!
+#[inline]
+pub fn transit_generalized_cost_min(generalized_s: f32, cfg: &SimConfig) -> f32 {
+    let vot = cfg.value_of_time_usd_per_hr.max(5.0);
+    let fare_equiv_min = (cfg.transit_fare_usd.max(0.0) / vot) * 60.0;
+    generalized_s / 60.0 + fare_equiv_min
+}
+
 /// Binary/Multinomial Logit probability of choosing Walk over Car given generalized costs in minutes.
 #[inline]
 pub fn mnl_walk_probability(car_cost_min: f32, walk_cost_min: f32, theta: f32) -> f32 {

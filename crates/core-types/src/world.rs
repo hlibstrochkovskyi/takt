@@ -118,15 +118,21 @@ impl DemGrid {
         z0 + ty * (z1 - z0)
     }
 
-    /// Computes local terrain slope magnitude in percent via central differences.
+    /// Computes local terrain slope magnitude in percent via Horn's (1981) 3x3 smoothed
+    /// finite-difference kernel (standard GIS slope operator: exact on planes, suppresses single-pixel DEM noise).
     pub fn sample_slope_pct(&self, xy: MetersXY) -> f32 {
-        let h = self.cell_size_m.max(5.0);
-        let dz_dx = (self.sample(MetersXY::new(xy.x + h, xy.y))
-            - self.sample(MetersXY::new(xy.x - h, xy.y)))
-            / (2.0 * h);
-        let dz_dy = (self.sample(MetersXY::new(xy.x, xy.y + h))
-            - self.sample(MetersXY::new(xy.x, xy.y - h)))
-            / (2.0 * h);
+        let h = self.cell_size_m.max(25.0);
+        let z_nw = self.sample(MetersXY::new(xy.x - h, xy.y + h));
+        let z_n = self.sample(MetersXY::new(xy.x, xy.y + h));
+        let z_ne = self.sample(MetersXY::new(xy.x + h, xy.y + h));
+        let z_w = self.sample(MetersXY::new(xy.x - h, xy.y));
+        let z_e = self.sample(MetersXY::new(xy.x + h, xy.y));
+        let z_sw = self.sample(MetersXY::new(xy.x - h, xy.y - h));
+        let z_s = self.sample(MetersXY::new(xy.x, xy.y - h));
+        let z_se = self.sample(MetersXY::new(xy.x + h, xy.y - h));
+
+        let dz_dx = ((z_ne + 2.0 * z_e + z_se) - (z_nw + 2.0 * z_w + z_sw)) / (8.0 * h);
+        let dz_dy = ((z_nw + 2.0 * z_n + z_ne) - (z_sw + 2.0 * z_s + z_se)) / (8.0 * h);
         (dz_dx * dz_dx + dz_dy * dz_dy).sqrt() * 100.0
     }
 }

@@ -215,15 +215,15 @@ export function MapCanvas() {
         coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
         coordinateOrigin: origin,
         currentTime: timeSec,
-        trailLength: 160,
+        trailLength: 26,
         widthUnits: "meters",
-        getWidth: 4.5,
+        getWidth: 3.5,
         widthMinPixels: 2,
-        widthMaxPixels: 6,
+        widthMaxPixels: 5,
         capRounded: true,
         jointRounded: true,
         fadeTrail: true,
-        opacity: 0.95,
+        opacity: 0.92,
       });
       overlay.setProps({ layers: [...before, tripsLayer, ...after] });
     } else {

@@ -1,6 +1,6 @@
 use crate::common::{
-    car_generalized_cost_min, routing_period, walk_generalized_cost_min, LineRidershipSummary,
-    SimConfig, NUM_ROUTING_PERIODS,
+    car_generalized_cost_min, routing_period, transit_generalized_cost_min,
+    walk_generalized_cost_min, LineRidershipSummary, SimConfig, NUM_ROUTING_PERIODS,
 };
 use crate::raptor::{RaptorNetwork, TransitJourney};
 use core_types::{AccessMask, CityWorld, EdgeId, MetersXY, NodeId};
@@ -442,8 +442,11 @@ impl FastEvalContext {
             })
             .collect();
 
-        // Convert fare ($) into generalized minutes using standard $18/hr urban value of time (~3.33 min/$)
-        let transit_fare_equiv_min = ((fare_per_trip_usd.max(0.0) / 18.0) * 60.0) as f32;
+        // Sync fare into `SimConfig` so FastEval & Meso execute the EXACT SAME `transit_generalized_cost_min`!
+        let mut sim_config = sim_config;
+        sim_config.transit_fare_usd = fare_per_trip_usd.max(0.0) as f32;
+        let vot = sim_config.value_of_time_usd_per_hr.max(5.0);
+        let transit_fare_equiv_min = (sim_config.transit_fare_usd / vot) * 60.0;
 
         let mut ctx = Self {
             sim_config,
@@ -606,10 +609,10 @@ impl FastEvalContext {
                             (Some(rn), Some(res)) => rn.evaluate_destination(res, e.dest_xy),
                             _ => None,
                         };
-                        // Behavioral fare sensitivity: fare affects mode choice consistently with revenue!
+                        // Unified MNL transit generalized cost (100% identical to full 24h Meso simulation!)
                         let tr_gen = journey_opt
                             .as_ref()
-                            .map(|j| j.total_generalized_s / 60.0 + self.transit_fare_equiv_min);
+                            .map(|j| transit_generalized_cost_min(j.total_generalized_s, &self.sim_config));
 
                         let (pc, pw, pt) = mnl_probs_3mode(
                             car_gen,
@@ -629,9 +632,11 @@ impl FastEvalContext {
 
                         if let Some(cs) = car_s {
                             if n_car > 0.0 {
-                                b_time_sum_s += n_car * (cs as f64);
+                                // Apples-to-apples door-to-door car time (driving + parking/access overhead)
+                                let door_car_s = cs + self.sim_config.car_parking_overhead_s;
+                                b_time_sum_s += n_car * (door_car_s as f64);
                                 if is_last_pass {
-                                    time_samples.push((cs, n_car));
+                                    time_samples.push((door_car_s, n_car));
                                 }
                             }
                         }

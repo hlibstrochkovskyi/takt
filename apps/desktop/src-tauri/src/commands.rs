@@ -291,6 +291,8 @@ pub struct RunSimRequest {
     pub external_commuter_share: f32,
     pub seed: u64,
     pub max_visual_trips: usize,
+    #[serde(default)]
+    pub transit_fare_usd: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -359,12 +361,15 @@ pub async fn run_simulation(
         };
         let demand = generate_demand(&world_bg, &d_cfg).map_err(|e| e.to_string())?;
 
-        let s_cfg = SimConfig {
+        let mut s_cfg = SimConfig {
             equilibrium_iters: req.equilibrium_iters.clamp(1, 20),
             max_visual_trips: req.max_visual_trips.min(40_000),
             seed: req.seed,
             ..Default::default()
         };
+        if let Some(fare) = req.transit_fare_usd {
+            s_cfg.transit_fare_usd = fare.max(0.0);
+        }
         let transit_opt = if transit_snap.lines.is_empty() {
             None
         } else {

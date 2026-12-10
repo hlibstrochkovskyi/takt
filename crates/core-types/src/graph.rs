@@ -485,8 +485,9 @@ pub struct RawDirectedEdge {
 }
 
 /// Direction-independent smoothed maximum absolute segment grade in percent.
-/// Computes the max grade over >=10m windows scanning both forward and backward so
-/// opposite directions of the same physical street always agree.
+/// Computes the max grade over >=35m chords scanning both forward and backward so
+/// opposite directions of the same physical street always agree and 30m Terrarium DEM
+/// micro-jitter on short OSM intersections does not fabricate false 6–10% cliffs.
 fn compute_symmetric_max_grade(pts: &[MetersXY], elevs: &[f32], avg_grade: f32) -> f32 {
     let scan = |rev: bool| -> f32 {
         let mut best = avg_grade.abs();
@@ -498,15 +499,18 @@ fn compute_symmetric_max_grade(pts: &[MetersXY], elevs: &[f32], avg_grade: f32) 
             let prev = idx(k - 1);
             let curr = idx(k);
             accum_len += pts[prev].distance_to(pts[curr]);
-            if accum_len >= 10.0 || k == n - 1 {
-                if accum_len >= 1.0 {
-                    let g = ((elevs[curr] - seg_start_elev) / accum_len * 100.0).abs();
-                    if g > best {
-                        best = g;
-                    }
+            if accum_len >= 35.0 {
+                let g = ((elevs[curr] - seg_start_elev) / accum_len * 100.0).abs();
+                if g > best {
+                    best = g;
                 }
                 accum_len = 0.0;
                 seg_start_elev = elevs[curr];
+            } else if k == n - 1 && accum_len >= 18.0 {
+                let g = ((elevs[curr] - seg_start_elev) / accum_len.max(30.0) * 100.0).abs();
+                if g > best {
+                    best = g;
+                }
             }
         }
         best
@@ -609,7 +613,9 @@ pub fn build_csr_graph(
 
         let len = polyline_length(&pts).max(0.5);
         let dz = elevs[elevs.len() - 1] - elevs[0];
-        let avg_grade = ((dz / len) * 100.0).clamp(-35.0, 35.0);
+        // Attenuate sub-pixel (~30m) DEM building/DSM noise on short intersection segments (< 30m)
+        let eff_grade_span = if dz.abs() < 1.2 { len.max(30.0) } else { len.max(15.0) };
+        let avg_grade = ((dz / eff_grade_span) * 100.0).clamp(-35.0, 35.0);
         let max_grade = compute_symmetric_max_grade(&pts, &elevs, avg_grade).clamp(0.0, 35.0);
 
         if let Some(pid) = e.pair_id {

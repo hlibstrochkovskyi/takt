@@ -1,6 +1,7 @@
 use crate::common::{
-    car_generalized_cost_min, mnl_choose_3mode, routing_period, walk_generalized_cost_min,
-    LineRidershipSummary, SimConfig, SimMetrics, TravelMode, NUM_ROUTING_PERIODS, NUM_TIME_BINS,
+    car_generalized_cost_min, mnl_choose_3mode, routing_period, transit_generalized_cost_min,
+    walk_generalized_cost_min, LineRidershipSummary, SimConfig, SimMetrics, TravelMode,
+    NUM_ROUTING_PERIODS, NUM_TIME_BINS,
 };
 use crate::error::SimError;
 use crate::meso::road_queues::{
@@ -598,7 +599,7 @@ pub fn run_meso_simulation_with_transit(
                 let transit_cost = transit_opts_ref
                     .get(ti)
                     .and_then(|o| o.as_ref())
-                    .map(|j| j.total_generalized_s / 60.0);
+                    .map(|j| transit_generalized_cost_min(j.total_generalized_s, config));
 
                 let mut mode_rng = SplitMix64::derived(
                     config.seed,
@@ -1142,7 +1143,9 @@ pub fn run_meso_simulation_with_transit(
                         }
                         (d, f)
                     });
-                    all_times_s.push(realized_s);
+                    // Apples-to-apples door-to-door trip time (driving + parking/access overhead),
+                    // while `car_time_sum_s` and `hourly_time_s` track pure on-road driving speed.
+                    all_times_s.push(realized_s + config.car_parking_overhead_s);
                     car_time_sum_s += realized_s as f64;
                     car_ff_sum_s += ff_s;
                     car_dist_sum_m += dist_m;

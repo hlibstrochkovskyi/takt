@@ -153,10 +153,11 @@ export function buildDeckTripsBinary(traj: DecodedTrajectories): DeckBinaryTrips
     const start = offsets[i];
     const end = offsets[i + 1];
     const mode = modes[i];
-    // Car = luminous amber-cyan, Walk = emerald, Transit = violet
-    const r = mode === 0 ? 251 : mode === 1 ? 52 : 167;
-    const g = mode === 0 ? 191 : mode === 1 ? 211 : 139;
-    const b = mode === 0 ? 36 : mode === 1 ? 153 : 250;
+    // Crisp high-contrast palette that never collides with yellow Primary Roads or Traffic:Slow:
+    // Car = luminous ice-cyan (#7dd3fc), Walk = soft emerald (#34d399), Transit = vivid magenta (#e879f9)
+    const r = mode === 0 ? 125 : mode === 1 ? 52 : 232;
+    const g = mode === 0 ? 211 : mode === 1 ? 211 : 121;
+    const b = mode === 0 ? 252 : mode === 1 ? 153 : 249;
 
     for (let v = start; v < end; v++) {
       const cOff = v * 3;
@@ -204,11 +205,11 @@ function gradeColor(gradePct: number): [number, number, number, number] {
 }
 
 function congestionColor(slowRatio: number, isWalkOnly: boolean): [number, number, number, number] {
-  if (isWalkOnly) return [63, 63, 70, 55];
-  if (slowRatio < 0.08) return [45, 212, 191, 125]; // Free flow
-  if (slowRatio < 0.25) return [163, 230, 53, 180]; // Light traffic
-  if (slowRatio < 0.45) return [250, 204, 21, 220]; // Moderate
-  if (slowRatio < 0.65) return [251, 146, 60, 245]; // Heavy
+  if (isWalkOnly) return [63, 63, 70, 45];
+  if (slowRatio < 0.08) return [45, 212, 191, 80];  // Subtle free flow so bottlenecks pop clearly
+  if (slowRatio < 0.25) return [163, 230, 53, 185]; // Light traffic
+  if (slowRatio < 0.45) return [250, 204, 21, 230]; // Moderate
+  if (slowRatio < 0.65) return [251, 146, 60, 248]; // Heavy
   return [244, 63, 94, 255];                        // Gridlock
 }
 
@@ -260,8 +261,8 @@ export function buildDeckPathBinary(
     } else if (hasLoads) {
       const slow = edgeLoads.congestionX1000[e * edgeLoads.numBins + clampedBin] * 0.001;
       rgba = congestionColor(slow, rc >= 8);
-      if (slow > 0.35 && rc < 8) {
-        width *= 1.35;
+      if (slow > 0.30 && rc < 8) {
+        width *= 1.45;
       }
     } else {
       rgba = ROAD_CLASS_COLORS[rc];

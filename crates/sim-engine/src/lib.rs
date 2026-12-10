@@ -13,8 +13,9 @@ pub use binary_export::{
 };
 pub use common::{
     bpr_travel_time_s, car_generalized_cost_min, mnl_choose_3mode, mnl_walk_probability,
-    routing_period, walk_generalized_cost_min, LineRidershipSummary, SimConfig, SimMetrics,
-    TravelMode, BIN_SECONDS, NUM_ROUTING_PERIODS, NUM_TIME_BINS, SECONDS_PER_DAY,
+    routing_period, transit_generalized_cost_min, walk_generalized_cost_min, LineRidershipSummary,
+    SimConfig, SimMetrics, TravelMode, BIN_SECONDS, NUM_ROUTING_PERIODS, NUM_TIME_BINS,
+    SECONDS_PER_DAY,
 };
 pub use error::SimError;
 pub use fast::{FastEvalContext, FastEvalMetrics};

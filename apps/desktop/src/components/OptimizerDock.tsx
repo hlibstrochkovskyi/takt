@@ -377,13 +377,10 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
       </div>
 
       {/* Allowed Modes & Search Budget */}
-      <div className="space-y-1.5 text-[10px]">
+      <div className="space-y-2 text-[10px]">
         <div className="flex items-center justify-between">
           <span className="text-zinc-400 uppercase font-semibold">
             Allowed New Modes
-          </span>
-          <span className="font-mono text-zinc-400">
-            max {optMaxNewLines} new lines · {optIterations} iters
           </span>
         </div>
         <div className="grid grid-cols-4 gap-1">
@@ -399,32 +396,42 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
                     : "bg-zinc-900 border border-zinc-800 text-zinc-500"
                 }`}
               >
-                {m}
+                {m === "Brt" ? "BRT" : m}
               </button>
             );
           })}
         </div>
-        <div className="grid grid-cols-2 gap-2">
-          <input
-            type="range"
-            min={2}
-            max={8}
-            step={1}
-            value={optMaxNewLines}
-            onChange={(e) => setOptMaxNewLines(Number(e.target.value))}
-            className="h-1.5 w-full accent-violet-400"
-            title="Max new unlocked lines"
-          />
-          <input
-            type="range"
-            min={16}
-            max={80}
-            step={8}
-            value={optIterations}
-            onChange={(e) => setOptIterations(Number(e.target.value))}
-            className="h-1.5 w-full accent-violet-400"
-            title="ALNS optimization iterations"
-          />
+        <div className="grid grid-cols-2 gap-2.5 pt-0.5">
+          <label className="space-y-0.5">
+            <div className="flex justify-between text-zinc-400">
+              <span>Max New Lines</span>
+              <span className="font-mono text-violet-300">{optMaxNewLines}</span>
+            </div>
+            <input
+              type="range"
+              min={2}
+              max={8}
+              step={1}
+              value={optMaxNewLines}
+              onChange={(e) => setOptMaxNewLines(Number(e.target.value))}
+              className="h-1.5 w-full accent-violet-400"
+            />
+          </label>
+          <label className="space-y-0.5">
+            <div className="flex justify-between text-zinc-400">
+              <span>Search Iters</span>
+              <span className="font-mono text-violet-300">{optIterations}</span>
+            </div>
+            <input
+              type="range"
+              min={16}
+              max={80}
+              step={8}
+              value={optIterations}
+              onChange={(e) => setOptIterations(Number(e.target.value))}
+              className="h-1.5 w-full accent-violet-400"
+            />
+          </label>
         </div>
       </div>
 
@@ -570,13 +577,26 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
           <div className="space-y-1.5">
             {optResult.alternatives.map((alt) => {
               const isApplied = appliedParetoId === alt.id;
+              const co2SavedKt = alt.economics.annual_co2_saved_tons / 1000;
+              const co2Neutral = Math.abs(co2SavedKt) < 0.05;
+              const co2Class = co2Neutral
+                ? "text-zinc-400"
+                : co2SavedKt > 0
+                  ? "text-emerald-300"
+                  : "text-rose-300";
+              const co2Text = co2Neutral
+                ? "0.0kt CO₂"
+                : co2SavedKt > 0
+                  ? `-${co2SavedKt.toFixed(1)}kt CO₂`
+                  : `+${Math.abs(co2SavedKt).toFixed(1)}kt CO₂`;
               return (
                 <div
                   key={alt.id}
-                  className={`rounded-lg border p-2 text-[11px] transition-colors ${
+                  onClick={() => void applyParetoAlt(alt.id)}
+                  className={`cursor-pointer rounded-lg border p-2 text-[11px] transition-colors ${
                     isApplied
-                      ? "border-emerald-500/70 bg-emerald-950/30"
-                      : "border-zinc-800 bg-zinc-900/60 hover:border-zinc-700"
+                      ? "border-emerald-500/75 bg-emerald-950/35 shadow-sm shadow-emerald-950/50"
+                      : "border-zinc-800 bg-zinc-900/60 hover:border-zinc-600 hover:bg-zinc-900/90"
                   }`}
                 >
                   <div className="flex items-center justify-between gap-1">
@@ -587,25 +607,27 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
                       {alt.is_feasible && alt.within_budget && (
                         <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
                       )}
-                      <button
-                        onClick={() => void applyParetoAlt(alt.id)}
+                      <span
                         className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
                           isApplied
                             ? "bg-emerald-500 text-zinc-950"
-                            : "bg-zinc-800 text-sky-300 hover:bg-zinc-700"
+                            : "bg-zinc-800 text-sky-300"
                         }`}
                       >
-                        {isApplied ? "Applied" : "Apply"}
-                      </button>
+                        {isApplied ? "On Map" : "Show"}
+                      </span>
                       {isApplied && (
                         <button
                           disabled={isSimulating}
-                          onClick={() => void run24hSimulation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void run24hSimulation();
+                          }}
                           className="flex items-center gap-0.5 rounded bg-sky-500 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-40"
-                          title="Verify this Pareto network with full 24h 1-second Meso FIFO simulation"
+                          title="Verify this Pareto network with full 24h Meso FIFO simulation"
                         >
                           <Play className="h-2.5 w-2.5" />
-                          Verify
+                          Verify 24h
                         </button>
                       )}
                     </div>
@@ -624,9 +646,17 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
                     <span className="text-zinc-400">
                       {alt.line_count}L / {alt.depot_count}D
                     </span>
-                    <span className="text-emerald-300">
-                      {alt.economics.annual_co2_saved_tons >= 0 ? "-" : "+"}
-                      {Math.abs(alt.economics.annual_co2_saved_tons / 1000).toFixed(1)}kt CO₂
+                    <span
+                      className={co2Class}
+                      title={
+                        co2Neutral
+                          ? "No net CO2 change"
+                          : co2SavedKt > 0
+                            ? "Net annual CO2 reduction vs baseline"
+                            : "Net annual CO2 increase vs baseline (transit fleet exceeds displaced cars)"
+                      }
+                    >
+                      {co2Text}
                     </span>
                     <span className="text-right text-zinc-300">
                       ${alt.economics.npv_net_cost_m.toFixed(0)}M NPV
