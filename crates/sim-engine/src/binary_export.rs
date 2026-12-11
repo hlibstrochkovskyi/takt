@@ -91,11 +91,20 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
     let mut modes: Vec<u8> = Vec::with_capacity(sim.sampled_trajectories.len());
     let mut trip_ids: Vec<u32> = Vec::with_capacity(sim.sampled_trajectories.len());
 
+    const MAX_URTR_VERTICES: usize = 2_500_000;
+    const RESERVED_TRANSIT_VERTICES: usize = 250_000;
+    let max_surface_vertices = MAX_URTR_VERTICES - RESERVED_TRANSIT_VERTICES;
+
     for traj in &sim.sampled_trajectories {
         if traj.edges.is_empty() {
             continue;
         }
-        let start_v = (timestamps.len()) as u32;
+        if timestamps.len() >= max_surface_vertices {
+            break;
+        }
+        let Ok(start_v) = u32::try_from(timestamps.len()) else {
+            break;
+        };
         let mut emitted_first = false;
 
         for &(edge_id, t_enter, t_exit) in &traj.edges {
@@ -151,7 +160,16 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
             }
         }
 
-        let end_v = timestamps.len() as u32;
+        if timestamps.len() > max_surface_vertices {
+            positions.truncate((start_v as usize) * 2);
+            timestamps.truncate(start_v as usize);
+            break;
+        }
+        let Ok(end_v) = u32::try_from(timestamps.len()) else {
+            positions.truncate((start_v as usize) * 2);
+            timestamps.truncate(start_v as usize);
+            break;
+        };
         if end_v >= start_v + 2 {
             offsets.push(start_v);
             modes.push(traj.mode);
@@ -163,8 +181,7 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
         }
     }
 
-    // Append scheduled transit vehicle runs (Metro trains, Trams, Buses) within strict URTR vertex cap
-    const MAX_URTR_VERTICES: usize = 2_500_000;
+    // Append scheduled transit vehicle runs (Metro trains, Trams, Buses) within reserved URTR budget
     for dt in &sim.transit_trajectories {
         if dt.points_xy.len() < 2 || dt.points_xy.len() != dt.timestamps_s.len() {
             continue;

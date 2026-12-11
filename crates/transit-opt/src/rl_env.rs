@@ -164,7 +164,11 @@ impl TransitDesignEnv<'static> {
             .ok_or(OptError::Cancelled)?,
         );
 
-        let corridors = discover_candidate_corridors(&world, demand, RL_TOP_CORRIDORS.max(8));
+        let corridors: Vec<CandidateCorridor> =
+            discover_candidate_corridors(&world, demand, RL_TOP_CORRIDORS.max(8))
+                .into_iter()
+                .filter(|c| c.role == crate::corridors::CorridorRole::Trunk)
+                .collect();
         if corridors.is_empty() {
             return Err(OptError::NoCorridors);
         }

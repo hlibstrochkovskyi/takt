@@ -515,7 +515,7 @@ export function HudOverlay() {
               </button>
               <button
                 disabled={!simResult}
-                onClick={exportCaseStudyReport}
+                onClick={() => void exportCaseStudyReport()}
                 className="flex items-center gap-1 rounded-lg bg-zinc-800/90 px-2 py-1 text-xs font-medium text-sky-200 hover:bg-zinc-700 disabled:opacity-35 whitespace-nowrap"
                 title="Export self-contained Takt Case Study HTML report"
               >
@@ -827,7 +827,7 @@ export function HudOverlay() {
                 <input
                   type="range"
                   min={5_000}
-                  max={500_000}
+                  max={600_000}
                   step={5_000}
                   value={simPopulation}
                   onChange={(e) => setSimPopulation(Number(e.target.value))}
@@ -1491,12 +1491,22 @@ export function HudOverlay() {
                   <GitCompare className="h-3 w-3" />
                   A/B Diff vs {scenarioDiff.baseline_name}
                 </h3>
-                <button
-                  onClick={() => void clearBaselineA()}
-                  className="rounded p-0.5 text-zinc-500 hover:text-white"
-                >
-                  <X className="h-3 w-3" />
-                </button>
+                <div className="flex items-center gap-1">
+                  {scenarioDiff.demand_changed && (
+                    <span
+                      className="rounded bg-amber-500/20 border border-amber-500/40 px-1 py-0.5 font-mono text-[9px] text-amber-300"
+                      title={scenarioDiff.candidate_name}
+                    >
+                      Demand Δ
+                    </span>
+                  )}
+                  <button
+                    onClick={() => void clearBaselineA()}
+                    className="rounded p-0.5 text-zinc-500 hover:text-white"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
               </div>
               <div className="grid grid-cols-2 gap-1 font-mono text-[10px]">
                 <div className="rounded bg-zinc-900/70 p-1">

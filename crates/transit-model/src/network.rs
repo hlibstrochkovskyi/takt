@@ -744,15 +744,17 @@ impl TransitNetwork {
                             // Route new tunnel at least 8.5m below the existing tunnel elevation
                             crossing_ceilings.push((cross_dist, ex_z - 8.5));
                         } else {
-                            // Also guard against collinear/near-parallel hub approaches (< 48m)
-                            let t_proj = (((b0.x - a0.x) * dx + (b0.y - a0.y) * dy) / len2)
-                                .clamp(0.0, 1.0);
-                            let px = a0.x + t_proj * dx;
-                            let py = a0.y + t_proj * dy;
-                            let d2 = (b0.x - px) * (b0.x - px) + (b0.y - py) * (b0.y - py);
-                            if d2 <= 48.0 * 48.0 {
-                                crossing_ceilings
-                                    .push((cum_d + t_proj * seg_len, w[0].tunnel_z_m - 8.5));
+                            // Guard against tight twin-bore/collinear approaches (< 18m) including segment endpoints!
+                            for &(pt, ex_z) in &[(b0, w[0].tunnel_z_m), (b1, w[1].tunnel_z_m)] {
+                                let t_proj = (((pt.x - a0.x) * dx + (pt.y - a0.y) * dy) / len2)
+                                    .clamp(0.0, 1.0);
+                                let px = a0.x + t_proj * dx;
+                                let py = a0.y + t_proj * dy;
+                                let d2 = (pt.x - px) * (pt.x - px) + (pt.y - py) * (pt.y - py);
+                                if d2 <= 18.0 * 18.0 {
+                                    crossing_ceilings
+                                        .push((cum_d + t_proj * seg_len, ex_z - 8.5));
+                                }
                             }
                         }
                     }

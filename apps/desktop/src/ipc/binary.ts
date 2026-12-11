@@ -132,6 +132,13 @@ export function decodeTrajectoriesBinary(buffer: ArrayBuffer): DecodedTrajectori
   const positionsOff = view.getUint32(20, true);
   const timestampsOff = view.getUint32(24, true);
   const modesOff = view.getUint32(28, true);
+  const offsets = new Uint32Array(buffer, offsetsOff, numTrips + 1);
+  // Validate monotonic offsets and terminal vertex bound before GPU slicing
+  for (let i = 0; i < numTrips; i++) {
+    if (offsets[i] > offsets[i + 1] || offsets[i + 1] > numVertices) {
+      throw new Error(`Invalid URTR trajectory offset at trip ${i}`);
+    }
+  }
   const tripIds =
     version >= 2
       ? new Uint32Array(buffer, view.getUint32(32, true), numTrips)
@@ -140,7 +147,7 @@ export function decodeTrajectoriesBinary(buffer: ArrayBuffer): DecodedTrajectori
   return {
     numTrips,
     numVertices,
-    offsets: new Uint32Array(buffer, offsetsOff, numTrips + 1),
+    offsets,
     positions: new Float32Array(buffer, positionsOff, numVertices * 2),
     timestamps: new Float32Array(buffer, timestampsOff, numVertices),
     modes: new Uint8Array(buffer, modesOff, numTrips),
@@ -234,30 +241,39 @@ export function buildDeckTripsBinarySplit(traj: DecodedTrajectories): SplitTrips
 }
 
 /**
- * Samples the interpolated ENU `[x, y]` position of a specific `tripId` at `timeSec` for Follow Camera.
+ * Resolves the trajectory buffer slot for `tripId` ONCE (`-1` if not sampled), avoiding per-frame scans.
  */
-export function sampleTrajectoryAtTime(
-  traj: DecodedTrajectories,
-  tripId: number,
-  timeSec: number,
-): [number, number] | null {
-  const { numTrips, offsets, positions, timestamps, tripIds } = traj;
-  let slot = -1;
+export function findTrajectorySlot(traj: DecodedTrajectories, tripId: number): number {
+  const { numTrips, tripIds } = traj;
   for (let i = 0; i < numTrips; i++) {
-    if (tripIds[i] === tripId) {
-      slot = i;
-      break;
-    }
+    if (tripIds[i] === tripId) return i;
   }
-  if (slot < 0) return null;
+  return -1;
+}
+
+/**
+ * Samples the interpolated ENU `[x, y]` position of a pre-resolved trajectory `slot` at `timeSec`
+ * in O(log V). Returns `null` when `timeSec` is outside the trip's active time window unless `clamp` is true.
+ */
+export function sampleTrajectorySlotAtTime(
+  traj: DecodedTrajectories,
+  slot: number,
+  timeSec: number,
+  clampToEndpoints = false,
+): [number, number] | null {
+  if (slot < 0 || slot >= traj.numTrips) return null;
+  const { offsets, positions, timestamps } = traj;
   const start = offsets[slot];
   const end = offsets[slot + 1];
   if (end - start < 2) return null;
   const t0 = timestamps[start];
   const tLast = timestamps[end - 1];
-  if (timeSec <= t0) return [positions[start * 2], positions[start * 2 + 1]];
-  if (timeSec >= tLast) return [positions[(end - 1) * 2], positions[(end - 1) * 2 + 1]];
-  // Binary search segment containing timeSec
+  if (timeSec < t0) {
+    return clampToEndpoints ? [positions[start * 2], positions[start * 2 + 1]] : null;
+  }
+  if (timeSec > tLast) {
+    return clampToEndpoints ? [positions[(end - 1) * 2], positions[(end - 1) * 2 + 1]] : null;
+  }
   let lo = start;
   let hi = end - 1;
   while (lo + 1 < hi) {
@@ -270,6 +286,14 @@ export function sampleTrajectoryAtTime(
   const x = positions[lo * 2] + f * (positions[hi * 2] - positions[lo * 2]);
   const y = positions[lo * 2 + 1] + f * (positions[hi * 2 + 1] - positions[lo * 2 + 1]);
   return [x, y];
+}
+
+export function sampleTrajectoryAtTime(
+  traj: DecodedTrajectories,
+  tripId: number,
+  timeSec: number,
+): [number, number] | null {
+  return sampleTrajectorySlotAtTime(traj, findTrajectorySlot(traj, tripId), timeSec, true);
 }
 
 /**

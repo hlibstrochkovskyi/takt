@@ -79,15 +79,21 @@ pub fn estimate_realistic_population(world: &CityWorld) -> u32 {
     // ~38 m² residential GFA per resident (European urban average)
     let gfa_pop = res_gfa_m2 / 38.0;
 
-    // 2. Road-network density fallback (robust when OSM buildings are missing or untagged)
-    let nodes_per_km2 = (world.graph.num_nodes() as f64) / area_km2;
+    // 2. Road-network density fallback (count ONLY nodes inside the user bbox, excluding ingest buffer)
+    let mut in_bbox_nodes = 0usize;
+    for &xy in &world.graph.node_xy {
+        if world.meta.bbox.contains(world.meta.proj.to_lon_lat(xy)) {
+            in_bbox_nodes += 1;
+        }
+    }
+    let nodes_per_km2 = (in_bbox_nodes as f64) / area_km2;
     let road_density_per_km2 = (nodes_per_km2 * 8.5).clamp(2_200.0, 11_000.0);
     let road_pop = road_density_per_km2 * area_km2;
 
-    let blended = gfa_confidence * gfa_pop + (1.0 - gfa_confidence) * road_pop;
-    let min_pop = (1_500.0 * area_km2).max(5_000.0);
-    let max_pop = (16_000.0 * area_km2).min(600_000.0);
-    let clamped = blended.clamp(min_pop, max_pop);
+    let blended_density = (gfa_confidence * (gfa_pop / area_km2)
+        + (1.0 - gfa_confidence) * (road_pop / area_km2))
+        .clamp(1_500.0, 16_000.0);
+    let clamped = (blended_density * area_km2).clamp(5_000.0, 600_000.0);
 
     // Round cleanly to nearest 5,000 for crisp UI slider display
     (((clamped / 5_000.0).round() as u32) * 5_000).clamp(5_000, 600_000)

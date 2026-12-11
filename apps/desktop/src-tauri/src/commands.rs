@@ -311,6 +311,7 @@ pub struct RunSimRequest {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SimulationPayload {
+    pub run_id: u64,
     pub metrics: SimMetrics,
     pub patterns: DemandPatterns,
     pub timings: Vec<StageTiming>,
@@ -451,7 +452,19 @@ pub async fn run_simulation(
     let mut timings = demand.timings.clone();
     timings.extend(sim.timings.clone());
 
+    let cordon_sig = if req.cordon_enabled && req.cordon_toll_usd > 0.0 && req.cordon_radius_m >= 100.0
+    {
+        (
+            true,
+            req.cordon_radius_m.round() as i32,
+            (req.cordon_toll_usd * 100.0).round() as i32,
+        )
+    } else {
+        (false, 0, 0)
+    };
+
     let payload = SimulationPayload {
+        run_id,
         metrics: sim.metrics.clone(),
         patterns: demand.patterns.clone(),
         timings,
@@ -464,6 +477,7 @@ pub async fn run_simulation(
         city_revision: city_rev,
         network_revision: net_rev,
         demand_revision: demand_rev,
+        cordon_signature: cordon_sig,
         world,
         demand: Arc::new(demand),
         sim: Arc::new(sim),
@@ -473,11 +487,17 @@ pub async fn run_simulation(
 
 #[tauri::command]
 pub async fn get_edge_loads_bin(
+    run_id: Option<u64>,
     state: State<'_, AppState>,
 ) -> Result<tauri::ipc::Response, String> {
     let snap = state
         .current_sim_snapshot()
         .ok_or_else(|| "no simulation results available".to_string())?;
+    if let Some(expected) = run_id {
+        if snap.run_id != expected {
+            return Err("simulation snapshot superseded before edge loads fetch".into());
+        }
+    }
     let bytes = tokio::task::spawn_blocking(move || encode_edge_loads_binary(&snap.world, &snap.sim))
         .await
         .map_err(|e| e.to_string())?;
@@ -486,11 +506,17 @@ pub async fn get_edge_loads_bin(
 
 #[tauri::command]
 pub async fn get_trajectories_bin(
+    run_id: Option<u64>,
     state: State<'_, AppState>,
 ) -> Result<tauri::ipc::Response, String> {
     let snap = state
         .current_sim_snapshot()
         .ok_or_else(|| "no simulation results available".to_string())?;
+    if let Some(expected) = run_id {
+        if snap.run_id != expected {
+            return Err("simulation snapshot superseded before trajectories fetch".into());
+        }
+    }
     let bytes =
         tokio::task::spawn_blocking(move || encode_trajectories_binary(&snap.world, &snap.sim))
             .await
@@ -1398,6 +1424,16 @@ pub async fn run_optimizer_cmd(
     let world = state
         .current_world()
         .ok_or_else(|| "no active city loaded".to_string())?;
+    let cordon_sig = if req.cordon_enabled && req.cordon_toll_usd > 0.0 && req.cordon_radius_m >= 100.0
+    {
+        (
+            true,
+            req.cordon_radius_m.round() as i32,
+            (req.cordon_toll_usd * 100.0).round() as i32,
+        )
+    } else {
+        (false, 0, 0)
+    };
     let existing_snap = state.current_sim_snapshot();
     let existing_demand = existing_snap
         .as_ref()
@@ -1407,7 +1443,7 @@ pub async fn run_optimizer_cmd(
         .map(|s| Arc::clone(&s.demand));
     let existing_sim = existing_snap
         .as_ref()
-        .filter(|s| s.demand_revision == demand_rev)
+        .filter(|s| s.demand_revision == demand_rev && s.cordon_signature == cordon_sig)
         .map(|s| Arc::clone(&s.sim));
     let brushes = state.current_demand_brushes();
     let base_net = state.current_transit();
@@ -1422,9 +1458,11 @@ pub async fn run_optimizer_cmd(
     let app_for_progress = app.clone();
     let run_id_ref = Arc::clone(&state.active_opt_run_id);
     let city_rev_ref = Arc::clone(&state.city_revision);
+    let demand_rev_ref = Arc::clone(&state.demand_revision);
     let progress = Arc::new(move |p: OptimizerProgress| {
         if run_id_ref.load(std::sync::atomic::Ordering::Relaxed) == run_id
             && city_rev_ref.load(std::sync::atomic::Ordering::Relaxed) == city_rev
+            && demand_rev_ref.load(std::sync::atomic::Ordering::Relaxed) == demand_rev
         {
             let _ = app_for_progress.emit("opt:progress", p);
         }
@@ -1486,11 +1524,15 @@ pub async fn run_optimizer_cmd(
     .await
     .map_err(|e| e.to_string())??;
 
-    // Guard against stale runs: discard if user switched cities, edited/locked lines, or started a newer run!
+    // Guard against stale runs: discard if city, demand brushes, transit lines, or run changed!
     let (cur_city_rev, cur_net_rev) = state.current_revisions();
-    if cur_city_rev != city_rev || cur_net_rev != net_rev || state.current_opt_run_id() != run_id {
+    if cur_city_rev != city_rev
+        || cur_net_rev != net_rev
+        || state.current_demand_revision() != demand_rev
+        || state.current_opt_run_id() != run_id
+    {
         return Err(
-            "Optimization result discarded because the city or transit network changed during the run."
+            "Optimization result discarded because the city, demand, or transit network changed during the run."
                 .into(),
         );
     }
@@ -1529,6 +1571,7 @@ pub async fn run_optimizer_cmd(
             run_id,
             city_revision: city_rev,
             network_revision: net_rev,
+            demand_revision: demand_rev,
             last_applied_revision: None,
             alternatives: opt_res.alternatives,
         };
@@ -1555,6 +1598,7 @@ pub async fn apply_pareto_solution(
         .current_world()
         .ok_or_else(|| "no active city loaded".to_string())?;
     let (cur_city_rev, cur_net_rev) = state.current_revisions();
+    let cur_demand_rev = state.current_demand_revision();
 
     // Clone the chosen alternative under a brief read lock, then build the validation snapshot off-thread.
     let (alt, opt_run_id) = {
@@ -1572,6 +1616,12 @@ pub async fn apply_pareto_solution(
         }
         if archive.city_revision != cur_city_rev {
             return Err("Stale Pareto alternative rejected: active city has changed.".into());
+        }
+        if archive.demand_revision != cur_demand_rev {
+            return Err(
+                "Stale Pareto alternative rejected: demand brushes changed after optimization. Please re-run Lock & Optimize."
+                    .into(),
+            );
         }
         if archive.network_revision != cur_net_rev
             && archive.last_applied_revision != Some(cur_net_rev)
@@ -1602,9 +1652,10 @@ pub async fn apply_pareto_solution(
     let (post_city_rev, post_net_rev) = state.current_revisions();
     if post_city_rev != cur_city_rev
         || post_net_rev != cur_net_rev
+        || state.current_demand_revision() != cur_demand_rev
         || state.current_opt_run_id() != opt_run_id
     {
-        return Err("City or transit network changed while applying Pareto alternative.".into());
+        return Err("City, demand, or transit network changed while applying Pareto alternative.".into());
     }
     let mut archive = state
         .active_pareto
@@ -1701,18 +1752,27 @@ pub async fn get_scenario_diff(
             .map(|r| r.daily_boardings)
             .sum::<u32>()
             .max(snap.sim.metrics.transit_trips);
-        let vkt_saved = (base.metrics.total_vkt_km - snap.sim.metrics.total_vkt_km).max(0.0);
-        let cand_econ = evaluate_economics(&snap.world, &net, &cfg, boardings, vkt_saved);
-
         let demand_changed = base.population != snap.demand.config.population
             || base.demand_revision != snap.demand_revision;
+        // Reserve network-attributed VKT/CO2 savings strictly for matched demand scenarios!
+        let vkt_saved = if demand_changed {
+            0.0
+        } else {
+            (base.metrics.total_vkt_km - snap.sim.metrics.total_vkt_km).max(0.0)
+        };
+        let cand_econ = evaluate_economics(&snap.world, &net, &cfg, boardings, vkt_saved);
+
         let candidate_name = if demand_changed {
-            format!(
-                "Current ({} lines · demand Δ {}k→{}k)",
-                net.lines.len(),
-                base.population / 1000,
-                snap.demand.config.population / 1000
-            )
+            if base.population != snap.demand.config.population {
+                format!(
+                    "Current ({} lines · pop {}k→{}k)",
+                    net.lines.len(),
+                    base.population / 1000,
+                    snap.demand.config.population / 1000
+                )
+            } else {
+                format!("Current ({} lines · brushes changed)", net.lines.len())
+            }
         } else {
             format!("Current ({} lines)", net.lines.len())
         };
@@ -1737,6 +1797,7 @@ pub async fn get_scenario_diff(
             delta_npv_net_m: cand_econ.npv_net_cost_m - base.economics.npv_net_cost_m,
             delta_annual_co2_saved_tons: cand_econ.annual_co2_saved_tons
                 - base.economics.annual_co2_saved_tons,
+            demand_changed,
         })
     })
     .await
@@ -1874,6 +1935,9 @@ pub fn clear_demand_brushes(state: State<'_, AppState>) -> Result<Vec<DemandBrus
         .demand_brushes
         .write()
         .map_err(|_| "demand brushes lock poisoned".to_string())?;
+    if guard.is_empty() {
+        return Ok(Vec::new());
+    }
     guard.clear();
     drop(guard);
     state.bump_demand_revision();
@@ -1968,19 +2032,30 @@ pub async fn select_link_analysis(
         let demand = &snap.demand;
         let click = world.meta.proj.to_local(LonLat::new(lon, lat));
 
-        // 1. Snap click to nearest car-accessible road edge within 95 meters
+        // 1. Snap click to nearest car-accessible road edge using FULL curved polyline geometry (<= 95m)
         let mut best_edge: Option<usize> = None;
         let mut best_d2 = 95.0f32 * 95.0f32;
         for e in 0..g.num_edges() {
             if !g.edge_access[e].contains(core_types::AccessMask::CAR) {
                 continue;
             }
-            let s = g.node_xy[g.edge_sources[e].as_usize()];
-            let t = g.node_xy[g.edge_targets[e].as_usize()];
-            let d2 = point_to_seg_dist2(click.x, click.y, s.x, s.y, t.x, t.y);
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best_edge = Some(e);
+            let pts = world.geometry.edge_points(core_types::EdgeId::new(e as u32));
+            if pts.len() >= 2 {
+                for w in pts.windows(2) {
+                    let d2 = point_to_seg_dist2(click.x, click.y, w[0].x, w[0].y, w[1].x, w[1].y);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_edge = Some(e);
+                    }
+                }
+            } else {
+                let s = g.node_xy[g.edge_sources[e].as_usize()];
+                let t = g.node_xy[g.edge_targets[e].as_usize()];
+                let d2 = point_to_seg_dist2(click.x, click.y, s.x, s.y, t.x, t.y);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_edge = Some(e);
+                }
             }
         }
         let Some(target_e) = best_edge else {
@@ -1994,12 +2069,12 @@ pub async fn select_link_analysis(
             None
         };
 
-        // 2. Scan deduplicated car routes in O(unique_routes) (~1-3 ms!)
+        // 2. Aggregate matching routes by unique `(r0, r1)` range FIRST (10x faster: expands each unique route once!)
         let xray = &sim.xray;
         let scale = demand.trips.agent_scale.max(1) as u32;
         let mut range_matches: std::collections::HashMap<(u32, u32), bool> =
             std::collections::HashMap::with_capacity(4096);
-        let mut edge_counts: std::collections::HashMap<u32, u32> =
+        let mut matching_range_weights: std::collections::HashMap<(u32, u32), u32> =
             std::collections::HashMap::with_capacity(1024);
         let mut od_counts: std::collections::HashMap<(u16, u16), u32> =
             std::collections::HashMap::with_capacity(256);
@@ -2014,9 +2089,19 @@ pub async fn select_link_analysis(
                 continue;
             }
             total_passing = total_passing.saturating_add(scale);
+            *matching_range_weights.entry((r0, r1)).or_insert(0) += scale;
+            if let Some(&ti) = xray.car_trip_indices.get(ci) {
+                let oz = demand.trips.origin_zone[ti as usize];
+                let dz = demand.trips.dest_zone[ti as usize];
+                *od_counts.entry((oz, dz)).or_insert(0) += scale;
+            }
+        }
+
+        let mut edge_counts: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::with_capacity(1024);
+        for ((r0, r1), weight) in matching_range_weights {
             let slice = &xray.car_path_edges[r0 as usize..r1 as usize];
             for &eid in slice {
-                // Canonicalize twin edges so bidirectional bundles sum cleanly
                 let ei = eid.as_usize();
                 let tw = g.edge_twins[ei];
                 let canon = if tw.is_valid() && tw.as_usize() < ei {
@@ -2024,12 +2109,7 @@ pub async fn select_link_analysis(
                 } else {
                     eid.0
                 };
-                *edge_counts.entry(canon).or_insert(0) += scale;
-            }
-            if let Some(&ti) = xray.car_trip_indices.get(ci) {
-                let oz = demand.trips.origin_zone[ti as usize];
-                let dz = demand.trips.dest_zone[ti as usize];
-                *od_counts.entry((oz, dz)).or_insert(0) += scale;
+                *edge_counts.entry(canon).or_insert(0) += weight;
             }
         }
 
@@ -2054,9 +2134,9 @@ pub async fn select_link_analysis(
             }
         }
 
-        // 3. Top 320 bundle edges for crisp <25KB map X-Ray highlight
+        // 3. Top 320 bundle edges for crisp <25KB map X-Ray highlight (deterministic tie-break!)
         let mut ranked_edges: Vec<(u32, u32)> = edge_counts.into_iter().collect();
-        ranked_edges.sort_by(|a, b| b.1.cmp(&a.1));
+        ranked_edges.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked_edges.truncate(320);
         let max_flow = ranked_edges.first().map(|x| x.1).unwrap_or(1).max(1) as f32;
         let bundle_edges: Vec<SelectLinkEdgeDto> = ranked_edges
@@ -2079,9 +2159,13 @@ pub async fn select_link_analysis(
             })
             .collect();
 
-        // 4. Top 5 OD pairs + suggested corridor passing through the clicked bottleneck
+        // 4. Top 5 OD pairs + suggested corridor passing through the SNAPPED link midpoint
+        let s_xy = g.node_xy[g.edge_sources[target_e].as_usize()];
+        let t_xy = g.node_xy[g.edge_targets[target_e].as_usize()];
+        let mid_xy = [0.5 * (s_xy.x + t_xy.x), 0.5 * (s_xy.y + t_xy.y)];
+
         let mut ranked_od: Vec<((u16, u16), u32)> = od_counts.into_iter().collect();
-        ranked_od.sort_by(|a, b| b.1.cmp(&a.1));
+        ranked_od.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let zones = &demand.patterns.zones;
         let top_od_pairs: Vec<SelectLinkOdDto> = ranked_od
             .iter()
@@ -2105,7 +2189,10 @@ pub async fn select_link_analysis(
                 .meta
                 .proj
                 .to_lon_lat(core_types::MetersXY::new(top.from_xy[0], top.from_xy[1]));
-            let ll_m = world.meta.proj.to_lon_lat(click);
+            let ll_m = world
+                .meta
+                .proj
+                .to_lon_lat(core_types::MetersXY::new(mid_xy[0], mid_xy[1]));
             let ll_b = world
                 .meta
                 .proj
@@ -2118,10 +2205,6 @@ pub async fn select_link_analysis(
         } else {
             Vec::new()
         };
-
-        let s_xy = g.node_xy[g.edge_sources[target_e].as_usize()];
-        let t_xy = g.node_xy[g.edge_targets[target_e].as_usize()];
-        let mid_xy = [0.5 * (s_xy.x + t_xy.x), 0.5 * (s_xy.y + t_xy.y)];
 
         Ok(Some(SelectLinkResultDto {
             edge_id: target_e as u32,
@@ -2141,66 +2224,80 @@ pub async fn select_link_analysis(
 }
 
 #[tauri::command]
-pub fn inspect_agent(
+pub async fn inspect_agent(
     trip_id: u32,
     state: State<'_, AppState>,
 ) -> Result<Option<AgentTourDto>, String> {
     let Some(snap) = state.current_sim_snapshot() else {
         return Ok(None);
     };
-    let demand = &snap.demand;
-    let sim = &snap.sim;
-    let g = &snap.world.graph;
-    let ti = trip_id as usize;
-    if ti >= demand.trips.len() {
-        return Ok(None);
-    }
-    let aid = demand.trips.agent_id[ti];
-    let mode_label = |m: u8| -> String {
-        match m {
-            0 => "Car".into(),
-            1 => "Walk".into(),
-            2 => "Transit".into(),
-            _ => "Unreachable".into(),
+    tokio::task::spawn_blocking(move || {
+        let demand = &snap.demand;
+        let sim = &snap.sim;
+        let g = &snap.world.graph;
+        let ti = trip_id as usize;
+        if ti >= demand.trips.len() {
+            return Ok(None);
         }
-    };
+        let aid = demand.trips.agent_id[ti];
+        let mode_label = |m: u8| -> String {
+            match m {
+                0 => "Car".into(),
+                1 => "Walk".into(),
+                2 => "Transit".into(),
+                _ => "Unreachable".into(),
+            }
+        };
 
-    let mut legs = Vec::new();
-    let mut total_min = 0.0f32;
-    for (idx, &a) in demand.trips.agent_id.iter().enumerate() {
-        if a != aid {
-            continue;
+        let mut legs = Vec::new();
+        let mut total_min = 0.0f32;
+        for (idx, &a) in demand.trips.agent_id.iter().enumerate() {
+            if a != aid {
+                continue;
+            }
+            let o = g.node_xy[demand.trips.origin_node[idx].as_usize()];
+            let d = g.node_xy[demand.trips.dest_node[idx].as_usize()];
+            let m = sim.xray.trip_mode.get(idx).copied().unwrap_or(255);
+            let dur_min = sim.xray.trip_duration_s.get(idx).copied().unwrap_or(0.0) / 60.0;
+            total_min += dur_min;
+            legs.push(AgentLegDto {
+                trip_id: idx as u32,
+                purpose: format!("{:?}", demand.trips.kind[idx]),
+                departure_s: demand.trips.departure_s[idx],
+                duration_min: dur_min,
+                mode: mode_label(m),
+                origin_xy: [o.x, o.y],
+                dest_xy: [d.x, d.y],
+                distance_km: o.distance_to(d) / 1000.0,
+            });
         }
-        let o = g.node_xy[demand.trips.origin_node[idx].as_usize()];
-        let d = g.node_xy[demand.trips.dest_node[idx].as_usize()];
-        let m = sim.xray.trip_mode.get(idx).copied().unwrap_or(255);
-        let dur_min = sim.xray.trip_duration_s.get(idx).copied().unwrap_or(0.0) / 60.0;
-        total_min += dur_min;
-        legs.push(AgentLegDto {
-            trip_id: idx as u32,
-            purpose: format!("{:?}", demand.trips.kind[idx]),
-            departure_s: demand.trips.departure_s[idx],
-            duration_min: dur_min,
-            mode: mode_label(m),
-            origin_xy: [o.x, o.y],
-            dest_xy: [d.x, d.y],
-            distance_km: o.distance_to(d) / 1000.0,
-        });
-    }
-    legs.sort_by_key(|l| l.departure_s);
-    let primary_mode = sim
-        .xray
-        .trip_mode
-        .get(ti)
-        .copied()
-        .map(mode_label)
-        .unwrap_or_else(|| "Car".into());
+        legs.sort_by_key(|l| l.departure_s);
+        let primary_mode = sim
+            .xray
+            .trip_mode
+            .get(ti)
+            .copied()
+            .map(mode_label)
+            .unwrap_or_else(|| "Car".into());
 
-    Ok(Some(AgentTourDto {
-        agent_id: aid.0,
-        selected_trip_id: trip_id,
-        primary_mode,
-        total_daily_travel_min: total_min,
-        legs,
-    }))
+        Ok(Some(AgentTourDto {
+            agent_id: aid.0,
+            selected_trip_id: trip_id,
+            primary_mode,
+            total_daily_travel_min: total_min,
+            legs,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_html_report(path: String, html: String) -> Result<(), String> {
+    let target = PathBuf::from(path);
+    tokio::task::spawn_blocking(move || {
+        std::fs::write(&target, html.as_bytes()).map_err(|e| format!("failed to save report: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

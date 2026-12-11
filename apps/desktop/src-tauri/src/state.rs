@@ -36,6 +36,7 @@ pub struct ParetoArchive {
     pub run_id: u64,
     pub city_revision: u64,
     pub network_revision: u64,
+    pub demand_revision: u64,
     pub last_applied_revision: Option<u64>,
     pub alternatives: Vec<ParetoAlternative>,
 }
@@ -48,6 +49,8 @@ pub struct SimSnapshot {
     pub city_revision: u64,
     pub network_revision: u64,
     pub demand_revision: u64,
+    /// `(enabled, radius_m_rounded, toll_cents)` so optimizer only reuses matching road speeds.
+    pub cordon_signature: (bool, i32, i32),
     pub world: Arc<CityWorld>,
     pub demand: Arc<DemandModel>,
     pub sim: Arc<SimOutput>,

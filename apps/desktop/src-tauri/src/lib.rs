@@ -57,6 +57,7 @@ pub fn run() {
             commands::clear_demand_brushes,
             commands::select_link_analysis,
             commands::inspect_agent,
+            commands::save_html_report,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

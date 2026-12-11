@@ -50,7 +50,7 @@ pub fn car_generalized_cost_min(in_vehicle_s: f32, cfg: &SimConfig) -> f32 {
 }
 
 /// Computes Congestion Pricing Cordon equivalent time penalty in minutes for a car trip
-/// entering or passing through the cordon circle (`origin_xy -> dest_xy`).
+/// crossing the cordon boundary (entry, exit, or through-traffic OD chord).
 /// Shared identically by BOTH full 24h Meso simulation and `FastEvalContext`!
 #[inline]
 pub fn car_cordon_toll_min(
@@ -67,7 +67,8 @@ pub fn car_cordon_toll_min(
     let r2 = cfg.cordon_radius_m * cfg.cordon_radius_m;
     let in_o = origin_xy.distance_sq(center) <= r2;
     let in_d = dest_xy.distance_sq(center) <= r2;
-    let crosses = if !in_o && in_d {
+    let crosses = if in_o != in_d {
+        // Symmetric boundary crossing (entry OR exit) so tour-level Meso & trip-level FastEval agree!
         true
     } else if !in_o && !in_d {
         let dx = dest_xy.x - origin_xy.x;

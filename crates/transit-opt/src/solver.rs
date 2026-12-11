@@ -525,11 +525,16 @@ pub fn optimize_transit_network_with_policy(
     let mut seed_genomes: Vec<Vec<UnlockedLineSpec>> = Vec::new();
     seed_genomes.push(Vec::new()); // Seed 0: retained baseline only (zero new CAPEX)
 
+    let trunk_corridors: Vec<&CandidateCorridor> = corridors
+        .iter()
+        .filter(|c| c.role == CorridorRole::Trunk)
+        .collect();
+
     if max_new > 0 {
         // Seed 1: Ultra-low-CAPEX Bus Starter
         if allowed.contains(&TransitMode::Bus) {
             let mut g = Vec::new();
-            for c in corridors.iter().take(max_new.min(3)) {
+            for &c in trunk_corridors.iter().take(max_new.min(3)) {
                 g.push(UnlockedLineSpec {
                     corridor_idx: c.id,
                     mode: TransitMode::Bus,
@@ -538,13 +543,15 @@ pub fn optimize_transit_network_with_policy(
                     peak_headway_s: 420,
                 });
             }
-            seed_genomes.push(g);
+            if !g.is_empty() {
+                seed_genomes.push(g);
+            }
         }
 
         // Seed 2: Cost-Effective BRT + Bus Trunk-Feeder
         if allowed.contains(&TransitMode::Brt) {
             let mut g = Vec::new();
-            for (i, c) in corridors.iter().take(max_new.min(4)).enumerate() {
+            for (i, &c) in trunk_corridors.iter().take(max_new.min(4)).enumerate() {
                 let pref = if i < 2 { TransitMode::Brt } else { TransitMode::Bus };
                 if let Some(mode) = pick_feasible_mode_for_corridor(c, &allowed, pref) {
                     g.push(UnlockedLineSpec {
@@ -556,13 +563,15 @@ pub fn optimize_transit_network_with_policy(
                     });
                 }
             }
-            seed_genomes.push(g);
+            if !g.is_empty() {
+                seed_genomes.push(g);
+            }
         }
 
         // Seed 3: Balanced Tram + Bus Arterial Network
         if allowed.contains(&TransitMode::Tram) {
             let mut g = Vec::new();
-            for (i, c) in corridors.iter().take(max_new.min(5)).enumerate() {
+            for (i, &c) in trunk_corridors.iter().take(max_new.min(5)).enumerate() {
                 let pref = if i < 2 {
                     TransitMode::Tram
                 } else if i < 3 {
@@ -580,13 +589,15 @@ pub fn optimize_transit_network_with_policy(
                     });
                 }
             }
-            seed_genomes.push(g);
+            if !g.is_empty() {
+                seed_genomes.push(g);
+            }
         }
 
         // Seed 4: High-Capacity Metro Spine + Surface Feeders
         if allowed.contains(&TransitMode::Metro) {
             let mut g = Vec::new();
-            for (i, c) in corridors.iter().take(max_new.min(5)).enumerate() {
+            for (i, &c) in trunk_corridors.iter().take(max_new.min(5)).enumerate() {
                 let pref = if i == 0 {
                     TransitMode::Metro
                 } else if i == 1 {
@@ -604,13 +615,15 @@ pub fn optimize_transit_network_with_policy(
                     });
                 }
             }
-            seed_genomes.push(g);
+            if !g.is_empty() {
+                seed_genomes.push(g);
+            }
         }
 
         // Seed 5: Dual-Line Metro Cross + Full Feeder Web
-        if allowed.contains(&TransitMode::Metro) && max_new >= 4 && corridors.len() >= 4 {
+        if allowed.contains(&TransitMode::Metro) && max_new >= 4 && trunk_corridors.len() >= 4 {
             let mut g = Vec::new();
-            for (i, c) in corridors.iter().take(max_new.min(6)).enumerate() {
+            for (i, &c) in trunk_corridors.iter().take(max_new.min(6)).enumerate() {
                 let pref = if i < 2 {
                     TransitMode::Metro
                 } else if i < 4 {
@@ -628,16 +641,23 @@ pub fn optimize_transit_network_with_policy(
                     });
                 }
             }
-            seed_genomes.push(g);
+            if !g.is_empty() {
+                seed_genomes.push(g);
+            }
         }
 
-        // Seed 6: Hierarchical Trunk + Hub-Snapped Feeders + Orbital Ring
+        // Seed 6: Hierarchical Trunk + Hub-Snapped Feeders + Orbital Ring (deduplicated by role)
         let feeder_ring_ids: Vec<usize> = corridors
             .iter()
             .filter(|c| matches!(c.role, CorridorRole::Feeder | CorridorRole::Ring))
             .map(|c| c.id)
             .collect();
-        if !feeder_ring_ids.is_empty() && max_new >= 3 {
+        let surface_allowed: Vec<TransitMode> = allowed
+            .iter()
+            .copied()
+            .filter(|&m| m != TransitMode::Metro)
+            .collect();
+        if !feeder_ring_ids.is_empty() && !surface_allowed.is_empty() && max_new >= 3 {
             let mut g = Vec::new();
             let trunk_pref = if allowed.contains(&TransitMode::Metro) {
                 TransitMode::Metro
@@ -648,14 +668,14 @@ pub fn optimize_transit_network_with_policy(
             } else {
                 TransitMode::Bus
             };
-            let feeder_pref = if allowed.contains(&TransitMode::Bus) {
+            let feeder_pref = if surface_allowed.contains(&TransitMode::Bus) {
                 TransitMode::Bus
-            } else if allowed.contains(&TransitMode::Tram) {
+            } else if surface_allowed.contains(&TransitMode::Tram) {
                 TransitMode::Tram
             } else {
-                trunk_pref
+                surface_allowed[0]
             };
-            for c in corridors.iter().take(max_new.min(2)) {
+            for &c in trunk_corridors.iter().take(max_new.min(2)) {
                 if let Some(mode) = pick_feasible_mode_for_corridor(c, &allowed, trunk_pref) {
                     g.push(UnlockedLineSpec {
                         corridor_idx: c.id,
@@ -666,9 +686,15 @@ pub fn optimize_transit_network_with_policy(
                     });
                 }
             }
-            for &cid in feeder_ring_ids.iter().take(max_new.saturating_sub(g.len()).min(4)) {
+            for &cid in feeder_ring_ids.iter() {
+                if g.len() >= max_new || g.len() >= 6 {
+                    break;
+                }
+                if g.iter().any(|l| l.corridor_idx == cid) {
+                    continue;
+                }
                 if let Some(mode) =
-                    pick_feasible_mode_for_corridor(&corridors[cid], &allowed, feeder_pref)
+                    pick_feasible_mode_for_corridor(&corridors[cid], &surface_allowed, feeder_pref)
                 {
                     g.push(UnlockedLineSpec {
                         corridor_idx: cid,
@@ -686,9 +712,9 @@ pub fn optimize_transit_network_with_policy(
     }
 
     // Stage A+: Hybrid RL Policy Rollouts (if an ONNX/JSON neural policy is attached!)
-    // Zero-copy borrows `world` and shares `Arc<FastEvalContext>`, respecting cancellation!
+    // Pass trunk-only view so RL action space 0..6 stays 100% invariant to feeder/ring synthesis!
     if let Some(pol) = policy {
-        if max_new > 0 {
+        if max_new > 0 && !trunk_corridors.is_empty() {
             if is_cancelled() {
                 return Err(OptError::Cancelled);
             }
@@ -701,10 +727,12 @@ pub fn optimize_transit_network_with_policy(
                 format!("Running neural policy rollouts ({})...", pol.name),
                 None,
             );
+            let rl_trunks: Vec<CandidateCorridor> =
+                trunk_corridors.iter().map(|&c| c.clone()).collect();
             let mut rl_env = crate::rl_env::TransitDesignEnv::from_precomputed_borrowed(
                 world,
                 retained_base.clone(),
-                corridors.clone(),
+                rl_trunks,
                 depot_sites.clone(),
                 Arc::clone(&fast_ctx),
                 config.clone(),
@@ -1037,36 +1065,64 @@ pub fn optimize_transit_network_with_policy(
                     }
                 }
             }
-            // 7: Attach a Bus/Tram Feeder or Orbital Ring to connect neighborhoods into active hubs
+            // 7: Attach a surface Bus/Tram/BRT Feeder or Orbital Ring connected to an active hub stop
             7 if cand.len() < max_new => {
-                let unused_feeders: Vec<usize> = corridors
+                let surface_allowed: Vec<TransitMode> = allowed
                     .iter()
-                    .filter(|c| matches!(c.role, CorridorRole::Feeder | CorridorRole::Ring))
-                    .map(|c| c.id)
-                    .filter(|cid| !cand.iter().any(|l| l.corridor_idx == *cid))
+                    .copied()
+                    .filter(|&m| m != TransitMode::Metro)
                     .collect();
-                if !unused_feeders.is_empty() {
-                    let pick = unused_feeders[rng_index(&mut rng, unused_feeders.len())];
-                    let pref = if allowed.contains(&TransitMode::Bus)
-                        && (rng.next_f32() < 0.65 || !allowed.contains(&TransitMode::Tram))
-                    {
-                        TransitMode::Bus
-                    } else if allowed.contains(&TransitMode::Tram) {
-                        TransitMode::Tram
-                    } else {
-                        allowed[0]
+                if !surface_allowed.is_empty() {
+                    let active_stops = &cur_eval.network.stops;
+                    let connects_hub = |c: &CandidateCorridor| -> bool {
+                        if active_stops.is_empty() {
+                            return false;
+                        }
+                        active_stops.iter().any(|s| {
+                            s.xy.distance_to(c.end_xy) <= 450.0
+                                || s.xy.distance_to(c.start_xy) <= 450.0
+                        })
                     };
-                    if let Some(mode) =
-                        pick_feasible_mode_for_corridor(&corridors[pick], &allowed, pref)
-                    {
-                        cand.push(UnlockedLineSpec {
-                            corridor_idx: pick,
-                            mode,
-                            dedicated_lane: mode == TransitMode::Brt,
-                            tsp_enabled: true,
-                            peak_headway_s: ServiceProfile::default_for(mode).peak_headway_s,
-                        });
-                        executed_op = Some(7);
+                    let mut unused_feeders: Vec<usize> = corridors
+                        .iter()
+                        .filter(|c| matches!(c.role, CorridorRole::Feeder | CorridorRole::Ring))
+                        .filter(|c| !cand.iter().any(|l| l.corridor_idx == c.id))
+                        .filter(|c| connects_hub(c))
+                        .map(|c| c.id)
+                        .collect();
+                    if unused_feeders.is_empty() && active_stops.is_empty() {
+                        unused_feeders = corridors
+                            .iter()
+                            .filter(|c| matches!(c.role, CorridorRole::Feeder | CorridorRole::Ring))
+                            .filter(|c| !cand.iter().any(|l| l.corridor_idx == c.id))
+                            .map(|c| c.id)
+                            .collect();
+                    }
+                    if !unused_feeders.is_empty() {
+                        let pick = unused_feeders[rng_index(&mut rng, unused_feeders.len())];
+                        let pref = if surface_allowed.contains(&TransitMode::Bus)
+                            && (rng.next_f32() < 0.65 || !surface_allowed.contains(&TransitMode::Tram))
+                        {
+                            TransitMode::Bus
+                        } else if surface_allowed.contains(&TransitMode::Tram) {
+                            TransitMode::Tram
+                        } else {
+                            surface_allowed[0]
+                        };
+                        if let Some(mode) = pick_feasible_mode_for_corridor(
+                            &corridors[pick],
+                            &surface_allowed,
+                            pref,
+                        ) {
+                            cand.push(UnlockedLineSpec {
+                                corridor_idx: pick,
+                                mode,
+                                dedicated_lane: mode == TransitMode::Brt,
+                                tsp_enabled: true,
+                                peak_headway_s: ServiceProfile::default_for(mode).peak_headway_s,
+                            });
+                            executed_op = Some(7);
+                        }
                     }
                 }
             }

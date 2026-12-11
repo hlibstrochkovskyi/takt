@@ -166,4 +166,7 @@ pub struct ScenarioDiff {
     pub delta_annual_opex_m: f64,
     pub delta_npv_net_m: f64,
     pub delta_annual_co2_saved_tons: f64,
+    /// True if population or demand brushes changed between Scenario A and Scenario B.
+    #[serde(default)]
+    pub demand_changed: bool,
 }

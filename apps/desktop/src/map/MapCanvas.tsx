@@ -13,7 +13,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   buildDeckPathBinary,
   buildDeckTripsBinarySplit,
-  sampleTrajectoryAtTime,
+  findTrajectorySlot,
+  sampleTrajectorySlotAtTime,
   type RoadColorWidthBuffers,
 } from "../ipc/binary";
 import { isTauriRuntime, sampleElevation } from "../ipc/client";
@@ -94,6 +95,7 @@ export function MapCanvas() {
   const runSelectLinkAt = useAppStore((s) => s.runSelectLinkAt);
   const inspectTransitStop = useAppStore((s) => s.inspectTransitStop);
   const inspectAgentByTripId = useAppStore((s) => s.inspectAgentByTripId);
+  const setFollowAgent = useAppStore((s) => s.setFollowAgent);
 
   // Ping-pong pre-allocated TypedArray pair: 0 heap allocations on 15-min scrubbing,
   // while guaranteeing alternating array identities so deck.gl uploads ONLY color/width to GPU.
@@ -236,14 +238,51 @@ export function MapCanvas() {
   rawTrajectoriesRef.current = trajectories;
   const activeCityRef = useRef(activeCity);
   activeCityRef.current = activeCity;
+  // Pre-resolve followed agent's trajectory slot ONCE (O(1) per frame during 60fps follow!)
+  const followedSlot = useMemo(() => {
+    if (!trajectories || !inspectedAgent) return -1;
+    return findTrajectorySlot(trajectories, inspectedAgent.selected_trip_id);
+  }, [trajectories, inspectedAgent]);
+  const followedSlotRef = useRef(followedSlot);
+  followedSlotRef.current = followedSlot;
+
   const followAgentRef = useRef(followAgent);
   followAgentRef.current = followAgent;
   const inspectedAgentRef = useRef(inspectedAgent);
   inspectedAgentRef.current = inspectedAgent;
   const editorToolRef = useRef(editorTool);
   editorToolRef.current = editorTool;
+  const selectionModeRef = useRef(selectionMode);
+  selectionModeRef.current = selectionMode;
+  const simResultRef = useRef(simResult);
+  simResultRef.current = simResult;
   const inspectAgentFnRef = useRef(inspectAgentByTripId);
   inspectAgentFnRef.current = inspectAgentByTripId;
+  const runSelectLinkFnRef = useRef(runSelectLinkAt);
+  runSelectLinkFnRef.current = runSelectLinkAt;
+
+  const centerOnFollowedAgent = useCallback((timeSec: number, clampEndpoints: boolean) => {
+    if (
+      !followAgentRef.current ||
+      followedSlotRef.current < 0 ||
+      !rawTrajectoriesRef.current ||
+      !activeCityRef.current ||
+      !mapRef.current
+    ) {
+      return;
+    }
+    const pt = sampleTrajectorySlotAtTime(
+      rawTrajectoriesRef.current,
+      followedSlotRef.current,
+      timeSec,
+      clampEndpoints,
+    );
+    if (!pt) return;
+    const proj = activeCityRef.current.meta.proj;
+    const lon = proj.origin.lon + pt[0] / proj.meters_per_deg_lon;
+    const lat = proj.origin.lat + pt[1] / proj.meters_per_deg_lat;
+    mapRef.current.easeTo({ center: [lon, lat], duration: 0, animate: false });
+  }, []);
 
   const pushDeckLayers = useCallback((timeSec: number) => {
     const overlay = overlayRef.current;
@@ -323,10 +362,18 @@ export function MapCanvas() {
         liveTimeRef.current = state.simTimeSec;
         if (!state.isPlaying) {
           pushDeckLayers(state.simTimeSec);
+          centerOnFollowedAgent(state.simTimeSec, true);
         }
       }
     });
-  }, [pushDeckLayers]);
+  }, [pushDeckLayers, centerOnFollowedAgent]);
+
+  // Snap camera immediately when Follow Camera is toggled ON (even while paused!)
+  useEffect(() => {
+    if (followAgent && followedSlot >= 0) {
+      centerOnFollowedAgent(liveTimeRef.current, true);
+    }
+  }, [followAgent, followedSlot, centerOnFollowedAgent]);
 
   // True 60 FPS GPU playback loop: updates TripsLayer directly on deck.gl,
   // while throttling Zustand store updates (for TimelineDock clock/slider) to ~10 Hz
@@ -348,26 +395,8 @@ export function MapCanvas() {
 
       pushDeckLayers(nextTime);
 
-      // Smooth 60fps Follow Camera when tracking an inspected agent!
-      if (
-        followAgentRef.current &&
-        inspectedAgentRef.current &&
-        rawTrajectoriesRef.current &&
-        activeCityRef.current &&
-        mapRef.current
-      ) {
-        const pt = sampleTrajectoryAtTime(
-          rawTrajectoriesRef.current,
-          inspectedAgentRef.current.selected_trip_id,
-          nextTime,
-        );
-        if (pt) {
-          const proj = activeCityRef.current.meta.proj;
-          const lon = proj.origin.lon + pt[0] / proj.meters_per_deg_lon;
-          const lat = proj.origin.lat + pt[1] / proj.meters_per_deg_lat;
-          mapRef.current.setCenter([lon, lat]);
-        }
-      }
+      // Smooth O(1) Follow Camera without fighting user zoom/scroll!
+      centerOnFollowedAgent(nextTime, false);
 
       const nextBin = Math.floor(nextTime / 900);
       if (now - lastStoreSyncTs >= 100 || nextBin !== lastSyncedBin) {
@@ -402,28 +431,48 @@ export function MapCanvas() {
     const overlay = new MapboxOverlay({
       interleaved: false,
       layers: [],
+      onClick: (info) => {
+        if (info.picked) return;
+        if (
+          selectionModeRef.current ||
+          editorToolRef.current !== "inspect" ||
+          !simResultRef.current ||
+          !info.coordinate
+        ) {
+          return;
+        }
+        void runSelectLinkFnRef.current(info.coordinate[0], info.coordinate[1]);
+      },
     });
 
     map.addControl(overlay as unknown as maplibregl.IControl);
     map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "bottom-right");
 
     const onMoveEnd = () => {
+      if (followAgentRef.current) return;
       const c = map.getCenter();
       setMapCenter(c.lng, c.lat);
     };
+    const onUserInteract = () => {
+      if (followAgentRef.current) {
+        setFollowAgent(false);
+      }
+    };
     map.on("moveend", onMoveEnd);
+    map.on("dragstart", onUserInteract);
 
     mapRef.current = map;
     overlayRef.current = overlay;
 
     return () => {
       map.off("moveend", onMoveEnd);
+      map.off("dragstart", onUserInteract);
       overlay.finalize();
       map.remove();
       mapRef.current = null;
       overlayRef.current = null;
     };
-  }, [setMapCenter]);
+  }, [setMapCenter, setFollowAgent]);
 
   // Respond to camera jump requests
   useEffect(() => {
@@ -508,11 +557,6 @@ export function MapCanvas() {
         void placeDemandBrushAt(lon, lat);
       } else if (editorTool === "isochrone") {
         void computeIsochroneAt(lon, lat);
-      } else if (editorTool === "inspect" && simResult) {
-        // Trigger Select-Link Bottleneck X-Ray ONLY when user clicked road/map (not a deck.gl stop/line/comet!)
-        if (performance.now() - lastDeckClickTsRef.current > 90) {
-          void runSelectLinkAt(lon, lat);
-        }
       }
     };
 
@@ -632,7 +676,7 @@ export function MapCanvas() {
             coordinateOrigin: origin,
             extruded: true,
             wireframe: false,
-            pickable: true,
+            pickable: false,
             onHover: (info) => {
               if (info.object) {
                 const z = info.object;

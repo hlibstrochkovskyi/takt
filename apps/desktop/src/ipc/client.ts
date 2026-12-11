@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   decodeEdgeLoadsBinary,
   decodeRoadsBinary,
@@ -138,13 +138,13 @@ export async function cancelSimulation(): Promise<void> {
   return invoke<void>("cancel_simulation");
 }
 
-export async function getEdgeLoadsBinary(): Promise<DecodedEdgeLoads> {
-  const raw = await invoke<ArrayBuffer>("get_edge_loads_bin");
+export async function getEdgeLoadsBinary(runId?: number): Promise<DecodedEdgeLoads> {
+  const raw = await invoke<ArrayBuffer>("get_edge_loads_bin", { runId: runId ?? null });
   return decodeEdgeLoadsBinary(raw);
 }
 
-export async function getTrajectoriesBinary(): Promise<DecodedTrajectories> {
-  const raw = await invoke<ArrayBuffer>("get_trajectories_bin");
+export async function getTrajectoriesBinary(runId?: number): Promise<DecodedTrajectories> {
+  const raw = await invoke<ArrayBuffer>("get_trajectories_bin", { runId: runId ?? null });
   return decodeTrajectoriesBinary(raw);
 }
 
@@ -425,4 +425,18 @@ export async function selectLinkAnalysis(
 
 export async function inspectAgent(tripId: number): Promise<AgentTourDto | null> {
   return invoke<AgentTourDto | null>("inspect_agent", { tripId });
+}
+
+export async function saveHtmlReportDialog(
+  defaultPath: string,
+  html: string,
+): Promise<boolean> {
+  const path = await save({
+    defaultPath,
+    title: "Save Takt Case Study Report",
+    filters: [{ name: "HTML Report", extensions: ["html"] }],
+  });
+  if (!path) return false;
+  await invoke<void>("save_html_report", { path, html });
+  return true;
 }

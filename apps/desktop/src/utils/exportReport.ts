@@ -65,7 +65,7 @@ export function buildTaktCaseStudyHtml(params: {
 
   const diffSection = diff
     ? `<section class="card">
-        <h2>A/B Scenario Impact vs ${esc(diff.baseline_name)}</h2>
+        <h2>A/B Scenario Impact vs ${esc(diff.baseline_name)}${diff.demand_changed ? ` <span class="badge" style="color:#fbbf24;margin-left:8px">DEMAND CHANGED (${esc(diff.candidate_name)})</span>` : ""}</h2>
         <div class="grid4">
           <div class="kpi"><span>Δ Avg Time</span><strong class="${diff.delta_avg_travel_time_min <= 0 ? "pos" : "neg"}">${diff.delta_avg_travel_time_min >= 0 ? "+" : ""}${diff.delta_avg_travel_time_min.toFixed(2)} min</strong></div>
           <div class="kpi"><span>Δ Transit Share</span><strong class="${diff.delta_transit_share_pct >= 0 ? "pos" : "neg"}">${diff.delta_transit_share_pct >= 0 ? "+" : ""}${diff.delta_transit_share_pct.toFixed(1)} pp</strong></div>

@@ -55,6 +55,18 @@ export interface HoverInfo extends ElevationSample {
   lat: number;
 }
 
+export interface SimRunProvenance {
+  runId: number;
+  population: number;
+  cordonEnabled: boolean;
+  cordonTollUsd: number;
+  cordonRadiusM: number;
+  brushCount: number;
+  transitSnapshot: TransitNetworkSnapshotDto | null;
+}
+
+let xraySeqCounter = 0;
+
 interface AppStoreState {
   cachedCities: CachedCitySummary[];
   activeCity: LoadedCityPayload | null;
@@ -62,6 +74,8 @@ interface AppStoreState {
 
   // Stage 2: Demand & 24h Simulation state
   simResult: SimulationPayload | null;
+  simRunProvenance: SimRunProvenance | null;
+  simInputEpoch: number;
   edgeLoads: DecodedEdgeLoads | null;
   baselineEdgeLoads: DecodedEdgeLoads | null;
   trajectories: DecodedTrajectories | null;
@@ -238,7 +252,7 @@ interface AppStoreState {
   inspectAgentByTripId: (tripId: number) => Promise<void>;
   clearInspectedAgent: () => void;
   setFollowAgent: (v: boolean) => void;
-  exportCaseStudyReport: () => void;
+  exportCaseStudyReport: () => Promise<void>;
 
   setSelectionMode: (active: boolean) => void;
   setSelectedBbox: (bbox: BBox | null) => void;
@@ -266,6 +280,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   roadBuffers: null,
 
   simResult: null,
+  simRunProvenance: null,
+  simInputEpoch: 0,
   edgeLoads: null,
   baselineEdgeLoads: null,
   trajectories: null,
@@ -431,6 +447,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         pinnedBaselineName: null,
         scenarioDiff: null,
         simResult: null,
+        simRunProvenance: null,
         simStale: false,
         simPopulation: payload.stats.estimated_population || 60_000,
         demandBrushes: [],
@@ -518,6 +535,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         pinnedBaselineName: null,
         scenarioDiff: null,
         simResult: null,
+        simRunProvenance: null,
         simStale: false,
         simPopulation: payload.stats.estimated_population || 60_000,
         demandBrushes: [],
@@ -609,6 +627,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         pinnedBaselineName: null,
         scenarioDiff: null,
         simResult: null,
+        simRunProvenance: null,
         simStale: false,
         simPopulation: payload.stats.estimated_population || 60_000,
         demandBrushes: [],
@@ -685,6 +704,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         pinnedBaselineName: null,
         scenarioDiff: null,
         simResult: null,
+        simRunProvenance: null,
         simStale: false,
         simPopulation: payload.stats.estimated_population || 60_000,
         demandBrushes: [],
@@ -725,11 +745,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       cordonEnabled,
       cordonRadiusM,
       cordonTollUsd,
+      demandBrushes,
+      transitSnapshot,
+      simInputEpoch,
     } = get();
     if (!activeCity) {
       set({ error: "Load or ingest a city before running simulation." });
       return;
     }
+    const startCityId = activeCity.meta.id;
+    const startEpoch = simInputEpoch;
+    const snapTransitAtStart = transitSnapshot;
+    const brushCountAtStart = demandBrushes.length;
     set({
       error: null,
       isSimulating: true,
@@ -756,16 +783,32 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         cordonRadiusM,
         cordonTollUsd,
       });
+      if (get().activeCity?.meta.id !== startCityId) {
+        return;
+      }
       const [edgeLoads, trajectories] = await Promise.all([
-        api.getEdgeLoadsBinary(),
-        api.getTrajectoriesBinary(),
+        api.getEdgeLoadsBinary(result.run_id),
+        api.getTrajectoriesBinary(result.run_id),
       ]);
+      if (get().activeCity?.meta.id !== startCityId) {
+        return;
+      }
       const prevColorMode = get().colorMode;
       const keepDelta =
         prevColorMode === "delta" && get().baselineEdgeLoads !== null;
+      const inputsChangedInFlight = get().simInputEpoch !== startEpoch;
       set({
         simResult: result,
-        simStale: false,
+        simRunProvenance: {
+          runId: result.run_id,
+          population: simPopulation,
+          cordonEnabled,
+          cordonTollUsd,
+          cordonRadiusM,
+          brushCount: brushCountAtStart,
+          transitSnapshot: snapTransitAtStart,
+        },
+        simStale: inputsChangedInFlight,
         selectLinkResult: null,
         inspectedAgent: null,
         followAgent: false,
@@ -779,6 +822,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       });
       await Promise.all([get().refreshEconomics(), get().refreshScenarioDiff()]);
     } catch (err) {
+      if (get().activeCity?.meta.id !== startCityId) {
+        return;
+      }
       set({ error: String(err), isSimulating: false, simProgress: null });
     }
   },
@@ -787,7 +833,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await api.cancelSimulation();
   },
 
-  setSimPopulation: (pop) => set({ simPopulation: pop, simStale: get().simResult !== null }),
+  setSimPopulation: (pop) =>
+    set((s) => ({
+      simPopulation: pop,
+      simInputEpoch: s.simInputEpoch + 1,
+      simStale: s.simResult !== null,
+    })),
   setSimIters: (iters) => set({ simIters: iters }),
   setMaxVisualTrips: (n) => set({ maxVisualTrips: Math.max(4_000, Math.min(60_000, Math.round(n))) }),
   setSimProgress: (p) => set({ simProgress: p }),
@@ -823,6 +874,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       });
       set((s) => ({
         demandBrushes: brushes,
+        simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
         error: null,
       }));
@@ -835,6 +887,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       await api.clearDemandBrushes();
       set((s) => ({
         demandBrushes: [],
+        simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
         error: null,
       }));
@@ -1111,20 +1164,35 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setOptWeight: (key, val) =>
     set((s) => ({ optWeights: { ...s.optWeights, [key]: val } })),
   setOptProgress: (p) =>
-    set((s) => ({
-      optProgress: p,
-      optPreviewLines: p
-        ? p.preview_lines && p.preview_lines.length > 0
-          ? p.preview_lines
-          : s.optPreviewLines
-        : [],
-    })),
+    set((s) => {
+      if (!p) return { optProgress: null, optPreviewLines: [] };
+      if (!s.isOptimizing) return s;
+      return {
+        optProgress: p,
+        optPreviewLines:
+          p.preview_lines !== undefined && p.preview_lines !== null
+            ? p.preview_lines
+            : s.optPreviewLines,
+      };
+    }),
   setCordonEnabled: (v) =>
-    set((s) => ({ cordonEnabled: v, simStale: s.simResult !== null })),
+    set((s) => ({
+      cordonEnabled: v,
+      simInputEpoch: s.simInputEpoch + 1,
+      simStale: s.simResult !== null,
+    })),
   setCordonRadiusM: (r) =>
-    set((s) => ({ cordonRadiusM: r, simStale: s.simResult !== null && s.cordonEnabled })),
+    set((s) => ({
+      cordonRadiusM: r,
+      simInputEpoch: s.cordonEnabled ? s.simInputEpoch + 1 : s.simInputEpoch,
+      simStale: s.simResult !== null && s.cordonEnabled,
+    })),
   setCordonTollUsd: (toll) =>
-    set((s) => ({ cordonTollUsd: toll, simStale: s.simResult !== null && s.cordonEnabled })),
+    set((s) => ({
+      cordonTollUsd: toll,
+      simInputEpoch: s.cordonEnabled ? s.simInputEpoch + 1 : s.simInputEpoch,
+      simStale: s.simResult !== null && s.cordonEnabled,
+    })),
 
   refreshEconomics: async () => {
     if (!get().activeCity) return;
@@ -1220,6 +1288,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         appliedParetoId: solutionId,
         selectedLineId: null,
         selectedLineProfile: null,
+        inspectedStop: null,
+        simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
         error: null,
       }));
@@ -1307,8 +1377,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   runSelectLinkAt: async (lon, lat) => {
     const { activeCity, simResult } = get();
     if (!activeCity || !simResult) return;
+    const seq = ++xraySeqCounter;
+    const startCityId = activeCity.meta.id;
+    const startRunId = simResult.run_id;
     try {
       const res = await api.selectLinkAnalysis(lon, lat);
+      const cur = get();
+      if (
+        seq !== xraySeqCounter ||
+        cur.activeCity?.meta.id !== startCityId ||
+        cur.simResult?.run_id !== startRunId
+      ) {
+        return;
+      }
       set({
         selectLinkResult: res,
         inspectedStop: null,
@@ -1317,10 +1398,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         error: null,
       });
     } catch (err) {
-      set({ error: String(err) });
+      if (seq === xraySeqCounter) {
+        set({ error: String(err) });
+      }
     }
   },
-  clearSelectLink: () => set({ selectLinkResult: null }),
+  clearSelectLink: () => {
+    xraySeqCounter++;
+    set({ selectLinkResult: null });
+  },
   buildLineFromSelectLink: async (mode) => {
     const { selectLinkResult, transitSnapshot } = get();
     if (!selectLinkResult || selectLinkResult.suggested_corridor_lonlat.length < 2) return;
@@ -1338,6 +1424,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       set((s) => ({
         transitSnapshot: snap,
         selectLinkResult: null,
+        inspectedStop: null,
+        simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
         error: null,
       }));
@@ -1346,17 +1434,32 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       set({ error: String(err) });
     }
   },
-  inspectTransitStop: (stop) =>
+  inspectTransitStop: (stop) => {
+    xraySeqCounter++;
     set({
       inspectedStop: stop,
       selectLinkResult: null,
       inspectedAgent: null,
       followAgent: false,
-    }),
+    });
+  },
   inspectAgentByTripId: async (tripId) => {
     if (tripId === 0xffffffff) return;
+    const { activeCity, simResult } = get();
+    if (!activeCity || !simResult) return;
+    const seq = ++xraySeqCounter;
+    const startCityId = activeCity.meta.id;
+    const startRunId = simResult.run_id;
     try {
       const tour = await api.inspectAgent(tripId);
+      const cur = get();
+      if (
+        seq !== xraySeqCounter ||
+        cur.activeCity?.meta.id !== startCityId ||
+        cur.simResult?.run_id !== startRunId
+      ) {
+        return;
+      }
       if (tour) {
         set({
           inspectedAgent: tour,
@@ -1367,15 +1470,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         });
       }
     } catch (err) {
-      set({ error: String(err) });
+      if (seq === xraySeqCounter) {
+        set({ error: String(err) });
+      }
     }
   },
-  clearInspectedAgent: () => set({ inspectedAgent: null, followAgent: false }),
+  clearInspectedAgent: () => {
+    xraySeqCounter++;
+    set({ inspectedAgent: null, followAgent: false });
+  },
   setFollowAgent: (v) => set({ followAgent: v }),
-  exportCaseStudyReport: () => {
+  exportCaseStudyReport: async () => {
     const {
       activeCity,
       simResult,
+      simRunProvenance,
       transitSnapshot,
       economicsSummary,
       scenarioDiff,
@@ -1386,20 +1495,30 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       demandBrushes,
     } = get();
     if (!activeCity || !simResult) return;
+    const prov = simRunProvenance;
     const html = buildTaktCaseStudyHtml({
       city: activeCity,
       sim: simResult,
-      transit: transitSnapshot,
+      transit: prov ? prov.transitSnapshot : transitSnapshot,
       economics: economicsSummary,
       diff: scenarioDiff,
-      population: simPopulation,
-      cordonEnabled,
-      cordonTollUsd,
-      cordonRadiusM,
-      brushCount: demandBrushes.length,
+      population: prov ? prov.population : simPopulation,
+      cordonEnabled: prov ? prov.cordonEnabled : cordonEnabled,
+      cordonTollUsd: prov ? prov.cordonTollUsd : cordonTollUsd,
+      cordonRadiusM: prov ? prov.cordonRadiusM : cordonRadiusM,
+      brushCount: prov ? prov.brushCount : demandBrushes.length,
     });
     const slug = activeCity.meta.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-    triggerHtmlDownload(`takt-report-${slug || "city"}.html`, html);
+    const filename = `takt-report-${slug || "city"}.html`;
+    try {
+      if (api.isTauriRuntime()) {
+        await api.saveHtmlReportDialog(filename, html);
+      } else {
+        triggerHtmlDownload(filename, html);
+      }
+    } catch (err) {
+      set({ error: String(err) });
+    }
   },
 
   setSelectionMode: (active) =>

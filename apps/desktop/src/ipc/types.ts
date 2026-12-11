@@ -177,6 +177,7 @@ export interface SimProgress {
 }
 
 export interface SimulationPayload {
+  run_id: number;
   metrics: SimMetrics;
   patterns: DemandPatterns;
   timings: StageTiming[];
@@ -488,6 +489,7 @@ export interface ScenarioDiff {
   delta_annual_opex_m: number;
   delta_npv_net_m: number;
   delta_annual_co2_saved_tons: number;
+  demand_changed?: boolean;
 }
 
 // Stage 5: RL Neural Policy Plug-in (.onnx / .json)

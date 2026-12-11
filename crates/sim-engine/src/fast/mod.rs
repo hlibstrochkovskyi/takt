@@ -86,6 +86,9 @@ struct OdEntry {
     /// Shared immutable directed road edges on the baseline car route (zero-copy across periods!).
     car_edges: Arc<[EdgeId]>,
     walk_time_s: Option<f32>,
+    /// Pre-classified per-trip cordon toll in generalized minutes (computed from exact road nodes,
+    /// matching Meso even for intra-zone or near-boundary trips!).
+    cordon_toll_min: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -296,16 +299,31 @@ impl FastEvalContext {
             })
             .collect();
 
-        // Aggregate trips by `(oz, dz, period)` and track distinct destination zones per origin zone
+        // Aggregate trips by `(oz, dz, period, tolled)` classifying cordon exposure from exact road nodes!
         let scale = demand.trips.agent_scale.max(1) as f32;
-        let mut od_counts: BTreeMap<(u16, u16, usize), f32> = BTreeMap::new();
+        let mut od_counts: BTreeMap<(u16, u16, usize, bool), f32> = BTreeMap::new();
         let mut origin_dests: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
         let mut total_trips = 0.0f64;
+        let toll_min_if_crossed = if sim_config.cordon_toll_usd > 0.0
+            && sim_config.cordon_radius_m > 10.0
+            && sim_config.cordon_center.is_some()
+        {
+            (sim_config.cordon_toll_usd / sim_config.value_of_time_usd_per_hr.max(5.0)) * 60.0
+        } else {
+            0.0
+        };
         for ti in 0..demand.trips.len() {
             let oz = demand.trips.origin_zone[ti];
             let dz = demand.trips.dest_zone[ti];
             let p = routing_period(demand.trips.departure_s[ti]);
-            *od_counts.entry((oz, dz, p)).or_insert(0.0) += scale;
+            let tolled = if toll_min_if_crossed > 0.0 {
+                let o_xy = world.graph.node_xy[demand.trips.origin_node[ti].as_usize()];
+                let d_xy = world.graph.node_xy[demand.trips.dest_node[ti].as_usize()];
+                car_cordon_toll_min(o_xy, d_xy, &sim_config) > 0.0
+            } else {
+                false
+            };
+            *od_counts.entry((oz, dz, p, tolled)).or_insert(0.0) += scale;
             origin_dests.entry(oz).or_default().push(dz);
             total_trips += scale as f64;
         }
@@ -393,7 +411,7 @@ impl FastEvalContext {
 
         // Build `(oz, period)` buckets using period-specific road times (measured Meso OR BPR baseline!)
         let mut grouped: BTreeMap<(u16, usize), Vec<OdEntry>> = BTreeMap::new();
-        for ((oz, dz, p), reps) in od_counts {
+        for ((oz, dz, p, tolled), reps) in od_counts {
             let o_xy = zone_centers[oz as usize];
             let d_xy = zone_centers[dz as usize];
             let straight = o_xy.distance_to(d_xy);
@@ -430,6 +448,7 @@ impl FastEvalContext {
                 car_dist_m,
                 car_edges,
                 walk_time_s,
+                cordon_toll_min: if tolled { toll_min_if_crossed } else { 0.0 },
             });
         }
 
@@ -599,10 +618,9 @@ impl FastEvalContext {
                             (Some(base_s), None) => Some(base_s),
                             _ => None,
                         };
-                        let cordon_min =
-                            car_cordon_toll_min(b.origin_xy, e.dest_xy, &self.sim_config);
-                        let car_gen = car_s
-                            .map(|s| car_generalized_cost_min(s, &self.sim_config) + cordon_min);
+                        let car_gen = car_s.map(|s| {
+                            car_generalized_cost_min(s, &self.sim_config) + e.cordon_toll_min
+                        });
                         let walk_gen = e
                             .walk_time_s
                             .map(|ws| walk_generalized_cost_min(ws, &self.sim_config));

@@ -11,20 +11,25 @@ export function App() {
   const setOptProgress = useAppStore((s) => s.setOptProgress);
 
   useEffect(() => {
+    let disposed = false;
     void refreshCities();
     let unlistenIngest: (() => void) | undefined;
     let unlistenSim: (() => void) | undefined;
     let unlistenOpt: (() => void) | undefined;
     void onIngestProgress((p) => setIngestProgress(p)).then((fn) => {
-      unlistenIngest = fn;
+      if (disposed) fn();
+      else unlistenIngest = fn;
     });
     void onSimProgress((p) => setSimProgress(p)).then((fn) => {
-      unlistenSim = fn;
+      if (disposed) fn();
+      else unlistenSim = fn;
     });
     void onOptProgress((p) => setOptProgress(p)).then((fn) => {
-      unlistenOpt = fn;
+      if (disposed) fn();
+      else unlistenOpt = fn;
     });
     return () => {
+      disposed = true;
       if (unlistenIngest) unlistenIngest();
       if (unlistenSim) unlistenSim();
       if (unlistenOpt) unlistenOpt();
