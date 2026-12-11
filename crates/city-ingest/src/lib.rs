@@ -331,6 +331,7 @@ mod tests {
         raw.building_ways.push(OsmBuildingWay {
             osm_id: 200,
             node_ids: vec![10, 11, 12, 13],
+            precomputed_footprint: None,
             building: "yes".into(),
             amenity: None,
             office: None,

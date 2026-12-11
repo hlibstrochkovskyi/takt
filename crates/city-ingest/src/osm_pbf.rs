@@ -261,6 +261,7 @@ pub fn parse_osm_pbf(
                                 raw.building_ways.push(OsmBuildingWay {
                                     osm_id: w.id(),
                                     node_ids: raw_refs,
+                                    precomputed_footprint: None,
                                     building: bldg.to_string(),
                                     amenity,
                                     office,

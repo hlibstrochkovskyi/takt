@@ -134,18 +134,29 @@ pub fn extract_buildings_and_pois(
     }
     let mut projected_bldgs = Vec::with_capacity(sorted_buildings.len());
     for b in sorted_buildings {
-        if b.node_ids.iter().any(|id| !raw.nodes.contains_key(id)) {
-            continue;
-        }
-        let ring: Vec<MetersXY> = b
-            .node_ids
-            .iter()
-            .map(|id| proj.to_local(raw.nodes[id]))
-            .collect();
-        if ring.len() < 3 {
-            continue;
-        }
-        let (area, centroid) = polygon_area_and_centroid(&ring);
+        let (area, centroid) = if let Some((center_ll, sw_ll, ne_ll)) = b.precomputed_footprint {
+            let c = proj.to_local(center_ll);
+            let sw = proj.to_local(sw_ll);
+            let ne = proj.to_local(ne_ll);
+            let w = (ne.x - sw.x).abs();
+            let h = (ne.y - sw.y).abs();
+            // Typical oriented-bbox fill ratio for urban building footprints (~0.72)
+            let est_area = (w * h * 0.72).max(16.0);
+            (est_area, c)
+        } else {
+            if b.node_ids.iter().any(|id| !raw.nodes.contains_key(id)) {
+                continue;
+            }
+            let ring: Vec<MetersXY> = b
+                .node_ids
+                .iter()
+                .map(|id| proj.to_local(raw.nodes[id]))
+                .collect();
+            if ring.len() < 3 {
+                continue;
+            }
+            polygon_area_and_centroid(&ring)
+        };
         if area < 15.0 {
             continue;
         }

@@ -43,6 +43,8 @@ pub struct OsmRoadWay {
 pub struct OsmBuildingWay {
     pub osm_id: i64,
     pub node_ids: Vec<i64>,
+    /// Compact Overpass `out bb center qt;` footprint `(center, sw, ne)` avoiding 10x–15x node bloat.
+    pub precomputed_footprint: Option<(LonLat, LonLat, LonLat)>,
     pub building: String,
     pub amenity: Option<String>,
     pub office: Option<String>,

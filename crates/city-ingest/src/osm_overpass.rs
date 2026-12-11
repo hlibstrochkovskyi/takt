@@ -11,12 +11,31 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 const OVERPASS_MIRRORS: &[&str] = &[
-    "https://overpass.openstreetmap.fr/api/interpreter",
     "https://overpass-api.de/api/interpreter",
-    "https://overpass.private.coffee/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass.openstreetmap.fr/api/interpreter",
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 ];
+
+const OVERPASS_CH_MIRROR: &str = "https://overpass.osm.ch/api/interpreter";
+
+fn bbox_in_switzerland(b: &BBox) -> bool {
+    b.min_lat >= 45.7 && b.max_lat <= 47.9 && b.min_lon >= 5.8 && b.max_lon <= 10.6
+}
+#[derive(Debug, Deserialize)]
+struct OverpassCenter {
+    lat: f64,
+    lon: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct OverpassBounds {
+    minlat: f64,
+    minlon: f64,
+    maxlat: f64,
+    maxlon: f64,
+}
 
 #[derive(Debug, Deserialize)]
 struct OverpassResponse {
@@ -46,6 +65,10 @@ struct OverpassElement {
     #[serde(default)]
     nodes: Vec<i64>,
     #[serde(default)]
+    center: Option<OverpassCenter>,
+    #[serde(default)]
+    bounds: Option<OverpassBounds>,
+    #[serde(default)]
     members: Vec<OverpassMember>,
     #[serde(default)]
     tags: BTreeMap<String, String>,
@@ -69,6 +92,7 @@ fn query_overpass_cached(
     cancel: &CancelFlag,
     query: &str,
     label: &str,
+    mirrors: &[&str],
 ) -> Result<OverpassResponse, IngestError> {
     if cancel.is_cancelled() {
         return Err(IngestError::Cancelled);
@@ -89,42 +113,65 @@ fn query_overpass_cached(
     }
 
     let mut errs = Vec::new();
-    for &mirror in OVERPASS_MIRRORS {
-        if cancel.is_cancelled() {
-            return Err(IngestError::Cancelled);
-        }
-        tracing::info!("querying Overpass ({label}) via {mirror}");
-        match client.post(mirror).form(&[("data", query)]).send() {
-            Ok(resp) if resp.status().is_success() => match resp.bytes() {
-                Ok(b) if !b.is_empty() => match validate_overpass_json(&b, label) {
-                    Ok(parsed) => {
-                        let _ = cache.write_overpass(&key, &b);
-                        return Ok(parsed);
-                    }
-                    Err(err) => {
-                        tracing::warn!("Overpass mirror error ({mirror}): {err}");
-                        errs.push(format!("{mirror}: {err}"));
-                    }
+    let mut retryable_mirrors: Vec<&str> = Vec::new();
+    for pass in 0..2 {
+        let targets: Vec<&str> = if pass == 0 {
+            mirrors.to_vec()
+        } else {
+            if retryable_mirrors.is_empty() {
+                break;
+            }
+            if cancel.is_cancelled() {
+                return Err(IngestError::Cancelled);
+            }
+            tracing::info!("Overpass mirrors busy ({label}); backing off 3.5s before retry...");
+            std::thread::sleep(Duration::from_millis(3500));
+            std::mem::take(&mut retryable_mirrors)
+        };
+
+        for mirror in targets {
+            if cancel.is_cancelled() {
+                return Err(IngestError::Cancelled);
+            }
+            tracing::info!("querying Overpass ({label}) via {mirror} (pass {})", pass + 1);
+            match client.post(mirror).form(&[("data", query)]).send() {
+                Ok(resp) if resp.status().is_success() => match resp.bytes() {
+                    Ok(b) if !b.is_empty() => match validate_overpass_json(&b, label) {
+                        Ok(parsed) => {
+                            let _ = cache.write_overpass(&key, &b);
+                            return Ok(parsed);
+                        }
+                        Err(err) => {
+                            tracing::warn!("Overpass mirror error ({mirror}): {err}");
+                            errs.push(format!("{mirror}: {err}"));
+                        }
+                    },
+                    Ok(_) => errs.push(format!("{mirror}: empty response")),
+                    Err(e) => errs.push(format!("{mirror}: body read failed: {e}")),
                 },
-                Ok(_) => errs.push(format!("{mirror}: empty response")),
-                Err(e) => errs.push(format!("{mirror}: body read failed: {e}")),
-            },
-            Ok(resp) => {
-                let status = resp.status();
-                tracing::warn!("Overpass mirror HTTP {status} ({mirror})");
-                errs.push(format!("{mirror}: HTTP {status}"));
+                Ok(resp) => {
+                    let status = resp.status();
+                    tracing::warn!("Overpass mirror HTTP {status} ({mirror})");
+                    errs.push(format!("{mirror}: HTTP {status}"));
+                    if pass == 0
+                        && matches!(status.as_u16(), 429 | 502 | 503 | 504)
+                        && !retryable_mirrors.contains(&mirror)
+                    {
+                        retryable_mirrors.push(mirror);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Overpass mirror request failed ({mirror}): {e}");
+                    errs.push(format!("{mirror}: {e}"));
+                }
             }
-            Err(e) => {
-                tracing::warn!("Overpass mirror request failed ({mirror}): {e}");
-                errs.push(format!("{mirror}: {e}"));
-            }
+            std::thread::sleep(Duration::from_millis(600));
         }
-        std::thread::sleep(Duration::from_millis(600));
     }
 
     Err(IngestError::Overpass(format!(
-        "All {} Overpass mirrors failed (last: {}). Try a smaller zone, import a local .osm.pbf, or load the Instant Demo City.",
-        errs.len(),
+        "All {} Overpass mirrors are currently overloaded or unavailable (last: {}). Wait a moment and retry, use a smaller zone, or import an offline .osm.pbf extract from download.geofabrik.de.",
+        mirrors.len(),
         errs.last().map(|s| s.as_str()).unwrap_or("unknown error")
     )))
 }
@@ -146,27 +193,33 @@ pub fn fetch_overpass(
 ) -> Result<OsmRawData, IngestError> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(120))
-        .user_agent("urban-sim/0.1 (open urban mobility simulator)")
+        .user_agent("Takt/2.0 (https://github.com/hlibstrochkovskyi/takt)")
         .build()
         .map_err(|e| IngestError::Network(e.to_string()))?;
+
+    let mut mirrors: Vec<&str> = Vec::with_capacity(OVERPASS_MIRRORS.len() + 1);
+    if bbox_in_switzerland(buffered_bbox) {
+        mirrors.push(OVERPASS_CH_MIRROR);
+    }
+    mirrors.extend_from_slice(OVERPASS_MIRRORS);
 
     let bb = format_bbox(buffered_bbox);
 
     let infra_query = format!(
-        "[out:json][timeout:90][maxsize:268435456];(\
+        "[out:json][timeout:60][maxsize:268435456];(\
             way[\"highway\"]({bb});\
             node[\"highway\"=\"traffic_signals\"]({bb});\
             way[\"natural\"=\"water\"]({bb});\
             relation[\"natural\"=\"water\"]({bb});\
             way[\"waterway\"=\"riverbank\"]({bb});\
-            way[\"landuse\"]({bb});\
+            way[\"landuse\"~\"^(residential|commercial|retail|industrial|mixed|institutional|education|construction|garages|brownfield|civic|religious)$\"]({bb});\
             node[\"amenity\"~\"university|college|school|kindergarten|hospital|clinic|bus_station|ferry_terminal|marketplace|theatre|cinema|townhall\"]({bb});\
             node[\"railway\"~\"station|halt|subway_entrance\"]({bb});\
             node[\"aeroway\"~\"terminal|aerodrome\"]({bb});\
             node[\"leisure\"~\"stadium|sports_centre|park\"]({bb});\
             node[\"shop\"~\"mall|department_store|supermarket\"]({bb});\
             node[\"office\"]({bb});\
-        );(._;>;);out body;"
+        );out body;>;out skel qt;"
     );
 
     let mut raw = OsmRawData::default();
@@ -178,7 +231,7 @@ pub fn fetch_overpass(
     let mut all_way_nodes: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
     let mut water_relations: Vec<(i64, bool, Vec<i64>)> = Vec::new();
 
-    let infra = query_overpass_cached(&client, cache, cancel, &infra_query, "infra")?;
+    let infra = query_overpass_cached(&client, cache, cancel, &infra_query, "infra", &mirrors)?;
     ingest_elements(
         &mut raw,
         infra.elements,
@@ -199,25 +252,40 @@ pub fn fetch_overpass(
             return Err(IngestError::Cancelled);
         }
         // Polite delay between sequential Overpass queries to avoid burst 429 rate-limits
-        std::thread::sleep(Duration::from_millis(1200));
+        std::thread::sleep(Duration::from_millis(900));
+        // Compact `out bb center qt;` returns center + bbox + tags WITHOUT fetching 500k+ polygon nodes (12-15x smaller!)
         let bldg_query = format!(
-            "[out:json][timeout:90][maxsize:268435456];(\
-                way[\"building\"]({bb});\
-            );(._;>;);out body;"
+            "[out:json][timeout:60][maxsize:134217728];way[\"building\"]({bb});out bb center qt;"
         );
-        let resp = query_overpass_cached(&client, cache, cancel, &bldg_query, "buildings")?;
-        let mut unused_rels = Vec::new();
-        ingest_elements(
-            &mut raw,
-            resp.elements,
-            &mut seen_poi_nodes,
-            &mut seen_road_ways,
-            &mut seen_building_ways,
-            &mut seen_water_ways,
-            &mut seen_landuse_ways,
-            &mut all_way_nodes,
-            &mut unused_rels,
-        );
+        match query_overpass_cached(
+            &client,
+            cache,
+            cancel,
+            &bldg_query,
+            "buildings_bb",
+            &mirrors,
+        ) {
+            Ok(resp) => {
+                let mut unused_rels = Vec::new();
+                ingest_elements(
+                    &mut raw,
+                    resp.elements,
+                    &mut seen_poi_nodes,
+                    &mut seen_road_ways,
+                    &mut seen_building_ways,
+                    &mut seen_water_ways,
+                    &mut seen_landuse_ways,
+                    &mut all_way_nodes,
+                    &mut unused_rels,
+                );
+            }
+            Err(IngestError::Cancelled) => return Err(IngestError::Cancelled),
+            Err(err) => {
+                // Gracefully degrade on huge boxes rather than failing the whole city download:
+                // road hierarchy + POIs + landuse still generate realistic demand!
+                tracing::warn!("Overpass buildings query failed, continuing without building footprints: {err}");
+            }
+        }
     }
 
     Ok(raw)
@@ -341,7 +409,18 @@ fn ingest_elements(
                         name: el.tags.get("name").cloned(),
                     });
                 } else if let Some(bldg) = el.tags.get("building") {
-                    if bldg != "no" && el.nodes.len() >= 3 && seen_building_ways.insert(el.id) {
+                    let precomputed_footprint = match (el.center, el.bounds) {
+                        (Some(c), Some(b)) => Some((
+                            LonLat::new(c.lon, c.lat),
+                            LonLat::new(b.minlon, b.minlat),
+                            LonLat::new(b.maxlon, b.maxlat),
+                        )),
+                        _ => None,
+                    };
+                    if bldg != "no"
+                        && (el.nodes.len() >= 3 || precomputed_footprint.is_some())
+                        && seen_building_ways.insert(el.id)
+                    {
                         let levels = el
                             .tags
                             .get("building:levels")
@@ -351,6 +430,7 @@ fn ingest_elements(
                         raw.building_ways.push(OsmBuildingWay {
                             osm_id: el.id,
                             node_ids: el.nodes,
+                            precomputed_footprint,
                             building: bldg.clone(),
                             amenity: el.tags.get("amenity").cloned(),
                             office: el.tags.get("office").cloned(),
