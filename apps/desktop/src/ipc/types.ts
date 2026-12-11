@@ -75,6 +75,7 @@ export interface CityStatsDto {
   min_elev_m: number;
   max_elev_m: number;
   max_grade_pct: number;
+  estimated_population: number;
 }
 
 export interface StageTiming {
@@ -325,10 +326,28 @@ export type EditorTool =
   | "draw_brt"
   | "draw_bus"
   | "place_depot"
-  | "isochrone";
+  | "isochrone"
+  | "brush_demand";
 
-export type RoadColorMode = "roadClass" | "grade" | "congestion";
-export type H3MetricMode = "residents" | "jobs";
+export type RoadColorMode = "roadClass" | "grade" | "congestion" | "delta";
+export type H3MetricMode = "residents" | "jobs" | "balance";
+export type DemandBrushKind = "residents" | "jobs" | "mixed";
+
+export interface DemandBrushSpec {
+  center: MetersXY;
+  radius_m: number;
+  residents_multiplier: number;
+  jobs_multiplier: number;
+  added_residents: number;
+  added_jobs: number;
+}
+
+export interface DemandBrushEntry {
+  id: number;
+  label: string;
+  kind: DemandBrushKind;
+  brush: DemandBrushSpec;
+}
 
 // Stage 4: Economics, Lock & Optimize Pareto Front, A/B Scenario Diff
 export interface EconParamsRequest {
@@ -388,6 +407,13 @@ export interface ObjectiveWeights {
   co2_reduction: number;
 }
 
+export interface PreviewLineDto {
+  name: string;
+  mode: TransitMode;
+  color: [number, number, number];
+  path_xy: [number, number][];
+}
+
 export interface OptimizerProgress {
   iteration: number;
   total_iterations: number;
@@ -396,6 +422,7 @@ export interface OptimizerProgress {
   best_score: number;
   fraction: number;
   message: string;
+  preview_lines?: PreviewLineDto[] | null;
 }
 
 export interface FastEvalMetrics {
@@ -471,4 +498,52 @@ export interface PolicySummary {
   action_dim: number;
   layer_dims: number[];
   total_params: number;
+}
+
+// Phase 3: City X-Ray — Select-Link Analysis & Agent Tour Inspector
+export interface SelectLinkEdgeDto {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  flow_veh: number;
+  norm_flow: number;
+}
+
+export interface SelectLinkOdDto {
+  from_xy: [number, number];
+  to_xy: [number, number];
+  daily_vehicles: number;
+}
+
+export interface SelectLinkResultDto {
+  edge_id: number;
+  road_class: string;
+  click_xy: [number, number];
+  edge_length_m: number;
+  daily_vehicles: number;
+  peak_congestion_ratio: number;
+  compute_ms: number;
+  bundle_edges: SelectLinkEdgeDto[];
+  top_od_pairs: SelectLinkOdDto[];
+  suggested_corridor_lonlat: [number, number][];
+}
+
+export interface AgentLegDto {
+  trip_id: number;
+  purpose: string;
+  departure_s: number;
+  duration_min: number;
+  mode: string;
+  origin_xy: [number, number];
+  dest_xy: [number, number];
+  distance_km: number;
+}
+
+export interface AgentTourDto {
+  agent_id: number;
+  selected_trip_id: number;
+  primary_mode: string;
+  total_daily_travel_min: number;
+  legs: AgentLegDto[];
 }

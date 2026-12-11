@@ -1,8 +1,9 @@
 use crate::config::{
-    OptError, OptProgressSink, OptimizationResult, OptimizerConfig, OptimizerProgress,
+    OptError, OptProgressSink, OptimizationResult, OptimizerConfig, OptimizerProgress, PreviewLine,
 };
 use crate::corridors::{
     discover_candidate_corridors, pick_depot_site_near, precompute_depot_sites, CandidateCorridor,
+    CorridorRole,
 };
 use crate::pareto::{
     compute_weighted_score, select_pareto_alternatives, EvaluatedCandidate,
@@ -402,8 +403,47 @@ pub fn optimize_transit_network_with_policy(
     allowed.sort_by_key(|&m| mode_rank(m));
     allowed.dedup();
 
-    let emit = |iter: u32, total: u32, evals: u32, pareto_sz: usize, best: f64, msg: String| {
+    let extract_preview = |net: &TransitNetwork| -> Vec<PreviewLine> {
+        net.lines
+            .iter()
+            .filter_map(|l| {
+                let path_xy: Vec<[f32; 2]> = l
+                    .forward_stops
+                    .iter()
+                    .filter_map(|sid| net.stops.get(sid.as_usize()).map(|s| [s.xy.x, s.xy.y]))
+                    .collect();
+                if path_xy.len() < 2 {
+                    return None;
+                }
+                Some(PreviewLine {
+                    name: l.name.clone(),
+                    mode: l.mode,
+                    color: l.color,
+                    path_xy,
+                })
+            })
+            .collect()
+    };
+
+    let mut last_preview_emit = Instant::now() - std::time::Duration::from_secs(1);
+    let mut emit = |iter: u32,
+                    total: u32,
+                    evals: u32,
+                    pareto_sz: usize,
+                    best: f64,
+                    msg: String,
+                    preview_net: Option<&TransitNetwork>| {
         if let Some(ref cb) = progress {
+            let preview_lines = preview_net.and_then(|net| {
+                if last_preview_emit.elapsed() >= std::time::Duration::from_millis(220)
+                    || iter == total
+                {
+                    last_preview_emit = Instant::now();
+                    Some(extract_preview(net))
+                } else {
+                    None
+                }
+            });
             cb(OptimizerProgress {
                 iteration: iter,
                 total_iterations: total,
@@ -416,6 +456,7 @@ pub fn optimize_transit_network_with_policy(
                     (iter as f32 / total as f32).clamp(0.0, 1.0)
                 },
                 message: msg,
+                preview_lines,
             });
         }
     };
@@ -427,6 +468,7 @@ pub fn optimize_transit_network_with_policy(
         0,
         0.0,
         "Building fast BPR + RAPTOR evaluator & discovering H3 corridors...".into(),
+        None,
     );
 
     let fare_for_mode_choice = if config.econ.include_farebox_revenue {
@@ -446,7 +488,7 @@ pub fn optimize_transit_network_with_policy(
         .ok_or(OptError::Cancelled)?,
     );
 
-    let corridors = discover_candidate_corridors(world, demand, 14);
+    let corridors = discover_candidate_corridors(world, demand, 18);
     if corridors.is_empty() {
         return Err(OptError::NoCorridors);
     }
@@ -588,6 +630,59 @@ pub fn optimize_transit_network_with_policy(
             }
             seed_genomes.push(g);
         }
+
+        // Seed 6: Hierarchical Trunk + Hub-Snapped Feeders + Orbital Ring
+        let feeder_ring_ids: Vec<usize> = corridors
+            .iter()
+            .filter(|c| matches!(c.role, CorridorRole::Feeder | CorridorRole::Ring))
+            .map(|c| c.id)
+            .collect();
+        if !feeder_ring_ids.is_empty() && max_new >= 3 {
+            let mut g = Vec::new();
+            let trunk_pref = if allowed.contains(&TransitMode::Metro) {
+                TransitMode::Metro
+            } else if allowed.contains(&TransitMode::Brt) {
+                TransitMode::Brt
+            } else if allowed.contains(&TransitMode::Tram) {
+                TransitMode::Tram
+            } else {
+                TransitMode::Bus
+            };
+            let feeder_pref = if allowed.contains(&TransitMode::Bus) {
+                TransitMode::Bus
+            } else if allowed.contains(&TransitMode::Tram) {
+                TransitMode::Tram
+            } else {
+                trunk_pref
+            };
+            for c in corridors.iter().take(max_new.min(2)) {
+                if let Some(mode) = pick_feasible_mode_for_corridor(c, &allowed, trunk_pref) {
+                    g.push(UnlockedLineSpec {
+                        corridor_idx: c.id,
+                        mode,
+                        dedicated_lane: matches!(mode, TransitMode::Brt | TransitMode::Tram),
+                        tsp_enabled: true,
+                        peak_headway_s: ServiceProfile::default_for(mode).peak_headway_s,
+                    });
+                }
+            }
+            for &cid in feeder_ring_ids.iter().take(max_new.saturating_sub(g.len()).min(4)) {
+                if let Some(mode) =
+                    pick_feasible_mode_for_corridor(&corridors[cid], &allowed, feeder_pref)
+                {
+                    g.push(UnlockedLineSpec {
+                        corridor_idx: cid,
+                        mode,
+                        dedicated_lane: mode == TransitMode::Brt,
+                        tsp_enabled: true,
+                        peak_headway_s: ServiceProfile::default_for(mode).peak_headway_s,
+                    });
+                }
+            }
+            if !g.is_empty() {
+                seed_genomes.push(g);
+            }
+        }
     }
 
     // Stage A+: Hybrid RL Policy Rollouts (if an ONNX/JSON neural policy is attached!)
@@ -604,6 +699,7 @@ pub fn optimize_transit_network_with_policy(
                 0,
                 0.0,
                 format!("Running neural policy rollouts ({})...", pol.name),
+                None,
             );
             let mut rl_env = crate::rl_env::TransitDesignEnv::from_precomputed_borrowed(
                 world,
@@ -669,6 +765,7 @@ pub fn optimize_transit_network_with_policy(
         0,
         0.0,
         format!("Evaluating {} seed portfolios in parallel...", seed_genomes.len()),
+        None,
     );
     let seed_results: Vec<Option<(Vec<UnlockedLineSpec>, Vec<Option<usize>>, EvaluatedCandidate)>> =
         seed_genomes
@@ -725,14 +822,16 @@ pub fn optimize_transit_network_with_policy(
             archive.len().min(config.pareto_count),
             best_sc,
             format!("Synthesized seed portfolio {idx}..."),
+            best_state.as_ref().map(|b| &b.eval.network),
         );
     }
 
     // -----------------------------------------------------------------------
     // Stage B: Data-Driven Adaptive Large Neighborhood Search (ALNS)
     // -----------------------------------------------------------------------
-    // 7 operators: 0=AddLine, 1=RemoveWeakest, 2=UpgradeMode, 3=DowngradeMode, 4=TuneHeadway, 5=ToggleDedTsp, 6=SwapCorridor
-    let mut op_weights = [1.0f64; 7];
+    // 8 operators: 0=AddLine, 1=RemoveWeakest, 2=UpgradeMode, 3=DowngradeMode,
+    //              4=TuneHeadway, 5=ToggleDedTsp, 6=SwapCorridor, 7=AttachFeederToHub
+    let mut op_weights = [1.0f64; 8];
     let total_iters = if max_new == 0 { 0 } else { config.max_iterations };
 
     for iter in 1..=total_iters {
@@ -938,6 +1037,39 @@ pub fn optimize_transit_network_with_policy(
                     }
                 }
             }
+            // 7: Attach a Bus/Tram Feeder or Orbital Ring to connect neighborhoods into active hubs
+            7 if cand.len() < max_new => {
+                let unused_feeders: Vec<usize> = corridors
+                    .iter()
+                    .filter(|c| matches!(c.role, CorridorRole::Feeder | CorridorRole::Ring))
+                    .map(|c| c.id)
+                    .filter(|cid| !cand.iter().any(|l| l.corridor_idx == *cid))
+                    .collect();
+                if !unused_feeders.is_empty() {
+                    let pick = unused_feeders[rng_index(&mut rng, unused_feeders.len())];
+                    let pref = if allowed.contains(&TransitMode::Bus)
+                        && (rng.next_f32() < 0.65 || !allowed.contains(&TransitMode::Tram))
+                    {
+                        TransitMode::Bus
+                    } else if allowed.contains(&TransitMode::Tram) {
+                        TransitMode::Tram
+                    } else {
+                        allowed[0]
+                    };
+                    if let Some(mode) =
+                        pick_feasible_mode_for_corridor(&corridors[pick], &allowed, pref)
+                    {
+                        cand.push(UnlockedLineSpec {
+                            corridor_idx: pick,
+                            mode,
+                            dedicated_lane: mode == TransitMode::Brt,
+                            tsp_enabled: true,
+                            peak_headway_s: ServiceProfile::default_for(mode).peak_headway_s,
+                        });
+                        executed_op = Some(7);
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -999,7 +1131,8 @@ pub fn optimize_transit_network_with_policy(
             .as_ref()
             .map(|b| b.eval.score)
             .unwrap_or(f64::NEG_INFINITY);
-        if ev.score > best_score {
+        let improved_best = ev.score > best_score;
+        if improved_best {
             best_state = Some(SearchState {
                 genome: cand.clone(),
                 spec_lines: spec_lines.clone(),
@@ -1023,7 +1156,7 @@ pub fn optimize_transit_network_with_policy(
             archive.push(ev);
         }
 
-        if iter % 3 == 0 || iter == total_iters {
+        if improved_best || iter % 3 == 0 || iter == total_iters {
             let bs = best_state.as_ref().map(|b| b.eval.score).unwrap_or(0.0);
             let feas_so_far = archive
                 .iter()
@@ -1038,6 +1171,7 @@ pub fn optimize_transit_network_with_policy(
                 format!(
                     "ALNS iter {iter}/{total_iters} · {evaluated_count} tested ({feas_so_far} feasible) · best {bs:.1}"
                 ),
+                best_state.as_ref().map(|b| &b.eval.network),
             );
         }
     }

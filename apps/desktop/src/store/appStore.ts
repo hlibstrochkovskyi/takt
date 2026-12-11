@@ -6,8 +6,11 @@ import type {
 } from "../ipc/binary";
 import * as api from "../ipc/client";
 import type {
+  AgentTourDto,
   BBox,
   CachedCitySummary,
+  DemandBrushEntry,
+  DemandBrushKind,
   EconParamsRequest,
   EconomicsSummary,
   EditorTool,
@@ -22,13 +25,17 @@ import type {
   OptimizationPayloadDto,
   OptimizerProgress,
   PolicySummary,
+  PreviewLineDto,
   RoadColorMode,
   ScenarioDiff,
+  SelectLinkResultDto,
   SimProgress,
   SimulationPayload,
   TransitMode,
   TransitNetworkSnapshotDto,
+  TransitStopDto,
 } from "../ipc/types";
+import { buildTaktCaseStudyHtml, triggerHtmlDownload } from "../utils/exportReport";
 
 export interface LayerVisibility {
   roads: boolean;
@@ -56,15 +63,21 @@ interface AppStoreState {
   // Stage 2: Demand & 24h Simulation state
   simResult: SimulationPayload | null;
   edgeLoads: DecodedEdgeLoads | null;
+  baselineEdgeLoads: DecodedEdgeLoads | null;
   trajectories: DecodedTrajectories | null;
   isSimulating: boolean;
   simProgress: SimProgress | null;
   simPopulation: number;
   simIters: number;
+  maxVisualTrips: number;
   simTimeSec: number;
   isPlaying: boolean;
   playbackSpeed: number;
   h3Metric: H3MetricMode;
+  demandBrushes: DemandBrushEntry[];
+  demandBrushKind: DemandBrushKind;
+  demandBrushRadiusM: number;
+  demandBrushIntensity: number;
 
   // Stage 3: Public Transit, Interactive Drafting, Cross-Section & Isochrones
   editorTool: EditorTool;
@@ -91,14 +104,24 @@ interface AppStoreState {
   optWeights: ObjectiveWeights;
   isOptimizing: boolean;
   optProgress: OptimizerProgress | null;
+  optPreviewLines: PreviewLineDto[];
   optResult: OptimizationPayloadDto | null;
   appliedParetoId: number | null;
   pinnedBaselineName: string | null;
   scenarioDiff: ScenarioDiff | null;
+  cordonEnabled: boolean;
+  cordonRadiusM: number;
+  cordonTollUsd: number;
 
   // Stage 5: RL Neural Policy Plug-in (.onnx / .json)
   loadedPolicy: PolicySummary | null;
   useRlPolicy: boolean;
+
+  // Phase 3: City X-Ray (Select-Link Analysis, Station Inspector, Agent Tour & Follow Camera)
+  selectLinkResult: SelectLinkResultDto | null;
+  inspectedStop: TransitStopDto | null;
+  inspectedAgent: AgentTourDto | null;
+  followAgent: boolean;
 
   // UX & Layout ergonomics
   isBrowserPreview: boolean;
@@ -150,11 +173,18 @@ interface AppStoreState {
   cancelCurrentSimulation: () => Promise<void>;
   setSimPopulation: (pop: number) => void;
   setSimIters: (iters: number) => void;
+  setMaxVisualTrips: (n: number) => void;
   setSimProgress: (p: SimProgress | null) => void;
   setSimTimeSec: (t: number) => void;
   setIsPlaying: (playing: boolean) => void;
   setPlaybackSpeed: (speed: number) => void;
   setH3Metric: (m: H3MetricMode) => void;
+  toggleDemandView: () => void;
+  setDemandBrushKind: (k: DemandBrushKind) => void;
+  setDemandBrushRadiusM: (r: number) => void;
+  setDemandBrushIntensity: (v: number) => void;
+  placeDemandBrushAt: (lon: number, lat: number) => Promise<void>;
+  clearAllDemandBrushes: () => Promise<void>;
 
   setEditorTool: (tool: EditorTool) => void;
   addDraftWaypoint: (lon: number, lat: number) => void;
@@ -185,6 +215,9 @@ interface AppStoreState {
   setOptIterations: (n: number) => void;
   setOptWeight: (key: keyof ObjectiveWeights, val: number) => void;
   setOptProgress: (p: OptimizerProgress | null) => void;
+  setCordonEnabled: (v: boolean) => void;
+  setCordonRadiusM: (r: number) => void;
+  setCordonTollUsd: (toll: number) => void;
   refreshEconomics: () => Promise<void>;
   runLockAndOptimize: () => Promise<void>;
   cancelCurrentOptimizer: () => Promise<void>;
@@ -197,6 +230,15 @@ interface AppStoreState {
   unloadPolicy: () => Promise<void>;
   hydrateRlPolicyStatus: () => Promise<void>;
   setUseRlPolicy: (use: boolean) => void;
+
+  runSelectLinkAt: (lon: number, lat: number) => Promise<void>;
+  clearSelectLink: () => void;
+  buildLineFromSelectLink: (mode: TransitMode) => Promise<void>;
+  inspectTransitStop: (stop: TransitStopDto | null) => void;
+  inspectAgentByTripId: (tripId: number) => Promise<void>;
+  clearInspectedAgent: () => void;
+  setFollowAgent: (v: boolean) => void;
+  exportCaseStudyReport: () => void;
 
   setSelectionMode: (active: boolean) => void;
   setSelectedBbox: (bbox: BBox | null) => void;
@@ -225,15 +267,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   simResult: null,
   edgeLoads: null,
+  baselineEdgeLoads: null,
   trajectories: null,
   isSimulating: false,
   simProgress: null,
   simPopulation: 60_000,
   simIters: 5,
+  maxVisualTrips: 32_000,
   simTimeSec: 8 * 3600, // Start timeline at 08:00 AM Peak
   isPlaying: false,
   playbackSpeed: 120,
-  h3Metric: "residents",
+  h3Metric: "balance",
+  demandBrushes: [],
+  demandBrushKind: "residents",
+  demandBrushRadiusM: 450,
+  demandBrushIntensity: 2.0,
 
   editorTool: "inspect",
   draftWaypoints: [],
@@ -261,8 +309,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   economicsSummary: null,
   optimizerOpen: false,
   optAllowedModes: ["Bus", "Brt", "Tram", "Metro"],
-  optMaxNewLines: 5,
-  optIterations: 36,
+  optMaxNewLines: 6,
+  optIterations: 48,
   optWeights: {
     travel_time: 0.3,
     transit_share: 0.25,
@@ -272,13 +320,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
   isOptimizing: false,
   optProgress: null,
+  optPreviewLines: [],
   optResult: null,
   appliedParetoId: null,
   pinnedBaselineName: null,
   scenarioDiff: null,
+  cordonEnabled: false,
+  cordonRadiusM: 1200,
+  cordonTollUsd: 8.0,
 
   loadedPolicy: null,
   useRlPolicy: true,
+
+  selectLinkResult: null,
+  inspectedStop: null,
+  inspectedAgent: null,
+  followAgent: false,
 
   isBrowserPreview: !api.isTauriRuntime(),
   leftPanelOpen: true,
@@ -360,17 +417,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         editorTool: "inspect",
         isochroneResult: null,
         isochroneOriginLonLat: null,
+        selectLinkResult: null,
+        inspectedStop: null,
+        inspectedAgent: null,
+        followAgent: false,
         gtfsStatusMessage: null,
         economicsSummary: null,
         isOptimizing: false,
         optProgress: null,
+        optPreviewLines: [],
         optResult: null,
         appliedParetoId: null,
         pinnedBaselineName: null,
         scenarioDiff: null,
         simResult: null,
         simStale: false,
+        simPopulation: payload.stats.estimated_population || 60_000,
+        demandBrushes: [],
         edgeLoads: null,
+        baselineEdgeLoads: null,
         trajectories: null,
         isPlaying: false,
         colorMode: "grade",
@@ -439,17 +504,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         editorTool: "inspect",
         isochroneResult: null,
         isochroneOriginLonLat: null,
+        selectLinkResult: null,
+        inspectedStop: null,
+        inspectedAgent: null,
+        followAgent: false,
         gtfsStatusMessage: null,
         economicsSummary: null,
         isOptimizing: false,
         optProgress: null,
+        optPreviewLines: [],
         optResult: null,
         appliedParetoId: null,
         pinnedBaselineName: null,
         scenarioDiff: null,
         simResult: null,
         simStale: false,
+        simPopulation: payload.stats.estimated_population || 60_000,
+        demandBrushes: [],
         edgeLoads: null,
+        baselineEdgeLoads: null,
         trajectories: null,
         isPlaying: false,
         colorMode: "roadClass",
@@ -522,17 +595,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         editorTool: "inspect",
         isochroneResult: null,
         isochroneOriginLonLat: null,
+        selectLinkResult: null,
+        inspectedStop: null,
+        inspectedAgent: null,
+        followAgent: false,
         gtfsStatusMessage: null,
         economicsSummary: null,
         isOptimizing: false,
         optProgress: null,
+        optPreviewLines: [],
         optResult: null,
         appliedParetoId: null,
         pinnedBaselineName: null,
         scenarioDiff: null,
         simResult: null,
         simStale: false,
+        simPopulation: payload.stats.estimated_population || 60_000,
+        demandBrushes: [],
         edgeLoads: null,
+        baselineEdgeLoads: null,
         trajectories: null,
         isPlaying: false,
         colorMode: "roadClass",
@@ -590,17 +671,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         editorTool: "inspect",
         isochroneResult: null,
         isochroneOriginLonLat: null,
+        selectLinkResult: null,
+        inspectedStop: null,
+        inspectedAgent: null,
+        followAgent: false,
         gtfsStatusMessage: null,
         economicsSummary: null,
         isOptimizing: false,
         optProgress: null,
+        optPreviewLines: [],
         optResult: null,
         appliedParetoId: null,
         pinnedBaselineName: null,
         scenarioDiff: null,
         simResult: null,
         simStale: false,
+        simPopulation: payload.stats.estimated_population || 60_000,
+        demandBrushes: [],
         edgeLoads: null,
+        baselineEdgeLoads: null,
         trajectories: null,
         isPlaying: false,
         colorMode: "roadClass",
@@ -627,7 +716,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   run24hSimulation: async () => {
-    const { activeCity, simPopulation, simIters, econParams } = get();
+    const {
+      activeCity,
+      simPopulation,
+      simIters,
+      maxVisualTrips,
+      econParams,
+      cordonEnabled,
+      cordonRadiusM,
+      cordonTollUsd,
+    } = get();
     if (!activeCity) {
       set({ error: "Load or ingest a city before running simulation." });
       return;
@@ -652,21 +750,30 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         equilibriumIters: simIters,
         externalCommuterShare: 0.14,
         seed: 42,
-        maxVisualTrips: 24_000,
+        maxVisualTrips,
         transitFareUsd,
+        cordonEnabled,
+        cordonRadiusM,
+        cordonTollUsd,
       });
       const [edgeLoads, trajectories] = await Promise.all([
         api.getEdgeLoadsBinary(),
         api.getTrajectoriesBinary(),
       ]);
+      const prevColorMode = get().colorMode;
+      const keepDelta =
+        prevColorMode === "delta" && get().baselineEdgeLoads !== null;
       set({
         simResult: result,
         simStale: false,
+        selectLinkResult: null,
+        inspectedAgent: null,
+        followAgent: false,
         edgeLoads,
         trajectories,
         isSimulating: false,
         simProgress: null,
-        colorMode: "congestion",
+        colorMode: keepDelta ? "delta" : "congestion",
         simTimeSec: 7.75 * 3600,
         isPlaying: true,
       });
@@ -680,13 +787,61 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await api.cancelSimulation();
   },
 
-  setSimPopulation: (pop) => set({ simPopulation: pop }),
+  setSimPopulation: (pop) => set({ simPopulation: pop, simStale: get().simResult !== null }),
   setSimIters: (iters) => set({ simIters: iters }),
+  setMaxVisualTrips: (n) => set({ maxVisualTrips: Math.max(4_000, Math.min(60_000, Math.round(n))) }),
   setSimProgress: (p) => set({ simProgress: p }),
   setSimTimeSec: (t) => set({ simTimeSec: ((t % 86400) + 86400) % 86400 }),
   setIsPlaying: (playing) => set({ isPlaying: playing }),
   setPlaybackSpeed: (speed) => set({ playbackSpeed: speed }),
   setH3Metric: (m) => set({ h3Metric: m }),
+  toggleDemandView: () =>
+    set((s) => {
+      const isCurrentlyDemand = s.layers.h3Hexes && s.layers.desireLines && s.h3Metric === "balance";
+      return {
+        h3Metric: isCurrentlyDemand ? s.h3Metric : "balance",
+        layers: {
+          ...s.layers,
+          h3Hexes: !isCurrentlyDemand,
+          desireLines: !isCurrentlyDemand,
+        },
+      };
+    }),
+  setDemandBrushKind: (k) => set({ demandBrushKind: k }),
+  setDemandBrushRadiusM: (r) => set({ demandBrushRadiusM: r }),
+  setDemandBrushIntensity: (v) => set({ demandBrushIntensity: v }),
+  placeDemandBrushAt: async (lon, lat) => {
+    const { activeCity, demandBrushRadiusM, demandBrushKind, demandBrushIntensity } = get();
+    if (!activeCity) return;
+    try {
+      const brushes = await api.addDemandBrush({
+        lon,
+        lat,
+        radiusM: demandBrushRadiusM,
+        kind: demandBrushKind,
+        intensity: demandBrushIntensity,
+      });
+      set((s) => ({
+        demandBrushes: brushes,
+        simStale: s.simResult !== null,
+        error: null,
+      }));
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+  clearAllDemandBrushes: async () => {
+    try {
+      await api.clearDemandBrushes();
+      set((s) => ({
+        demandBrushes: [],
+        simStale: s.simResult !== null,
+        error: null,
+      }));
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
 
   setEditorTool: (tool) =>
     set({
@@ -955,7 +1110,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setOptIterations: (n) => set({ optIterations: n }),
   setOptWeight: (key, val) =>
     set((s) => ({ optWeights: { ...s.optWeights, [key]: val } })),
-  setOptProgress: (p) => set({ optProgress: p }),
+  setOptProgress: (p) =>
+    set((s) => ({
+      optProgress: p,
+      optPreviewLines: p
+        ? p.preview_lines && p.preview_lines.length > 0
+          ? p.preview_lines
+          : s.optPreviewLines
+        : [],
+    })),
+  setCordonEnabled: (v) =>
+    set((s) => ({ cordonEnabled: v, simStale: s.simResult !== null })),
+  setCordonRadiusM: (r) =>
+    set((s) => ({ cordonRadiusM: r, simStale: s.simResult !== null && s.cordonEnabled })),
+  setCordonTollUsd: (toll) =>
+    set((s) => ({ cordonTollUsd: toll, simStale: s.simResult !== null && s.cordonEnabled })),
 
   refreshEconomics: async () => {
     if (!get().activeCity) return;
@@ -982,10 +1151,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
     const startCityId = activeCity.meta.id;
-    const { loadedPolicy, useRlPolicy } = get();
+    const { loadedPolicy, useRlPolicy, cordonEnabled, cordonRadiusM, cordonTollUsd } = get();
     set({
       error: null,
       isOptimizing: true,
+      optPreviewLines: [],
       optProgress: {
         iteration: 0,
         total_iterations: optIterations,
@@ -1007,6 +1177,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         paretoCount: 4,
         seed: 2026,
         useRlPolicy: Boolean(useRlPolicy && loadedPolicy !== null),
+        cordonEnabled,
+        cordonRadiusM,
+        cordonTollUsd,
       });
       if (get().activeCity?.meta.id !== startCityId) {
         return;
@@ -1016,6 +1189,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         appliedParetoId: null,
         isOptimizing: false,
         optProgress: null,
+        optPreviewLines: [],
       });
       // Immediately showcase the best non-empty Pareto network on the map so the user sees results right away!
       const autoPick =
@@ -1029,7 +1203,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (get().activeCity?.meta.id !== startCityId) {
         return;
       }
-      set({ error: String(err), isOptimizing: false, optProgress: null });
+      set({ error: String(err), isOptimizing: false, optProgress: null, optPreviewLines: [] });
     }
   },
 
@@ -1064,7 +1238,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const label = lineCnt === 0 ? "Car Baseline A" : `Scenario A (${lineCnt} lines)`;
     try {
       const pinned = await api.pinScenarioBaseline(label, econParams);
-      set({ pinnedBaselineName: pinned, scenarioDiff: null, error: null });
+      set({
+        pinnedBaselineName: pinned,
+        baselineEdgeLoads: get().edgeLoads,
+        scenarioDiff: null,
+        error: null,
+      });
       await get().refreshScenarioDiff();
     } catch (err) {
       set({ error: String(err) });
@@ -1073,7 +1252,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   clearBaselineA: async () => {
     await api.clearScenarioBaseline();
-    set({ pinnedBaselineName: null, scenarioDiff: null });
+    set((s) => ({
+      pinnedBaselineName: null,
+      baselineEdgeLoads: null,
+      scenarioDiff: null,
+      colorMode: s.colorMode === "delta" ? "congestion" : s.colorMode,
+    }));
   },
 
   refreshScenarioDiff: async () => {
@@ -1119,6 +1303,104 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   setUseRlPolicy: (use) => set({ useRlPolicy: use }),
+
+  runSelectLinkAt: async (lon, lat) => {
+    const { activeCity, simResult } = get();
+    if (!activeCity || !simResult) return;
+    try {
+      const res = await api.selectLinkAnalysis(lon, lat);
+      set({
+        selectLinkResult: res,
+        inspectedStop: null,
+        inspectedAgent: null,
+        followAgent: false,
+        error: null,
+      });
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+  clearSelectLink: () => set({ selectLinkResult: null }),
+  buildLineFromSelectLink: async (mode) => {
+    const { selectLinkResult, transitSnapshot } = get();
+    if (!selectLinkResult || selectLinkResult.suggested_corridor_lonlat.length < 2) return;
+    const prefix = mode === "Metro" ? "M" : mode === "Tram" ? "T" : mode === "Brt" ? "BRT" : "B";
+    const count = (transitSnapshot?.lines.filter((l) => l.mode === mode).length ?? 0) + 1;
+    try {
+      const snap = await api.addTransitLine({
+        name: `${prefix}${count} (Relief)`,
+        mode,
+        waypointsLonLat: selectLinkResult.suggested_corridor_lonlat,
+        dedicatedLane: mode === "Brt" || mode === "Tram",
+        tspEnabled: mode === "Brt" || mode === "Tram",
+        locked: false,
+      });
+      set((s) => ({
+        transitSnapshot: snap,
+        selectLinkResult: null,
+        simStale: s.simResult !== null,
+        error: null,
+      }));
+      await get().refreshEconomics();
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+  inspectTransitStop: (stop) =>
+    set({
+      inspectedStop: stop,
+      selectLinkResult: null,
+      inspectedAgent: null,
+      followAgent: false,
+    }),
+  inspectAgentByTripId: async (tripId) => {
+    if (tripId === 0xffffffff) return;
+    try {
+      const tour = await api.inspectAgent(tripId);
+      if (tour) {
+        set({
+          inspectedAgent: tour,
+          inspectedStop: null,
+          selectLinkResult: null,
+          followAgent: false,
+          error: null,
+        });
+      }
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+  clearInspectedAgent: () => set({ inspectedAgent: null, followAgent: false }),
+  setFollowAgent: (v) => set({ followAgent: v }),
+  exportCaseStudyReport: () => {
+    const {
+      activeCity,
+      simResult,
+      transitSnapshot,
+      economicsSummary,
+      scenarioDiff,
+      simPopulation,
+      cordonEnabled,
+      cordonTollUsd,
+      cordonRadiusM,
+      demandBrushes,
+    } = get();
+    if (!activeCity || !simResult) return;
+    const html = buildTaktCaseStudyHtml({
+      city: activeCity,
+      sim: simResult,
+      transit: transitSnapshot,
+      economics: economicsSummary,
+      diff: scenarioDiff,
+      population: simPopulation,
+      cordonEnabled,
+      cordonTollUsd,
+      cordonRadiusM,
+      brushCount: demandBrushes.length,
+    });
+    const slug = activeCity.meta.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    triggerHtmlDownload(`takt-report-${slug || "city"}.html`, html);
+  },
 
   setSelectionMode: (active) =>
     set({ selectionMode: active, editorTool: active ? "inspect" : get().editorTool }),

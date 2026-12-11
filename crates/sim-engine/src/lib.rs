@@ -12,10 +12,10 @@ pub use binary_export::{
     TRIPS_BIN_MAGIC, TRIPS_BIN_VERSION,
 };
 pub use common::{
-    bpr_travel_time_s, car_generalized_cost_min, mnl_choose_3mode, mnl_walk_probability,
-    routing_period, transit_generalized_cost_min, walk_generalized_cost_min, LineRidershipSummary,
-    SimConfig, SimMetrics, TravelMode, BIN_SECONDS, NUM_ROUTING_PERIODS, NUM_TIME_BINS,
-    SECONDS_PER_DAY,
+    bpr_travel_time_s, car_cordon_toll_min, car_generalized_cost_min, mnl_choose_3mode,
+    mnl_walk_probability, routing_period, transit_generalized_cost_min, walk_generalized_cost_min,
+    LineRidershipSummary, SimConfig, SimMetrics, TravelMode, BIN_SECONDS, NUM_ROUTING_PERIODS,
+    NUM_TIME_BINS, SECONDS_PER_DAY,
 };
 pub use error::SimError;
 pub use fast::{FastEvalContext, FastEvalMetrics};
@@ -23,7 +23,7 @@ pub use isochrone::{compute_isochrone, IsochroneHex, IsochroneMode, IsochroneRes
 pub use meso::{
     run_meso_simulation, run_meso_simulation_with_transit,
     run_meso_simulation_with_transit_and_cache, DirectTrajectory, SimOutput, SimProgress,
-    SimProgressSink, SimRouterCache,
+    SimProgressSink, SimRouterCache, SimXRayIndex,
 };
 pub use raptor::{
     RaptorNetwork, RaptorObjective, RaptorResult, RaptorRoute, TransitJourney, TransitLeg,
@@ -629,5 +629,51 @@ mod tests {
             }
         }
         assert!(checked > 200);
+    }
+
+    #[test]
+    fn cordon_pricing_shifts_car_to_walk_and_transit_and_urtr_v2_exports_trip_ids() {
+        let city = build_grid_city(8, 250.0);
+        let demand = generate_demand(
+            &city,
+            &DemandConfig {
+                population: 8_000,
+                agent_scale: 1,
+                seed: 55,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let base_cfg = SimConfig {
+            equilibrium_iters: 3,
+            max_visual_trips: 400,
+            seed: 55,
+            ..Default::default()
+        };
+        let mut cordon_cfg = base_cfg.clone();
+        cordon_cfg.cordon_center = Some(MetersXY::new(0.0, 0.0));
+        cordon_cfg.cordon_radius_m = 650.0;
+        cordon_cfg.cordon_toll_usd = 18.0;
+
+        let out_base = run_meso_simulation(&city, &demand, &base_cfg, None, None).unwrap();
+        let out_cordon = run_meso_simulation(&city, &demand, &cordon_cfg, None, None).unwrap();
+
+        assert!(
+            out_cordon.metrics.car_share_pct < out_base.metrics.car_share_pct,
+            "cordon toll should reduce car share: base={} vs cordon={}",
+            out_base.metrics.car_share_pct,
+            out_cordon.metrics.car_share_pct
+        );
+        // Verify SimXRayIndex populated and URTR v2 header + trip_ids section valid
+        assert!(!out_cordon.xray.car_path_ranges.is_empty());
+        assert_eq!(out_cordon.xray.trip_mode.len(), demand.trips.len());
+        let urtr = encode_trajectories_binary(&city, &out_cordon);
+        assert_eq!(&urtr[0..4], &TRIPS_BIN_MAGIC);
+        let ver = u32::from_le_bytes(urtr[4..8].try_into().unwrap());
+        assert_eq!(ver, TRIPS_BIN_VERSION);
+        let num_trips = u32::from_le_bytes(urtr[8..12].try_into().unwrap()) as usize;
+        let trip_ids_off = u32::from_le_bytes(urtr[32..36].try_into().unwrap()) as usize;
+        assert!(trip_ids_off + num_trips * 4 <= urtr.len());
     }
 }

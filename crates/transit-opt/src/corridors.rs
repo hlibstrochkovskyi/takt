@@ -3,11 +3,23 @@ use core_types::{CityWorld, MetersXY};
 use demand_gen::DemandModel;
 use transit_model::{estimate_depot_land_multiplier, TransitMode};
 
+/// Structural network role of a discovered candidate corridor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorridorRole {
+    /// Major high-volume radial/diametral backbone (indices 0..6 are RL-stable).
+    Trunk,
+    /// Outer residential neighborhood connected directly into a major interchange hub.
+    Feeder,
+    /// Tangential orbital/crosstown link bypassing the central core.
+    Ring,
+}
+
 /// High-demand geographic corridor discovered from H3 desire lines & activity hubs.
 #[derive(Debug, Clone)]
 pub struct CandidateCorridor {
     pub id: usize,
     pub label: String,
+    pub role: CorridorRole,
     pub start_xy: MetersXY,
     pub end_xy: MetersXY,
     pub length_m: f32,
@@ -226,10 +238,16 @@ pub fn discover_candidate_corridors(
 
     raw.sort_by(|a, b| b.2.total_cmp(&a.2));
 
-    // 3. Deduplicate nearly overlapping corridors and project nearby H3 hubs onto each axis
+    // 3. Deduplicate nearly overlapping corridors and project nearby H3 hubs onto each axis.
+    // Reserve slots above 10 for hierarchical Feeder & Ring corridors while keeping `0..6` strictly stable for RL!
+    let trunk_limit = if max_corridors > 10 {
+        max_corridors - 6
+    } else {
+        max_corridors
+    };
     let mut selected: Vec<CandidateCorridor> = Vec::new();
     for (a, b, score) in raw {
-        if selected.len() >= max_corridors {
+        if selected.len() >= trunk_limit {
             break;
         }
         let len = a.distance_to(b);
@@ -293,7 +311,8 @@ pub fn discover_candidate_corridors(
         let id = selected.len();
         selected.push(CandidateCorridor {
             id,
-            label: format!("Corridor {}", id + 1),
+            label: format!("Trunk {}", id + 1),
+            role: CorridorRole::Trunk,
             start_xy: a,
             end_xy: b,
             length_m: len,
@@ -301,6 +320,157 @@ pub fn discover_candidate_corridors(
             approx_max_grade_pct: grade,
             hub_points,
         });
+    }
+
+    // 4. Hierarchical Network Synthesis (indices >= trunk_limit):
+    //    (a) Hub-Snapped Feeders: connect underserved outer residential zones directly to major interchange hubs
+    //    (b) Ring / Orbital Chords: connect outer high-activity districts tangentially around the core
+    if selected.len() < max_corridors && zones.len() >= 6 {
+        let mut by_jobs: Vec<usize> = (0..zones.len()).collect();
+        by_jobs.sort_by(|&a, &b| {
+            let sa = zones[a].jobs * 2 + zones[a].residents;
+            let sb = zones[b].jobs * 2 + zones[b].residents;
+            sb.cmp(&sa)
+        });
+        let mut major_hubs: Vec<MetersXY> = Vec::new();
+        for &zi in &by_jobs {
+            let p = zones[zi].center_xy;
+            if is_in_water(world, p) {
+                continue;
+            }
+            if major_hubs.iter().all(|h| h.distance_to(p) >= 550.0) {
+                major_hubs.push(p);
+                if major_hubs.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        // Also snap hub anchors to the actual midpoint/hub stations of the top 2 Trunk corridors
+        for c in selected.iter().take(2) {
+            if let Some(&hp) = c.hub_points.get(c.hub_points.len() / 2) {
+                if major_hubs.iter().all(|h| h.distance_to(hp) >= 400.0) {
+                    major_hubs.push(hp);
+                }
+            }
+        }
+
+        if !major_hubs.is_empty() {
+            let feeder_min_len = (min_corridor_len * 0.75).clamp(400.0, 750.0);
+            let mut by_res: Vec<usize> = (0..zones.len()).collect();
+            by_res.sort_by(|&a, &b| zones[b].residents.cmp(&zones[a].residents));
+
+            let mut added_feeders = 0usize;
+            for &zi in &by_res {
+                if selected.len() >= max_corridors || added_feeders >= 4 {
+                    break;
+                }
+                let z = &zones[zi];
+                if z.residents < 80 || is_in_water(world, z.center_xy) {
+                    continue;
+                }
+                let Some(&hub) = major_hubs
+                    .iter()
+                    .min_by(|a, b| a.distance_to(z.center_xy).total_cmp(&b.distance_to(z.center_xy)))
+                else {
+                    continue;
+                };
+                let len = z.center_xy.distance_to(hub);
+                if len < feeder_min_len || len > city_span * 0.65 {
+                    continue;
+                }
+                let dup = selected.iter().any(|c| {
+                    let same = c.start_xy.distance_to(z.center_xy) < dedup_radius * 0.85
+                        && c.end_xy.distance_to(hub) < dedup_radius * 0.85;
+                    let rev = c.start_xy.distance_to(hub) < dedup_radius * 0.85
+                        && c.end_xy.distance_to(z.center_xy) < dedup_radius * 0.85;
+                    same || rev
+                });
+                if dup {
+                    continue;
+                }
+                let grade = estimate_corridor_grade(world, z.center_xy, hub);
+                let id = selected.len();
+                selected.push(CandidateCorridor {
+                    id,
+                    label: format!("Feeder {}", added_feeders + 1),
+                    role: CorridorRole::Feeder,
+                    start_xy: z.center_xy,
+                    end_xy: hub,
+                    length_m: len,
+                    daily_demand_score: (z.residents as f32) * 1.4,
+                    approx_max_grade_pct: grade,
+                    hub_points: Vec::new(),
+                });
+                added_feeders += 1;
+            }
+
+            // (b) Synthesize up to 2 Ring/Chord links connecting outer districts around the city core
+            let core = major_hubs[0];
+            let mut outer_pts: Vec<(f32, f32, MetersXY)> = zones
+                .iter()
+                .filter(|z| !is_in_water(world, z.center_xy))
+                .filter_map(|z| {
+                    let d = z.center_xy.distance_to(core);
+                    if d >= city_span * 0.22 && d <= city_span * 0.48 {
+                        let ang = (z.center_xy.y - core.y).atan2(z.center_xy.x - core.x);
+                        Some((ang, (z.residents + z.jobs) as f32, z.center_xy))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            outer_pts.sort_by(|a, b| b.1.total_cmp(&a.1));
+            // Pick up to 4 angularly well-separated outer anchors
+            let mut ring_anchors: Vec<(f32, MetersXY)> = Vec::new();
+            for (ang, _, xy) in outer_pts {
+                if ring_anchors.iter().all(|(a2, _)| {
+                    let mut da = (ang - a2).abs();
+                    if da > std::f32::consts::PI {
+                        da = std::f32::consts::TAU - da;
+                    }
+                    da >= 1.1
+                }) {
+                    ring_anchors.push((ang, xy));
+                    if ring_anchors.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            ring_anchors.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut added_rings = 0usize;
+            for pair in ring_anchors.windows(2) {
+                if selected.len() >= max_corridors || added_rings >= 2 {
+                    break;
+                }
+                let a = pair[0].1;
+                let b = pair[1].1;
+                let len = a.distance_to(b);
+                if len < min_corridor_len {
+                    continue;
+                }
+                let dup = selected.iter().any(|c| {
+                    (c.start_xy.distance_to(a) < dedup_radius && c.end_xy.distance_to(b) < dedup_radius)
+                        || (c.start_xy.distance_to(b) < dedup_radius && c.end_xy.distance_to(a) < dedup_radius)
+                });
+                if dup {
+                    continue;
+                }
+                let grade = estimate_corridor_grade(world, a, b);
+                let id = selected.len();
+                selected.push(CandidateCorridor {
+                    id,
+                    label: format!("Ring {}", added_rings + 1),
+                    role: CorridorRole::Ring,
+                    start_xy: a,
+                    end_xy: b,
+                    length_m: len,
+                    daily_demand_score: 400.0,
+                    approx_max_grade_pct: grade,
+                    hub_points: Vec::new(),
+                });
+                added_rings += 1;
+            }
+        }
     }
 
     selected

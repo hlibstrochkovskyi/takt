@@ -1,7 +1,7 @@
 use crate::common::{
-    car_generalized_cost_min, mnl_choose_3mode, routing_period, transit_generalized_cost_min,
-    walk_generalized_cost_min, LineRidershipSummary, SimConfig, SimMetrics, TravelMode,
-    NUM_ROUTING_PERIODS, NUM_TIME_BINS,
+    car_cordon_toll_min, car_generalized_cost_min, mnl_choose_3mode, routing_period,
+    transit_generalized_cost_min, walk_generalized_cost_min, LineRidershipSummary, SimConfig,
+    SimMetrics, TravelMode, NUM_ROUTING_PERIODS, NUM_TIME_BINS,
 };
 use crate::error::SimError;
 use crate::meso::road_queues::{
@@ -78,6 +78,21 @@ pub struct DirectTrajectory {
     pub timestamps_s: Vec<f32>,
 }
 
+/// Compact zero-copy X-Ray index kept inside `SimOutput` for instant (<5ms) Select-Link Analysis
+/// and Agent Daily Tour inspection without shipping megabytes of routes to JavaScript.
+#[derive(Debug, Clone, Default)]
+pub struct SimXRayIndex {
+    /// Final-iteration car trip indices (into `demand.trips`).
+    pub car_trip_indices: Vec<u32>,
+    /// Deduplicated `(start, end)` slices into `car_path_edges`, aligned with `car_trip_indices`.
+    pub car_path_ranges: Vec<(u32, u32)>,
+    pub car_path_edges: Vec<EdgeId>,
+    /// Chosen mode (`0=Car, 1=Walk, 2=Transit, 255=Unreachable`) for every trip `0..num_trips`.
+    pub trip_mode: Vec<u8>,
+    /// Simulated door-to-door travel time in seconds for every trip `0..num_trips`.
+    pub trip_duration_s: Vec<f32>,
+}
+
 /// Immutable result of a completed 24-hour multi-modal mesoscopic simulation run.
 #[derive(Debug)]
 pub struct SimOutput {
@@ -91,6 +106,8 @@ pub struct SimOutput {
     pub sampled_trajectories: Vec<SampledTrajectory>,
     /// Animated transit vehicle runs (Metro trains, Trams, Buses) across 24h.
     pub transit_trajectories: Vec<DirectTrajectory>,
+    /// Compact X-Ray index for Select-Link Analysis & Agent Inspector.
+    pub xray: SimXRayIndex,
     pub timings: Vec<StageTiming>,
 }
 
@@ -409,16 +426,18 @@ pub fn run_meso_simulation_with_transit_and_cache(
     let scale = demand.trips.agent_scale.max(1) as u32;
 
     // Rotating Stratified Multi-Grid Equilibrium (RSMGE):
-    // For large real-world cities (`>= 20k` trips, `>= 4` iters, unscaled `1:1` demand),
+    // For large real-world cities (`>= 20k` trips, `>= 4` iters, `agent_scale <= 2`),
     // warm-up iterations rotate through `K` stratified cohorts (`aid % K == iter % K`) at exact
-    // proportional super-agent scaling (`scale * K`), naturally diversifying routes across parallel
-    // corridors while cutting warm-up RAPTOR, CCH, and FIFO queue work by `K`x!
-    // The final iteration (`is_last`) ALWAYS runs 100% of all agents at exact `1:1` physical scale!
+    // proportional super-agent scaling (`scale * K <= 4`), naturally diversifying routes across
+    // parallel corridors while cutting warm-up RAPTOR, CCH, and FIFO queue work by `K`x!
+    // The final iteration (`is_last`) ALWAYS runs 100% of all simulated trips at exact `demand.trips.agent_scale`!
     let use_multigrid = config.equilibrium_iters >= 4
         && num_trips >= 20_000
-        && demand.trips.agent_scale == 1;
+        && demand.trips.agent_scale <= 2;
     let mg_cohorts: usize = if !use_multigrid {
         1
+    } else if demand.trips.agent_scale == 2 {
+        2
     } else if config.equilibrium_iters >= 5 {
         4
     } else {
@@ -672,11 +691,14 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     routing_period(demand.trips.departure_s[ti]) as u8
                 };
                 let key = (p, demand.trips.origin_node[ti].0, demand.trips.dest_node[ti].0);
+                let o_xy = world.graph.node_xy[demand.trips.origin_node[ti].as_usize()];
+                let d_xy = world.graph.node_xy[demand.trips.dest_node[ti].as_usize()];
+                let cordon_min = car_cordon_toll_min(o_xy, d_xy, config);
                 let car_cost = primary_keys
                     .binary_search(&key)
                     .ok()
                     .and_then(|idx| primary_dists[idx])
-                    .map(|car_s| car_generalized_cost_min(car_s, config));
+                    .map(|car_s| car_generalized_cost_min(car_s, config) + cordon_min);
                 let transit_cost = transit_opts_ref
                     .get(ti)
                     .and_then(|o| o.as_ref())
@@ -789,11 +811,14 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     routing_period(demand.trips.departure_s[ti]) as u8
                 };
                 let ckey = (p, key.0, key.1);
+                let o_xy = world.graph.node_xy[demand.trips.origin_node[ti].as_usize()];
+                let d_xy = world.graph.node_xy[demand.trips.dest_node[ti].as_usize()];
+                let cordon_min = car_cordon_toll_min(o_xy, d_xy, config);
                 let car_cost = primary_keys
                     .binary_search(&ckey)
                     .ok()
                     .and_then(|idx| primary_dists[idx])
-                    .map(|car_s| car_generalized_cost_min(car_s, config));
+                    .map(|car_s| car_generalized_cost_min(car_s, config) + cordon_min);
                 let walk_cost = wt.map(|ws| walk_generalized_cost_min(ws, config));
                 let transit_cost = transit_opts_ref
                     .get(ti)
@@ -1465,6 +1490,9 @@ pub fn run_meso_simulation_with_transit_and_cache(
     let mut hourly_dist_m = vec![0.0f64; 24];
     let mut hourly_time_s = vec![0.0f64; 24];
 
+    let mut trip_mode = vec![255u8; num_trips];
+    let mut trip_duration_s = vec![0.0f32; num_trips];
+
     let mut car_slot = 0usize;
     for (ti, plan) in plans.iter().enumerate() {
         let dep_s = demand.trips.departure_s[ti];
@@ -1475,6 +1503,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
             unreachable_trips += 1;
             continue;
         }
+        trip_mode[ti] = plan.mode as u8;
         match plan.mode {
             TravelMode::Car => {
                 car_trips += 1;
@@ -1486,20 +1515,26 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     let ff_s = plan.car_ff_s as f64;
                     // Apples-to-apples door-to-door trip time (driving + parking/access overhead),
                     // while `car_time_sum_s` and `hourly_time_s` track pure on-road driving speed.
-                    all_times_s.push(realized_s + config.car_parking_overhead_s);
+                    let door_s = realized_s + config.car_parking_overhead_s;
+                    trip_duration_s[ti] = door_s;
+                    all_times_s.push(door_s);
                     car_time_sum_s += realized_s as f64;
                     car_ff_sum_s += ff_s;
                     car_dist_sum_m += dist_m;
                     hourly_dist_m[h] += dist_m;
                     hourly_time_s[h] += realized_s as f64;
+                } else {
+                    trip_duration_s[ti] = plan.car_ff_s + config.car_parking_overhead_s;
                 }
             }
             TravelMode::Walk => {
                 walk_trips += 1;
+                trip_duration_s[ti] = plan.walk_time_s;
                 all_times_s.push(plan.walk_time_s);
             }
             TravelMode::Transit => {
                 transit_trips += 1;
+                trip_duration_s[ti] = plan.transit_clock_s;
                 all_times_s.push(plan.transit_clock_s);
                 transit_time_sum_s += plan.transit_clock_s as f64;
                 transit_transfers_sum += plan.transit_transfers as u64;
@@ -1612,6 +1647,13 @@ pub fn run_meso_simulation_with_transit_and_cache(
         edge_congestion_x1000,
         sampled_trajectories,
         transit_trajectories,
+        xray: SimXRayIndex {
+            car_trip_indices: car_batch.trip_indices,
+            car_path_ranges: car_batch.path_ranges,
+            car_path_edges: car_batch.path_edges,
+            trip_mode,
+            trip_duration_s,
+        },
         timings,
     })
 }

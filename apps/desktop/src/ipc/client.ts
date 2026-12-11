@@ -10,9 +10,12 @@ import {
   type DecodedTrajectories,
 } from "./binary";
 import type {
+  AgentTourDto,
   ApplyParetoPayloadDto,
   BBox,
   CachedCitySummary,
+  DemandBrushEntry,
+  DemandBrushKind,
   EconParamsRequest,
   EconomicsSummary,
   ElevationSample,
@@ -27,6 +30,7 @@ import type {
   OptimizerProgress,
   PolicySummary,
   ScenarioDiff,
+  SelectLinkResultDto,
   SimProgress,
   SimulationPayload,
   TransitMode,
@@ -107,6 +111,11 @@ export async function runSimulation(params: {
   seed: number;
   maxVisualTrips: number;
   transitFareUsd?: number;
+  cordonEnabled?: boolean;
+  cordonLon?: number | null;
+  cordonLat?: number | null;
+  cordonRadiusM?: number;
+  cordonTollUsd?: number;
 }): Promise<SimulationPayload> {
   return invoke<SimulationPayload>("run_simulation", {
     req: {
@@ -116,6 +125,11 @@ export async function runSimulation(params: {
       seed: params.seed,
       max_visual_trips: params.maxVisualTrips,
       transit_fare_usd: params.transitFareUsd ?? null,
+      cordon_enabled: params.cordonEnabled ?? false,
+      cordon_lon: params.cordonLon ?? null,
+      cordon_lat: params.cordonLat ?? null,
+      cordon_radius_m: params.cordonRadiusM ?? 0,
+      cordon_toll_usd: params.cordonTollUsd ?? 0,
     },
   });
 }
@@ -302,6 +316,11 @@ export async function runOptimizer(params: {
   paretoCount: number;
   seed: number;
   useRlPolicy?: boolean;
+  cordonEnabled?: boolean;
+  cordonLon?: number | null;
+  cordonLat?: number | null;
+  cordonRadiusM?: number;
+  cordonTollUsd?: number;
 }): Promise<OptimizationPayloadDto> {
   return invoke<OptimizationPayloadDto>("run_optimizer_cmd", {
     req: {
@@ -314,6 +333,11 @@ export async function runOptimizer(params: {
       pareto_count: params.paretoCount,
       seed: params.seed,
       use_rl_policy: params.useRlPolicy ?? true,
+      cordon_enabled: params.cordonEnabled ?? false,
+      cordon_lon: params.cordonLon ?? null,
+      cordon_lat: params.cordonLat ?? null,
+      cordon_radius_m: params.cordonRadiusM ?? 0,
+      cordon_toll_usd: params.cordonTollUsd ?? 0,
     },
   });
 }
@@ -364,4 +388,41 @@ export async function clearRlPolicy(): Promise<void> {
 
 export async function getRlPolicyStatus(): Promise<PolicySummary | null> {
   return invoke<PolicySummary | null>("get_rl_policy_status");
+}
+
+export async function listDemandBrushes(): Promise<DemandBrushEntry[]> {
+  return invoke<DemandBrushEntry[]>("list_demand_brushes");
+}
+
+export async function addDemandBrush(params: {
+  lon: number;
+  lat: number;
+  radiusM: number;
+  kind: DemandBrushKind;
+  intensity: number;
+}): Promise<DemandBrushEntry[]> {
+  return invoke<DemandBrushEntry[]>("add_demand_brush", {
+    req: {
+      lon: params.lon,
+      lat: params.lat,
+      radius_m: params.radiusM,
+      kind: params.kind,
+      intensity: params.intensity,
+    },
+  });
+}
+
+export async function clearDemandBrushes(): Promise<void> {
+  return invoke<void>("clear_demand_brushes");
+}
+
+export async function selectLinkAnalysis(
+  lon: number,
+  lat: number,
+): Promise<SelectLinkResultDto | null> {
+  return invoke<SelectLinkResultDto | null>("select_link_analysis", { lon, lat });
+}
+
+export async function inspectAgent(tripId: number): Promise<AgentTourDto | null> {
+  return invoke<AgentTourDto | null>("inspect_agent", { tripId });
 }

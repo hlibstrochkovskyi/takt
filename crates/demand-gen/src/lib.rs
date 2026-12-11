@@ -4,7 +4,9 @@ pub mod od_model;
 pub mod patterns;
 pub mod prng;
 
-pub use building_weights::{compute_node_weights, DemandBrush, NodeActivityWeights};
+pub use building_weights::{
+    compute_node_weights, estimate_realistic_population, DemandBrush, NodeActivityWeights,
+};
 pub use error::DemandError;
 pub use od_model::{choose_h3_resolution, H3Zone, TripKind, TripTable};
 pub use patterns::{DemandPatterns, DesireLine, H3ZoneSummary};
@@ -161,5 +163,13 @@ mod tests {
         for w in d1.patterns.top_desire_lines.windows(2) {
             assert!(w[0].daily_trips >= w[1].daily_trips);
         }
+    }
+
+    #[test]
+    fn realistic_population_estimator_is_bounded_and_rounded() {
+        let city = build_grid_city(8, 250.0);
+        let est = estimate_realistic_population(&city);
+        assert!(est >= 5_000 && est <= 600_000, "unexpected pop estimate {est}");
+        assert_eq!(est % 5_000, 0, "population estimate must be rounded to 5k steps");
     }
 }

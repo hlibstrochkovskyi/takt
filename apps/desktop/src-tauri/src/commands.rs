@@ -1,9 +1,11 @@
 use crate::binary::encode_roads_binary;
-use crate::state::{AppState, PinnedScenario, SimSnapshot};
+use crate::state::{AppState, DemandBrushEntry, PinnedScenario, SimSnapshot};
 use city_ingest::{ingest_from_overpass, ingest_from_pbf, IngestOptions, IngestProgress};
 use city_store::CachedCitySummary;
 use core_types::{BBox, CityMeta, CityWorld, LonLat, StageTiming};
-use demand_gen::{generate_demand, DemandConfig, DemandPatterns};
+use demand_gen::{
+    estimate_realistic_population, generate_demand, DemandBrush, DemandConfig, DemandPatterns,
+};
 use econ_model::{evaluate_economics, BudgetMode, EconConfig, EconomicsSummary};
 use serde::{Deserialize, Serialize};
 use sim_engine::{
@@ -52,6 +54,7 @@ pub struct CityStatsDto {
     pub min_elev_m: f32,
     pub max_elev_m: f32,
     pub max_grade_pct: f32,
+    pub estimated_population: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,6 +146,7 @@ fn build_payload(world: &CityWorld, timings: Vec<StageTiming>) -> LoadedCityPayl
             min_elev_m: world.dem.min_elev_m,
             max_elev_m: world.dem.max_elev_m,
             max_grade_pct: max_grade,
+            estimated_population: estimate_realistic_population(world),
         },
         gateways,
         water_bodies,
@@ -293,6 +297,16 @@ pub struct RunSimRequest {
     pub max_visual_trips: usize,
     #[serde(default)]
     pub transit_fare_usd: Option<f32>,
+    #[serde(default)]
+    pub cordon_enabled: bool,
+    #[serde(default)]
+    pub cordon_lon: Option<f64>,
+    #[serde(default)]
+    pub cordon_lat: Option<f64>,
+    #[serde(default)]
+    pub cordon_radius_m: f32,
+    #[serde(default)]
+    pub cordon_toll_usd: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -316,6 +330,7 @@ pub async fn run_simulation(
     state: State<'_, AppState>,
 ) -> Result<SimulationPayload, String> {
     let (city_rev, net_rev) = state.current_revisions();
+    let demand_rev = state.current_demand_revision();
     let run_id = state.next_sim_run_id();
     let world = state
         .current_world()
@@ -335,6 +350,7 @@ pub async fn run_simulation(
 
     let world_bg = Arc::clone(&world);
     let transit_snap = state.current_transit();
+    let brushes = state.current_demand_brushes();
     let existing_router_cache = state
         .active_router_cache
         .read()
@@ -366,18 +382,27 @@ pub async fn run_simulation(
             external_commuter_share: req.external_commuter_share,
             max_desire_lines: 160,
             seed: req.seed,
-            brushes: Vec::new(),
+            brushes,
         };
         let demand = generate_demand(&world_bg, &d_cfg).map_err(|e| e.to_string())?;
 
         let mut s_cfg = SimConfig {
             equilibrium_iters: req.equilibrium_iters.clamp(1, 20),
-            max_visual_trips: req.max_visual_trips.min(40_000),
+            max_visual_trips: req.max_visual_trips.min(60_000),
             seed: req.seed,
             ..Default::default()
         };
         if let Some(fare) = req.transit_fare_usd {
             s_cfg.transit_fare_usd = fare.max(0.0);
+        }
+        if req.cordon_enabled && req.cordon_toll_usd > 0.0 && req.cordon_radius_m >= 100.0 {
+            let center = match (req.cordon_lon, req.cordon_lat) {
+                (Some(lon), Some(lat)) => world_bg.meta.proj.to_local(LonLat::new(lon, lat)),
+                _ => core_types::MetersXY::new(0.0, 0.0),
+            };
+            s_cfg.cordon_center = Some(center);
+            s_cfg.cordon_radius_m = req.cordon_radius_m.clamp(200.0, 10_000.0);
+            s_cfg.cordon_toll_usd = req.cordon_toll_usd.clamp(0.0, 40.0);
         }
         let router_cache = match existing_router_cache {
             Some(c) if c.matches(&world_bg, &s_cfg) => c,
@@ -407,14 +432,15 @@ pub async fn run_simulation(
     .await
     .map_err(|e| e.to_string())??;
 
-    // Guard against stale runs: discard if user switched cities, edited transit, or launched a newer sim!
+    // Guard against stale runs: discard if user switched cities, edited transit/brushes, or launched a newer sim!
     let (cur_city_rev, cur_net_rev) = state.current_revisions();
     if cur_city_rev != city_rev
         || cur_net_rev != net_rev
+        || state.current_demand_revision() != demand_rev
         || state.current_sim_run_id() != run_id
     {
         return Err(
-            "Simulation result discarded because the city or transit network changed during the run."
+            "Simulation result discarded because the city, demand, or transit network changed during the run."
                 .into(),
         );
     }
@@ -437,6 +463,7 @@ pub async fn run_simulation(
         run_id,
         city_revision: city_rev,
         network_revision: net_rev,
+        demand_revision: demand_rev,
         world,
         demand: Arc::new(demand),
         sim: Arc::new(sim),
@@ -1264,6 +1291,16 @@ pub struct RunOptimizerRequest {
     pub seed: u64,
     #[serde(default = "default_true")]
     pub use_rl_policy: bool,
+    #[serde(default)]
+    pub cordon_enabled: bool,
+    #[serde(default)]
+    pub cordon_lon: Option<f64>,
+    #[serde(default)]
+    pub cordon_lat: Option<f64>,
+    #[serde(default)]
+    pub cordon_radius_m: f32,
+    #[serde(default)]
+    pub cordon_toll_usd: f32,
 }
 
 fn default_true() -> bool {
@@ -1356,12 +1393,23 @@ pub async fn run_optimizer_cmd(
     state: State<'_, AppState>,
 ) -> Result<OptimizationPayloadDto, String> {
     let (city_rev, net_rev) = state.current_revisions();
+    let demand_rev = state.current_demand_revision();
     let run_id = state.next_opt_run_id();
     let world = state
         .current_world()
         .ok_or_else(|| "no active city loaded".to_string())?;
-    let existing_demand = state.current_demand();
-    let existing_sim = state.current_sim();
+    let existing_snap = state.current_sim_snapshot();
+    let existing_demand = existing_snap
+        .as_ref()
+        .filter(|s| {
+            s.demand_revision == demand_rev && s.demand.config.population == req.population
+        })
+        .map(|s| Arc::clone(&s.demand));
+    let existing_sim = existing_snap
+        .as_ref()
+        .filter(|s| s.demand_revision == demand_rev)
+        .map(|s| Arc::clone(&s.sim));
+    let brushes = state.current_demand_brushes();
     let base_net = state.current_transit();
     let active_policy = if req.use_rl_policy {
         state.current_policy()
@@ -1389,12 +1437,12 @@ pub async fn run_optimizer_cmd(
             Some(d) => d,
             None => {
                 let d_cfg = DemandConfig {
-                    population: req.population.clamp(5_000, 500_000),
+                    population: req.population.clamp(5_000, 600_000),
                     agent_scale: 0,
                     external_commuter_share: 0.14,
                     max_desire_lines: 160,
                     seed: req.seed,
-                    brushes: Vec::new(),
+                    brushes,
                 };
                 Arc::new(generate_demand(&world_bg, &d_cfg).map_err(|e| e.to_string())?)
             }
@@ -1411,11 +1459,22 @@ pub async fn run_optimizer_cmd(
         };
         let tt_opt = existing_sim.as_ref().map(|s| s.period_road_tt.as_slice());
 
+        let mut opt_sim_cfg = SimConfig::default();
+        if req.cordon_enabled && req.cordon_toll_usd > 0.0 && req.cordon_radius_m >= 100.0 {
+            let center = match (req.cordon_lon, req.cordon_lat) {
+                (Some(lon), Some(lat)) => world_bg.meta.proj.to_local(LonLat::new(lon, lat)),
+                _ => core_types::MetersXY::new(0.0, 0.0),
+            };
+            opt_sim_cfg.cordon_center = Some(center);
+            opt_sim_cfg.cordon_radius_m = req.cordon_radius_m.clamp(200.0, 10_000.0);
+            opt_sim_cfg.cordon_toll_usd = req.cordon_toll_usd.clamp(0.0, 40.0);
+        }
+
         optimize_transit_network_with_policy(
             &world_bg,
             &demand,
             &base_net,
-            SimConfig::default(),
+            opt_sim_cfg,
             tt_opt,
             &opt_cfg,
             active_policy.as_deref(),
@@ -1576,9 +1635,10 @@ pub fn pin_scenario_baseline(
     let world = state
         .current_world()
         .ok_or_else(|| "no active city loaded".to_string())?;
-    let sim = state
-        .current_sim()
+    let snap = state
+        .current_sim_snapshot()
         .ok_or_else(|| "run a 24h simulation before pinning Scenario A baseline".to_string())?;
+    let sim = &snap.sim;
     let net = state.current_transit();
     let cfg = req.to_econ_config();
     let boardings: u32 = sim
@@ -1598,6 +1658,8 @@ pub fn pin_scenario_baseline(
     if let Ok(mut g) = state.baseline_scenario.write() {
         *g = Some(PinnedScenario {
             name: pinned_name.clone(),
+            population: snap.demand.config.population,
+            demand_revision: snap.demand_revision,
             metrics: sim.metrics.clone(),
             economics,
         });
@@ -1642,9 +1704,22 @@ pub async fn get_scenario_diff(
         let vkt_saved = (base.metrics.total_vkt_km - snap.sim.metrics.total_vkt_km).max(0.0);
         let cand_econ = evaluate_economics(&snap.world, &net, &cfg, boardings, vkt_saved);
 
+        let demand_changed = base.population != snap.demand.config.population
+            || base.demand_revision != snap.demand_revision;
+        let candidate_name = if demand_changed {
+            format!(
+                "Current ({} lines · demand Δ {}k→{}k)",
+                net.lines.len(),
+                base.population / 1000,
+                snap.demand.config.population / 1000
+            )
+        } else {
+            format!("Current ({} lines)", net.lines.len())
+        };
+
         Some(ScenarioDiff {
             baseline_name: base.name,
-            candidate_name: format!("Current ({} lines)", net.lines.len()),
+            candidate_name,
             delta_avg_travel_time_min: snap.sim.metrics.avg_travel_time_min
                 - base.metrics.avg_travel_time_min,
             delta_p90_travel_time_min: snap.sim.metrics.p90_travel_time_min
@@ -1705,4 +1780,427 @@ pub fn clear_rl_policy(state: State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 pub fn get_rl_policy_status(state: State<'_, AppState>) -> Option<PolicySummary> {
     state.current_policy().map(|p| p.summary())
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Land-Use / Demand Brushes (Residential / Jobs / Mixed)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AddDemandBrushRequest {
+    pub lon: f64,
+    pub lat: f64,
+    pub radius_m: f32,
+    pub kind: String, // "residents" | "jobs" | "mixed"
+    pub intensity: f32, // e.g. 1.0..=5.0
+}
+
+#[tauri::command]
+pub fn list_demand_brushes(state: State<'_, AppState>) -> Vec<DemandBrushEntry> {
+    state
+        .demand_brushes
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn add_demand_brush(
+    req: AddDemandBrushRequest,
+    state: State<'_, AppState>,
+) -> Result<Vec<DemandBrushEntry>, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let center = world.meta.proj.to_local(LonLat::new(req.lon, req.lat));
+    let radius_m = req.radius_m.clamp(150.0, 2_500.0);
+    let intensity = req.intensity.clamp(0.5, 6.0);
+    let kind_norm = match req.kind.as_str() {
+        "jobs" => "jobs",
+        "mixed" => "mixed",
+        _ => "residents",
+    };
+    let (res_mult, job_mult, added_res, added_jobs, label) = match kind_norm {
+        "jobs" => (
+            1.0,
+            1.0 + 1.5 * intensity,
+            0.0,
+            150_000.0 * intensity,
+            format!("Jobs Hub (+{:.0}x)", 1.0 + 1.5 * intensity),
+        ),
+        "mixed" => (
+            1.0 + 1.0 * intensity,
+            1.0 + 1.0 * intensity,
+            100_000.0 * intensity,
+            100_000.0 * intensity,
+            format!("Mixed District (+{:.0}x)", 1.0 + intensity),
+        ),
+        _ => (
+            1.0 + 1.5 * intensity,
+            1.0,
+            180_000.0 * intensity,
+            0.0,
+            format!("Residential (+{:.0}x)", 1.0 + 1.5 * intensity),
+        ),
+    };
+
+    let mut guard = state
+        .demand_brushes
+        .write()
+        .map_err(|_| "demand brushes lock poisoned".to_string())?;
+    let next_id = guard.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+    guard.push(DemandBrushEntry {
+        id: next_id,
+        label,
+        kind: kind_norm.to_string(),
+        brush: DemandBrush {
+            center,
+            radius_m,
+            residents_multiplier: res_mult,
+            jobs_multiplier: job_mult,
+            added_residents: added_res,
+            added_jobs,
+        },
+    });
+    let snapshot = guard.clone();
+    drop(guard);
+    state.bump_demand_revision();
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn clear_demand_brushes(state: State<'_, AppState>) -> Result<Vec<DemandBrushEntry>, String> {
+    let mut guard = state
+        .demand_brushes
+        .write()
+        .map_err(|_| "demand brushes lock poisoned".to_string())?;
+    guard.clear();
+    drop(guard);
+    state.bump_demand_revision();
+    Ok(Vec::new())
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: City X-Ray — Select-Link Analysis & Agent Daily Tour Inspector
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SelectLinkEdgeDto {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub flow_veh: u32,
+    pub norm_flow: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SelectLinkOdDto {
+    pub from_xy: [f32; 2],
+    pub to_xy: [f32; 2],
+    pub daily_vehicles: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SelectLinkResultDto {
+    pub edge_id: u32,
+    pub road_class: String,
+    pub click_xy: [f32; 2],
+    pub edge_length_m: f32,
+    pub daily_vehicles: u32,
+    pub peak_congestion_ratio: f32,
+    pub compute_ms: f64,
+    pub bundle_edges: Vec<SelectLinkEdgeDto>,
+    pub top_od_pairs: Vec<SelectLinkOdDto>,
+    pub suggested_corridor_lonlat: Vec<[f64; 2]>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentLegDto {
+    pub trip_id: u32,
+    pub purpose: String,
+    pub departure_s: u32,
+    pub duration_min: f32,
+    pub mode: String,
+    pub origin_xy: [f32; 2],
+    pub dest_xy: [f32; 2],
+    pub distance_km: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentTourDto {
+    pub agent_id: u32,
+    pub selected_trip_id: u32,
+    pub primary_mode: String,
+    pub total_daily_travel_min: f32,
+    pub legs: Vec<AgentLegDto>,
+}
+
+fn point_to_seg_dist2(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-4 {
+        let ex = px - ax;
+        let ey = py - ay;
+        return ex * ex + ey * ey;
+    }
+    let t = (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0);
+    let qx = ax + t * dx;
+    let qy = ay + t * dy;
+    (px - qx) * (px - qx) + (py - qy) * (py - qy)
+}
+
+#[tauri::command]
+pub async fn select_link_analysis(
+    lon: f64,
+    lat: f64,
+    state: State<'_, AppState>,
+) -> Result<Option<SelectLinkResultDto>, String> {
+    let Some(snap) = state.current_sim_snapshot() else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || {
+        let t0 = std::time::Instant::now();
+        let world = &snap.world;
+        let g = &world.graph;
+        let sim = &snap.sim;
+        let demand = &snap.demand;
+        let click = world.meta.proj.to_local(LonLat::new(lon, lat));
+
+        // 1. Snap click to nearest car-accessible road edge within 95 meters
+        let mut best_edge: Option<usize> = None;
+        let mut best_d2 = 95.0f32 * 95.0f32;
+        for e in 0..g.num_edges() {
+            if !g.edge_access[e].contains(core_types::AccessMask::CAR) {
+                continue;
+            }
+            let s = g.node_xy[g.edge_sources[e].as_usize()];
+            let t = g.node_xy[g.edge_targets[e].as_usize()];
+            let d2 = point_to_seg_dist2(click.x, click.y, s.x, s.y, t.x, t.y);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_edge = Some(e);
+            }
+        }
+        let Some(target_e) = best_edge else {
+            return Ok(None);
+        };
+        let target_twin = g.edge_twins[target_e];
+        let target_a = core_types::EdgeId::new(target_e as u32);
+        let target_b = if target_twin.is_valid() {
+            Some(target_twin)
+        } else {
+            None
+        };
+
+        // 2. Scan deduplicated car routes in O(unique_routes) (~1-3 ms!)
+        let xray = &sim.xray;
+        let scale = demand.trips.agent_scale.max(1) as u32;
+        let mut range_matches: std::collections::HashMap<(u32, u32), bool> =
+            std::collections::HashMap::with_capacity(4096);
+        let mut edge_counts: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::with_capacity(1024);
+        let mut od_counts: std::collections::HashMap<(u16, u16), u32> =
+            std::collections::HashMap::with_capacity(256);
+        let mut total_passing = 0u32;
+
+        for (ci, &(r0, r1)) in xray.car_path_ranges.iter().enumerate() {
+            let hits = *range_matches.entry((r0, r1)).or_insert_with(|| {
+                let slice = &xray.car_path_edges[r0 as usize..r1 as usize];
+                slice.iter().any(|&eid| eid == target_a || Some(eid) == target_b)
+            });
+            if !hits {
+                continue;
+            }
+            total_passing = total_passing.saturating_add(scale);
+            let slice = &xray.car_path_edges[r0 as usize..r1 as usize];
+            for &eid in slice {
+                // Canonicalize twin edges so bidirectional bundles sum cleanly
+                let ei = eid.as_usize();
+                let tw = g.edge_twins[ei];
+                let canon = if tw.is_valid() && tw.as_usize() < ei {
+                    tw.0
+                } else {
+                    eid.0
+                };
+                *edge_counts.entry(canon).or_insert(0) += scale;
+            }
+            if let Some(&ti) = xray.car_trip_indices.get(ci) {
+                let oz = demand.trips.origin_zone[ti as usize];
+                let dz = demand.trips.dest_zone[ti as usize];
+                *od_counts.entry((oz, dz)).or_insert(0) += scale;
+            }
+        }
+
+        // Peak congestion ratio on clicked road (max over 96 bins & twin)
+        let mut peak_x1000 = 0u16;
+        let base_a = target_e * sim_engine::NUM_TIME_BINS;
+        if base_a + sim_engine::NUM_TIME_BINS <= sim.edge_congestion_x1000.len() {
+            for &v in &sim.edge_congestion_x1000[base_a..base_a + sim_engine::NUM_TIME_BINS] {
+                if v > peak_x1000 {
+                    peak_x1000 = v;
+                }
+            }
+        }
+        if let Some(tb) = target_b {
+            let base_b = tb.as_usize() * sim_engine::NUM_TIME_BINS;
+            if base_b + sim_engine::NUM_TIME_BINS <= sim.edge_congestion_x1000.len() {
+                for &v in &sim.edge_congestion_x1000[base_b..base_b + sim_engine::NUM_TIME_BINS] {
+                    if v > peak_x1000 {
+                        peak_x1000 = v;
+                    }
+                }
+            }
+        }
+
+        // 3. Top 320 bundle edges for crisp <25KB map X-Ray highlight
+        let mut ranked_edges: Vec<(u32, u32)> = edge_counts.into_iter().collect();
+        ranked_edges.sort_by(|a, b| b.1.cmp(&a.1));
+        ranked_edges.truncate(320);
+        let max_flow = ranked_edges.first().map(|x| x.1).unwrap_or(1).max(1) as f32;
+        let bundle_edges: Vec<SelectLinkEdgeDto> = ranked_edges
+            .into_iter()
+            .filter_map(|(eid, flow)| {
+                let ei = eid as usize;
+                if ei >= g.num_edges() {
+                    return None;
+                }
+                let p0 = g.node_xy[g.edge_sources[ei].as_usize()];
+                let p1 = g.node_xy[g.edge_targets[ei].as_usize()];
+                Some(SelectLinkEdgeDto {
+                    x0: p0.x,
+                    y0: p0.y,
+                    x1: p1.x,
+                    y1: p1.y,
+                    flow_veh: flow,
+                    norm_flow: (flow as f32 / max_flow).clamp(0.05, 1.0),
+                })
+            })
+            .collect();
+
+        // 4. Top 5 OD pairs + suggested corridor passing through the clicked bottleneck
+        let mut ranked_od: Vec<((u16, u16), u32)> = od_counts.into_iter().collect();
+        ranked_od.sort_by(|a, b| b.1.cmp(&a.1));
+        let zones = &demand.patterns.zones;
+        let top_od_pairs: Vec<SelectLinkOdDto> = ranked_od
+            .iter()
+            .filter_map(|&((oz, dz), cnt)| {
+                let za = zones.get(oz as usize)?;
+                let zb = zones.get(dz as usize)?;
+                if oz == dz {
+                    return None;
+                }
+                Some(SelectLinkOdDto {
+                    from_xy: [za.center_xy.x, za.center_xy.y],
+                    to_xy: [zb.center_xy.x, zb.center_xy.y],
+                    daily_vehicles: cnt,
+                })
+            })
+            .take(5)
+            .collect();
+
+        let suggested_corridor_lonlat = if let Some(top) = top_od_pairs.first() {
+            let ll_a = world
+                .meta
+                .proj
+                .to_lon_lat(core_types::MetersXY::new(top.from_xy[0], top.from_xy[1]));
+            let ll_m = world.meta.proj.to_lon_lat(click);
+            let ll_b = world
+                .meta
+                .proj
+                .to_lon_lat(core_types::MetersXY::new(top.to_xy[0], top.to_xy[1]));
+            vec![
+                [ll_a.lon, ll_a.lat],
+                [ll_m.lon, ll_m.lat],
+                [ll_b.lon, ll_b.lat],
+            ]
+        } else {
+            Vec::new()
+        };
+
+        let s_xy = g.node_xy[g.edge_sources[target_e].as_usize()];
+        let t_xy = g.node_xy[g.edge_targets[target_e].as_usize()];
+        let mid_xy = [0.5 * (s_xy.x + t_xy.x), 0.5 * (s_xy.y + t_xy.y)];
+
+        Ok(Some(SelectLinkResultDto {
+            edge_id: target_e as u32,
+            road_class: format!("{:?}", g.edge_road_class[target_e]),
+            click_xy: mid_xy,
+            edge_length_m: g.edge_length_m[target_e],
+            daily_vehicles: total_passing,
+            peak_congestion_ratio: (peak_x1000 as f32) / 1000.0,
+            compute_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            bundle_edges,
+            top_od_pairs,
+            suggested_corridor_lonlat,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn inspect_agent(
+    trip_id: u32,
+    state: State<'_, AppState>,
+) -> Result<Option<AgentTourDto>, String> {
+    let Some(snap) = state.current_sim_snapshot() else {
+        return Ok(None);
+    };
+    let demand = &snap.demand;
+    let sim = &snap.sim;
+    let g = &snap.world.graph;
+    let ti = trip_id as usize;
+    if ti >= demand.trips.len() {
+        return Ok(None);
+    }
+    let aid = demand.trips.agent_id[ti];
+    let mode_label = |m: u8| -> String {
+        match m {
+            0 => "Car".into(),
+            1 => "Walk".into(),
+            2 => "Transit".into(),
+            _ => "Unreachable".into(),
+        }
+    };
+
+    let mut legs = Vec::new();
+    let mut total_min = 0.0f32;
+    for (idx, &a) in demand.trips.agent_id.iter().enumerate() {
+        if a != aid {
+            continue;
+        }
+        let o = g.node_xy[demand.trips.origin_node[idx].as_usize()];
+        let d = g.node_xy[demand.trips.dest_node[idx].as_usize()];
+        let m = sim.xray.trip_mode.get(idx).copied().unwrap_or(255);
+        let dur_min = sim.xray.trip_duration_s.get(idx).copied().unwrap_or(0.0) / 60.0;
+        total_min += dur_min;
+        legs.push(AgentLegDto {
+            trip_id: idx as u32,
+            purpose: format!("{:?}", demand.trips.kind[idx]),
+            departure_s: demand.trips.departure_s[idx],
+            duration_min: dur_min,
+            mode: mode_label(m),
+            origin_xy: [o.x, o.y],
+            dest_xy: [d.x, d.y],
+            distance_km: o.distance_to(d) / 1000.0,
+        });
+    }
+    legs.sort_by_key(|l| l.departure_s);
+    let primary_mode = sim
+        .xray
+        .trip_mode
+        .get(ti)
+        .copied()
+        .map(mode_label)
+        .unwrap_or_else(|| "Car".into());
+
+    Ok(Some(AgentTourDto {
+        agent_id: aid.0,
+        selected_trip_id: trip_id,
+        primary_mode,
+        total_daily_travel_min: total_min,
+        legs,
+    }))
 }

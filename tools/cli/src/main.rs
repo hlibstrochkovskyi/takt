@@ -8,7 +8,7 @@ use std::time::Instant;
 use uuid::Uuid;
 
 #[derive(Parser)]
-#[command(name = "urban-cli", about = "Headless CLI for urban city ingestion, inspection, and benchmarks")]
+#[command(name = "takt-cli", about = "Takt — Headless CLI for urban mobility simulation, transit optimization, and benchmarks")]
 struct Cli {
     /// Custom data directory root (defaults to OS local data dir)
     #[arg(long)]

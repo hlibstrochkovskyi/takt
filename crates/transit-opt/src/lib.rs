@@ -7,11 +7,11 @@ pub mod solver;
 
 pub use config::{
     ObjectiveWeights, OptError, OptProgressSink, OptimizationResult, OptimizerConfig,
-    OptimizerProgress, ParetoAlternative, ScenarioDiff,
+    OptimizerProgress, ParetoAlternative, PreviewLine, ScenarioDiff,
 };
 pub use corridors::{
     discover_candidate_corridors, find_best_depot_site, pick_depot_site_near,
-    precompute_depot_sites, CandidateCorridor,
+    precompute_depot_sites, CandidateCorridor, CorridorRole,
 };
 pub use policy::{parse_json_mlp, parse_onnx_mlp, Activation, DenseLayer, MlpPolicy, PolicySummary};
 pub use rl_env::{

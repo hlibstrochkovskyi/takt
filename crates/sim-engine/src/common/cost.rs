@@ -49,6 +49,50 @@ pub fn car_generalized_cost_min(in_vehicle_s: f32, cfg: &SimConfig) -> f32 {
     (in_vehicle_s + cfg.car_parking_overhead_s + cfg.car_monetary_equiv_s) / 60.0
 }
 
+/// Computes Congestion Pricing Cordon equivalent time penalty in minutes for a car trip
+/// entering or passing through the cordon circle (`origin_xy -> dest_xy`).
+/// Shared identically by BOTH full 24h Meso simulation and `FastEvalContext`!
+#[inline]
+pub fn car_cordon_toll_min(
+    origin_xy: core_types::MetersXY,
+    dest_xy: core_types::MetersXY,
+    cfg: &SimConfig,
+) -> f32 {
+    if cfg.cordon_toll_usd <= 0.0 || cfg.cordon_radius_m <= 10.0 {
+        return 0.0;
+    }
+    let Some(center) = cfg.cordon_center else {
+        return 0.0;
+    };
+    let r2 = cfg.cordon_radius_m * cfg.cordon_radius_m;
+    let in_o = origin_xy.distance_sq(center) <= r2;
+    let in_d = dest_xy.distance_sq(center) <= r2;
+    let crosses = if !in_o && in_d {
+        true
+    } else if !in_o && !in_d {
+        let dx = dest_xy.x - origin_xy.x;
+        let dy = dest_xy.y - origin_xy.y;
+        let len2 = dx * dx + dy * dy;
+        if len2 > 1.0 {
+            let t = (((center.x - origin_xy.x) * dx + (center.y - origin_xy.y) * dy) / len2)
+                .clamp(0.0, 1.0);
+            let px = origin_xy.x + t * dx;
+            let py = origin_xy.y + t * dy;
+            (px - center.x) * (px - center.x) + (py - center.y) * (py - center.y) <= r2
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if crosses {
+        let vot = cfg.value_of_time_usd_per_hr.max(5.0);
+        (cfg.cordon_toll_usd / vot) * 60.0
+    } else {
+        0.0
+    }
+}
+
 /// Computes generalized cost in equivalent minutes for Walk travel.
 #[inline]
 pub fn walk_generalized_cost_min(walk_s: f32, cfg: &SimConfig) -> f32 {

@@ -1,10 +1,11 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   CheckCircle2,
   Coins,
   Cpu,
   Play,
+  ShieldAlert,
   Sliders,
   Sparkles,
   X,
@@ -21,9 +22,10 @@ function ParetoFrontChart({
   appliedId: number | null;
   onSelect: (id: number) => void;
 }) {
+  const [xAxis, setXAxis] = useState<"capex" | "npv">("capex");
   if (alternatives.length === 0) return null;
   const w = 310;
-  const h = 112;
+  const h = 116;
   const padL = 36;
   const padR = 14;
   const padT = 14;
@@ -31,26 +33,39 @@ function ParetoFrontChart({
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
 
-  const npvs = alternatives.map((a) => Math.max(0, a.economics.npv_net_cost_m));
+  const xVal = (a: ParetoAlternativeDto) =>
+    Math.max(0, xAxis === "capex" ? a.economics.capex_total_m : a.economics.npv_net_cost_m);
+  const xs = alternatives.map(xVal);
   const shares = alternatives.map((a) => a.fast_metrics.transit_share_pct);
 
-  const minNpv = Math.min(...npvs);
-  const maxNpv = Math.max(minNpv + 20, ...npvs);
+  const minX = Math.min(...xs);
+  const maxX = Math.max(minX + 20, ...xs);
   const minSh = Math.max(0, Math.min(...shares) - 2);
   const maxSh = Math.max(minSh + 5, Math.max(...shares) + 2);
 
-  const xOf = (v: number) => padL + ((v - minNpv) / (maxNpv - minNpv)) * plotW;
+  const xOf = (v: number) => padL + ((v - minX) / (maxX - minX)) * plotW;
   const yOf = (v: number) => padT + ((maxSh - v) / (maxSh - minSh)) * plotH;
 
-  const polyPts = alternatives
-    .map((a) => `${xOf(Math.max(0, a.economics.npv_net_cost_m)).toFixed(1)},${yOf(a.fast_metrics.transit_share_pct).toFixed(1)}`)
+  const sorted = [...alternatives].sort((a, b) => xVal(a) - xVal(b));
+  const polyPts = sorted
+    .map((a) => `${xOf(xVal(a)).toFixed(1)},${yOf(a.fast_metrics.transit_share_pct).toFixed(1)}`)
     .join(" ");
 
   return (
     <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/70 p-2">
       <div className="mb-1 flex items-center justify-between text-[10px] text-zinc-400">
-        <span>Pareto Frontier (Net NPV $M vs Transit Share %)</span>
-        <span className="font-mono text-violet-300">{alternatives.length} pts</span>
+        <span>
+          Pareto ({xAxis === "capex" ? "CAPEX $M" : "Net NPV $M"} vs Transit %)
+        </span>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={() => setXAxis(xAxis === "capex" ? "npv" : "capex")}
+            className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[9px] text-sky-300 hover:bg-zinc-700"
+          >
+            {xAxis === "capex" ? "Show NPV" : "Show CAPEX"}
+          </button>
+          <span className="font-mono text-violet-300">{alternatives.length}</span>
+        </div>
       </div>
       <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-28 select-none">
         <line
@@ -75,7 +90,7 @@ function ParetoFrontChart({
           points={polyPts}
         />
         {alternatives.map((a) => {
-          const cx = xOf(Math.max(0, a.economics.npv_net_cost_m));
+          const cx = xOf(xVal(a));
           const cy = yOf(a.fast_metrics.transit_share_pct);
           const isApplied = appliedId === a.id;
           return (
@@ -84,6 +99,9 @@ function ParetoFrontChart({
               onClick={() => onSelect(a.id)}
               className="cursor-pointer"
             >
+              <title>
+                {`${a.label} · ${a.line_count} lines · CAPEX $${a.economics.capex_total_m.toFixed(0)}M · NPV $${a.economics.npv_net_cost_m.toFixed(0)}M · PT ${a.fast_metrics.transit_share_pct.toFixed(1)}% · Avg ${a.fast_metrics.avg_travel_time_min.toFixed(1)}m`}
+              </title>
               <circle
                 cx={cx}
                 cy={cy}
@@ -118,7 +136,7 @@ function ParetoFrontChart({
           fontSize={8.5}
           fontFamily="monospace"
         >
-          ${minNpv.toFixed(0)}M
+          ${minX.toFixed(0)}M
         </text>
         <text
           x={w - padR}
@@ -128,7 +146,7 @@ function ParetoFrontChart({
           fontSize={8.5}
           fontFamily="monospace"
         >
-          ${maxNpv.toFixed(0)}M NPV
+          ${maxX.toFixed(0)}M {xAxis === "capex" ? "CAPEX" : "NPV"}
         </text>
         <text
           x={padL - 4}
@@ -172,12 +190,18 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
     transitSnapshot,
     loadedPolicy,
     useRlPolicy,
+    cordonEnabled,
+    cordonRadiusM,
+    cordonTollUsd,
     setOptimizerOpen,
     updateEconParams,
     toggleOptMode,
     setOptMaxNewLines,
     setOptIterations,
     setOptWeight,
+    setCordonEnabled,
+    setCordonRadiusM,
+    setCordonTollUsd,
     runLockAndOptimize,
     cancelCurrentOptimizer,
     applyParetoAlt,
@@ -203,12 +227,18 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
       transitSnapshot: s.transitSnapshot,
       loadedPolicy: s.loadedPolicy,
       useRlPolicy: s.useRlPolicy,
+      cordonEnabled: s.cordonEnabled,
+      cordonRadiusM: s.cordonRadiusM,
+      cordonTollUsd: s.cordonTollUsd,
       setOptimizerOpen: s.setOptimizerOpen,
       updateEconParams: s.updateEconParams,
       toggleOptMode: s.toggleOptMode,
       setOptMaxNewLines: s.setOptMaxNewLines,
       setOptIterations: s.setOptIterations,
       setOptWeight: s.setOptWeight,
+      setCordonEnabled: s.setCordonEnabled,
+      setCordonRadiusM: s.setCordonRadiusM,
+      setCordonTollUsd: s.setCordonTollUsd,
       runLockAndOptimize: s.runLockAndOptimize,
       cancelCurrentOptimizer: s.cancelCurrentOptimizer,
       applyParetoAlt: s.applyParetoAlt,
@@ -374,6 +404,63 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
             />
           </label>
         </div>
+
+        {/* Congestion Pricing Cordon Policy */}
+        <div className="border-t border-zinc-800/80 pt-2 space-y-1.5">
+          <div className="flex items-center justify-between text-[10px]">
+            <span className="flex items-center gap-1 font-medium text-rose-300">
+              <ShieldAlert className="h-3 w-3" />
+              Congestion Pricing Cordon
+            </span>
+            <label className="flex items-center gap-1 cursor-pointer text-zinc-300">
+              <input
+                type="checkbox"
+                checked={cordonEnabled}
+                onChange={(e) => setCordonEnabled(e.target.checked)}
+                className="accent-rose-500"
+              />
+              {cordonEnabled ? "Active" : "Off"}
+            </label>
+          </div>
+          {cordonEnabled && (
+            <div className="grid grid-cols-2 gap-2 text-[10px]">
+              <label className="space-y-0.5">
+                <div className="flex justify-between text-zinc-400">
+                  <span>Car Toll</span>
+                  <span className="font-mono text-rose-300">
+                    ${cordonTollUsd.toFixed(0)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={2}
+                  max={25}
+                  step={1}
+                  value={cordonTollUsd}
+                  onChange={(e) => setCordonTollUsd(Number(e.target.value))}
+                  className="h-1.5 w-full accent-rose-400"
+                />
+              </label>
+              <label className="space-y-0.5">
+                <div className="flex justify-between text-zinc-400">
+                  <span>Radius</span>
+                  <span className="font-mono text-rose-300">
+                    {(cordonRadiusM / 1000).toFixed(1)} km
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={400}
+                  max={3500}
+                  step={100}
+                  value={cordonRadiusM}
+                  onChange={(e) => setCordonRadiusM(Number(e.target.value))}
+                  className="h-1.5 w-full accent-rose-400"
+                />
+              </label>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Allowed Modes & Search Budget */}
@@ -410,7 +497,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
             <input
               type="range"
               min={2}
-              max={8}
+              max={10}
               step={1}
               value={optMaxNewLines}
               onChange={(e) => setOptMaxNewLines(Number(e.target.value))}

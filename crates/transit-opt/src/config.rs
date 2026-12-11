@@ -101,6 +101,15 @@ impl Default for OptimizerConfig {
     }
 }
 
+/// Lightweight read-only line geometry streamed during optimization for Live Evolution preview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewLine {
+    pub name: String,
+    pub mode: TransitMode,
+    pub color: [u8; 3],
+    pub path_xy: Vec<[f32; 2]>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OptimizerProgress {
     pub iteration: u32,
@@ -110,6 +119,9 @@ pub struct OptimizerProgress {
     pub best_score: f64,
     pub fraction: f32,
     pub message: String,
+    /// Optional throttled snapshot of the current best network for Live Evolution map rendering.
+    #[serde(default)]
+    pub preview_lines: Option<Vec<PreviewLine>>,
 }
 
 pub type OptProgressSink = Arc<dyn Fn(OptimizerProgress) + Send + Sync>;

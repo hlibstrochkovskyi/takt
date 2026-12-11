@@ -1,18 +1,30 @@
 use city_ingest::CancelFlag;
 use city_store::CityStore;
 use core_types::CityWorld;
-use demand_gen::DemandModel;
+use demand_gen::{DemandBrush, DemandModel};
 use econ_model::EconomicsSummary;
+use serde::{Deserialize, Serialize};
 use sim_engine::{SimMetrics, SimOutput, SimRouterCache};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use transit_model::TransitNetwork;
 use transit_opt::{MlpPolicy, ParetoAlternative};
 
+/// Interactive land-use / demand brush placed by the user on the map.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DemandBrushEntry {
+    pub id: u32,
+    pub label: String,
+    pub kind: String, // "residents" | "jobs" | "mixed"
+    pub brush: DemandBrush,
+}
+
 /// Pinned Scenario A baseline for A/B Scenario Diff comparison.
 #[derive(Debug, Clone)]
 pub struct PinnedScenario {
     pub name: String,
+    pub population: u32,
+    pub demand_revision: u64,
     pub metrics: SimMetrics,
     pub economics: EconomicsSummary,
 }
@@ -35,6 +47,7 @@ pub struct SimSnapshot {
     pub run_id: u64,
     pub city_revision: u64,
     pub network_revision: u64,
+    pub demand_revision: u64,
     pub world: Arc<CityWorld>,
     pub demand: Arc<DemandModel>,
     pub sim: Arc<SimOutput>,
@@ -52,11 +65,13 @@ pub struct AppState {
     pub active_pareto: RwLock<ParetoArchive>,
     pub active_policy: RwLock<Option<Arc<MlpPolicy>>>,
     pub baseline_scenario: RwLock<Option<PinnedScenario>>,
+    pub demand_brushes: RwLock<Vec<DemandBrushEntry>>,
     pub active_cancel: Mutex<Option<CancelFlag>>,
     pub sim_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub opt_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub city_revision: Arc<AtomicU64>,
     pub network_revision: Arc<AtomicU64>,
+    pub demand_revision: Arc<AtomicU64>,
     pub active_sim_run_id: Arc<AtomicU64>,
     pub active_opt_run_id: Arc<AtomicU64>,
 }
@@ -82,14 +97,31 @@ impl AppState {
             active_pareto: RwLock::new(ParetoArchive::default()),
             active_policy: RwLock::new(None),
             baseline_scenario: RwLock::new(None),
+            demand_brushes: RwLock::new(Vec::new()),
             active_cancel: Mutex::new(None),
             sim_cancel: Mutex::new(None),
             opt_cancel: Mutex::new(None),
             city_revision: Arc::new(AtomicU64::new(0)),
             network_revision: Arc::new(AtomicU64::new(0)),
+            demand_revision: Arc::new(AtomicU64::new(0)),
             active_sim_run_id: Arc::new(AtomicU64::new(0)),
             active_opt_run_id: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub fn current_demand_revision(&self) -> u64 {
+        self.demand_revision.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_demand_revision(&self) -> u64 {
+        self.demand_revision.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn current_demand_brushes(&self) -> Vec<DemandBrush> {
+        self.demand_brushes
+            .read()
+            .map(|g| g.iter().map(|e| e.brush).collect())
+            .unwrap_or_default()
     }
 
     pub fn current_revisions(&self) -> (u64, u64) {
@@ -133,6 +165,7 @@ impl AppState {
             .and_then(|guard| guard.as_ref().map(Arc::clone))
     }
 
+    #[allow(dead_code)]
     pub fn current_demand(&self) -> Option<Arc<DemandModel>> {
         self.current_sim_snapshot().map(|s| Arc::clone(&s.demand))
     }
@@ -161,6 +194,7 @@ impl AppState {
         self.cancel_opt();
         self.city_revision.fetch_add(1, Ordering::SeqCst);
         self.network_revision.fetch_add(1, Ordering::SeqCst);
+        self.demand_revision.fetch_add(1, Ordering::SeqCst);
         self.active_sim_run_id.fetch_add(1, Ordering::SeqCst);
         self.active_opt_run_id.fetch_add(1, Ordering::SeqCst);
 
@@ -173,6 +207,9 @@ impl AppState {
         }
         if let Ok(mut g) = self.active_router_cache.write() {
             *g = None;
+        }
+        if let Ok(mut g) = self.demand_brushes.write() {
+            g.clear();
         }
         if let Ok(mut g) = self.active_transit.write() {
             *g = TransitNetwork::default();

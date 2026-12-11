@@ -1,5 +1,5 @@
 use crate::common::{
-    car_generalized_cost_min, routing_period, transit_generalized_cost_min,
+    car_cordon_toll_min, car_generalized_cost_min, routing_period, transit_generalized_cost_min,
     walk_generalized_cost_min, LineRidershipSummary, SimConfig, NUM_ROUTING_PERIODS,
 };
 use crate::raptor::{RaptorNetwork, TransitJourney};
@@ -599,7 +599,10 @@ impl FastEvalContext {
                             (Some(base_s), None) => Some(base_s),
                             _ => None,
                         };
-                        let car_gen = car_s.map(|s| car_generalized_cost_min(s, &self.sim_config));
+                        let cordon_min =
+                            car_cordon_toll_min(b.origin_xy, e.dest_xy, &self.sim_config);
+                        let car_gen = car_s
+                            .map(|s| car_generalized_cost_min(s, &self.sim_config) + cordon_min);
                         let walk_gen = e
                             .walk_time_s
                             .map(|ws| walk_generalized_cost_min(ws, &self.sim_config));

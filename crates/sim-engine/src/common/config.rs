@@ -34,6 +34,15 @@ pub struct SimConfig {
     /// (reflects blended single-ticket & monthly-pass commuter perception).
     #[serde(default = "default_value_of_time_usd_per_hr")]
     pub value_of_time_usd_per_hr: f32,
+    /// Optional Congestion Pricing Cordon center in local ENU meters (`None` = disabled).
+    #[serde(default)]
+    pub cordon_center: Option<core_types::MetersXY>,
+    /// Congestion Pricing Cordon radius in meters (`0.0` = disabled).
+    #[serde(default)]
+    pub cordon_radius_m: f32,
+    /// Congestion pricing toll in USD charged to car trips entering or crossing the cordon.
+    #[serde(default)]
+    pub cordon_toll_usd: f32,
 }
 
 fn default_transit_fare_usd() -> f32 {
@@ -59,6 +68,9 @@ impl Default for SimConfig {
             walk_discomfort_mult: 1.35,
             transit_fare_usd: default_transit_fare_usd(),
             value_of_time_usd_per_hr: default_value_of_time_usd_per_hr(),
+            cordon_center: None,
+            cordon_radius_m: 0.0,
+            cordon_toll_usd: 0.0,
         }
     }
 }

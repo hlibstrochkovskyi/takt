@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Urban Mobility Simulator",
-  "version": "0.1.0",
+  "productName": "Takt",
+  "version": "2.0.0",
   "identifier": "dev.urbansim.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Urban Mobility Simulator",
+        "title": "Takt — Urban Mobility & Transit Lab",
         "width": 1440,
         "height": 900,
         "minWidth": 1024,

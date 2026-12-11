@@ -6,7 +6,7 @@ pub const LOADS_BIN_MAGIC: [u8; 4] = *b"URTL";
 pub const LOADS_BIN_VERSION: u32 = 1;
 
 pub const TRIPS_BIN_MAGIC: [u8; 4] = *b"URTR";
-pub const TRIPS_BIN_VERSION: u32 = 1;
+pub const TRIPS_BIN_VERSION: u32 = 2;
 
 #[inline]
 fn align4(len: usize) -> usize {
@@ -72,15 +72,16 @@ pub fn encode_edge_loads_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8> {
 /// Encodes sampled agent trajectories into a 4-byte-aligned binary buffer (`URTR`)
 /// ready for zero-copy upload to `deck.gl` `TripsLayer` (`COORDINATE_SYSTEM.METER_OFFSETS`).
 ///
-/// Header (32 bytes):
+/// Header (36 bytes in v2):
 /// - `[0..4]` magic `"URTR"`
-/// - `[4..8]` version `1`
+/// - `[4..8]` version `2`
 /// - `[8..12]` `num_trips`
 /// - `[12..16]` `num_vertices`
 /// - `[16..20]` `offsets_byte_off` (`u32[num_trips + 1]`)
 /// - `[20..24]` `positions_byte_off` (`f32[num_vertices * 2]`)
 /// - `[24..28]` `timestamps_byte_off` (`f32[num_vertices]`)
 /// - `[28..32]` `modes_byte_off` (`u8[num_trips]`, padded to 4B)
+/// - `[32..36]` `trip_ids_byte_off` (`u32[num_trips]`, `u32::MAX` for scheduled PT vehicles)
 pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8> {
     // Expand each edge traversal into its polyline endpoints with linearly interpolated timestamps.
     // To keep GPU buffers compact, emit start + midpoint (for curved edges) + end per edge.
@@ -88,6 +89,7 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
     let mut positions: Vec<f32> = Vec::new();
     let mut timestamps: Vec<f32> = Vec::new();
     let mut modes: Vec<u8> = Vec::with_capacity(sim.sampled_trajectories.len());
+    let mut trip_ids: Vec<u32> = Vec::with_capacity(sim.sampled_trajectories.len());
 
     for traj in &sim.sampled_trajectories {
         if traj.edges.is_empty() {
@@ -153,6 +155,7 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
         if end_v >= start_v + 2 {
             offsets.push(start_v);
             modes.push(traj.mode);
+            trip_ids.push(traj.trip_index);
         } else {
             // Roll back degenerate trajectory
             positions.truncate((start_v as usize) * 2);
@@ -179,6 +182,7 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
         }
         offsets.push(start_v);
         modes.push(dt.mode);
+        trip_ids.push(u32::MAX);
     }
 
     let num_trips = modes.len();
@@ -186,7 +190,7 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
     let num_vertices_u32 = u32::try_from(num_vertices).expect("URTR vertex count fits in u32");
     offsets.push(num_vertices_u32);
 
-    let header_len = 32usize;
+    let header_len = 36usize;
     let offsets_off = header_len;
     let offsets_bytes = (num_trips + 1) * 4;
     let positions_off = align4(offsets_off + offsets_bytes);
@@ -194,7 +198,8 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
     let timestamps_off = align4(positions_off + positions_bytes);
     let timestamps_bytes = num_vertices * 4;
     let modes_off = align4(timestamps_off + timestamps_bytes);
-    let total_bytes = align4(modes_off + num_trips);
+    let trip_ids_off = align4(modes_off + num_trips);
+    let total_bytes = align4(trip_ids_off + num_trips * 4);
 
     let num_trips_u32 = u32::try_from(num_trips).expect("URTR trip count fits in u32");
     let offsets_off_u32 = u32::try_from(offsets_off).expect("URTR offsets_off fits in u32");
@@ -202,6 +207,7 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
     let timestamps_off_u32 =
         u32::try_from(timestamps_off).expect("URTR timestamps_off fits in u32");
     let modes_off_u32 = u32::try_from(modes_off).expect("URTR modes_off fits in u32");
+    let trip_ids_off_u32 = u32::try_from(trip_ids_off).expect("URTR trip_ids_off fits in u32");
 
     let mut buf = vec![0u8; total_bytes];
     buf[0..4].copy_from_slice(&TRIPS_BIN_MAGIC);
@@ -212,6 +218,7 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
     buf[20..24].copy_from_slice(&positions_off_u32.to_le_bytes());
     buf[24..28].copy_from_slice(&timestamps_off_u32.to_le_bytes());
     buf[28..32].copy_from_slice(&modes_off_u32.to_le_bytes());
+    buf[32..36].copy_from_slice(&trip_ids_off_u32.to_le_bytes());
 
     for (i, &off) in offsets.iter().enumerate() {
         let p = offsets_off + i * 4;
@@ -226,6 +233,10 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
         buf[p..p + 4].copy_from_slice(&ts.to_le_bytes());
     }
     buf[modes_off..modes_off + num_trips].copy_from_slice(&modes);
+    for (i, &tid) in trip_ids.iter().enumerate() {
+        let p = trip_ids_off + i * 4;
+        buf[p..p + 4].copy_from_slice(&tid.to_le_bytes());
+    }
 
     buf
 }

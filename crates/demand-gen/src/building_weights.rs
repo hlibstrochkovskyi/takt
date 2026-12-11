@@ -48,6 +48,51 @@ impl PointDistance for NodePoint {
     }
 }
 
+/// Estimates a realistic resident population for the loaded city bbox by blending OSM residential
+/// gross floor area (`footprint_m2 * levels / 38 m²/person`) with road-network density when OSM
+/// building coverage is partial, clamped to sensible urban densities (`1,500 .. 16,000 / km²`).
+pub fn estimate_realistic_population(world: &CityWorld) -> u32 {
+    let area_km2 = world.meta.area_km2.max(0.25);
+
+    // 1. Accumulate residential-equivalent gross floor area (GFA) inside the user bbox
+    let mut res_gfa_m2 = 0.0f64;
+    let mut total_footprint_m2 = 0.0f64;
+    for b in &world.buildings {
+        let ll = world.meta.proj.to_lon_lat(b.centroid);
+        if !world.meta.bbox.contains(ll) {
+            continue;
+        }
+        let fp = (b.footprint_area_m2 as f64).clamp(15.0, 25_000.0);
+        total_footprint_m2 += fp;
+        let gfa = (fp * (b.levels.max(1.0) as f64)).min(120_000.0);
+        match b.use_type {
+            BuildingUse::Residential => res_gfa_m2 += gfa,
+            BuildingUse::Mixed => res_gfa_m2 += gfa * 0.55,
+            BuildingUse::Unknown => res_gfa_m2 += gfa * 0.45,
+            _ => {}
+        }
+    }
+
+    // Coverage ratio: typical European urban fabric has 12–35% ground footprint coverage
+    let coverage = (total_footprint_m2 / (area_km2 * 1_000_000.0)).clamp(0.0, 0.6);
+    let gfa_confidence = ((coverage - 0.03) / 0.14).clamp(0.0, 1.0);
+    // ~38 m² residential GFA per resident (European urban average)
+    let gfa_pop = res_gfa_m2 / 38.0;
+
+    // 2. Road-network density fallback (robust when OSM buildings are missing or untagged)
+    let nodes_per_km2 = (world.graph.num_nodes() as f64) / area_km2;
+    let road_density_per_km2 = (nodes_per_km2 * 8.5).clamp(2_200.0, 11_000.0);
+    let road_pop = road_density_per_km2 * area_km2;
+
+    let blended = gfa_confidence * gfa_pop + (1.0 - gfa_confidence) * road_pop;
+    let min_pop = (1_500.0 * area_km2).max(5_000.0);
+    let max_pop = (16_000.0 * area_km2).min(600_000.0);
+    let clamped = blended.clamp(min_pop, max_pop);
+
+    // Round cleanly to nearest 5,000 for crisp UI slider display
+    (((clamped / 5_000.0).round() as u32) * 5_000).clamp(5_000, 600_000)
+}
+
 /// Computes per-road-node residential, workplace, and errand weights from OSM buildings, POIs,
 /// and optional user `DemandBrush` overrides, with automatic road-network fallback when buildings are sparse.
 pub fn compute_node_weights(

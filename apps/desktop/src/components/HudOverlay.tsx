@@ -13,6 +13,7 @@ import {
   Database,
   Download,
   Eye,
+  FileDown,
   FileUp,
   GitCompare,
   Info,
@@ -20,6 +21,8 @@ import {
   Lock,
   MapPin,
   Mountain,
+  Navigation,
+  Paintbrush,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
@@ -32,11 +35,12 @@ import {
   Trash2,
   Undo2,
   Unlock,
+  Users,
   Warehouse,
   X,
   Zap,
 } from "lucide-react";
-import type { EditorTool, TransitMode } from "../ipc/types";
+import type { DemandBrushKind, EditorTool, TransitMode } from "../ipc/types";
 import { estimateBboxAreaKm2, useAppStore } from "../store/appStore";
 import { CrossSectionPanel } from "./CrossSectionPanel";
 import { OptimizerDock } from "./OptimizerDock";
@@ -137,6 +141,16 @@ export function HudOverlay() {
     simProgress,
     simPopulation,
     simIters,
+    maxVisualTrips,
+    baselineEdgeLoads,
+    demandBrushes,
+    demandBrushKind,
+    demandBrushRadiusM,
+    demandBrushIntensity,
+    selectLinkResult,
+    inspectedStop,
+    inspectedAgent,
+    followAgent,
     h3Metric,
     editorTool,
     draftWaypoints,
@@ -206,7 +220,20 @@ export function HudOverlay() {
     cancelCurrentSimulation,
     setSimPopulation,
     setSimIters,
+    setMaxVisualTrips,
     setH3Metric,
+    toggleDemandView,
+    setDemandBrushKind,
+    setDemandBrushRadiusM,
+    setDemandBrushIntensity,
+    clearAllDemandBrushes,
+    clearSelectLink,
+    buildLineFromSelectLink,
+    inspectTransitStop,
+    clearInspectedAgent,
+    setFollowAgent,
+    computeIsochroneAt,
+    exportCaseStudyReport,
     loadCachedCity,
     deleteCachedCity,
     setColorMode,
@@ -223,6 +250,16 @@ export function HudOverlay() {
       simProgress: s.simProgress,
       simPopulation: s.simPopulation,
       simIters: s.simIters,
+      maxVisualTrips: s.maxVisualTrips,
+      baselineEdgeLoads: s.baselineEdgeLoads,
+      demandBrushes: s.demandBrushes,
+      demandBrushKind: s.demandBrushKind,
+      demandBrushRadiusM: s.demandBrushRadiusM,
+      demandBrushIntensity: s.demandBrushIntensity,
+      selectLinkResult: s.selectLinkResult,
+      inspectedStop: s.inspectedStop,
+      inspectedAgent: s.inspectedAgent,
+      followAgent: s.followAgent,
       h3Metric: s.h3Metric,
       editorTool: s.editorTool,
       draftWaypoints: s.draftWaypoints,
@@ -292,7 +329,20 @@ export function HudOverlay() {
       cancelCurrentSimulation: s.cancelCurrentSimulation,
       setSimPopulation: s.setSimPopulation,
       setSimIters: s.setSimIters,
+      setMaxVisualTrips: s.setMaxVisualTrips,
       setH3Metric: s.setH3Metric,
+      toggleDemandView: s.toggleDemandView,
+      setDemandBrushKind: s.setDemandBrushKind,
+      setDemandBrushRadiusM: s.setDemandBrushRadiusM,
+      setDemandBrushIntensity: s.setDemandBrushIntensity,
+      clearAllDemandBrushes: s.clearAllDemandBrushes,
+      clearSelectLink: s.clearSelectLink,
+      buildLineFromSelectLink: s.buildLineFromSelectLink,
+      inspectTransitStop: s.inspectTransitStop,
+      clearInspectedAgent: s.clearInspectedAgent,
+      setFollowAgent: s.setFollowAgent,
+      computeIsochroneAt: s.computeIsochroneAt,
+      exportCaseStudyReport: s.exportCaseStudyReport,
       loadCachedCity: s.loadCachedCity,
       deleteCachedCity: s.deleteCachedCity,
       setColorMode: s.setColorMode,
@@ -346,11 +396,11 @@ export function HudOverlay() {
             )}
           </button>
           <Route className="h-4 w-4 shrink-0 text-sky-400" />
-          <span className="text-xs font-semibold tracking-wide text-zinc-100 uppercase whitespace-nowrap">
-            Urban Mobility
+          <span className="text-xs font-bold tracking-wider text-zinc-100 uppercase whitespace-nowrap">
+            Takt
           </span>
           <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono text-emerald-400">
-            v1.0
+            v2.0
           </span>
           {activeCity && (
             <span className="ml-1 truncate border-l border-zinc-800 pl-2 text-xs text-sky-300 font-medium max-w-44">
@@ -370,6 +420,7 @@ export function HudOverlay() {
                 ["draw_brt", "BRT"],
                 ["draw_bus", "Bus"],
                 ["place_depot", "Depot"],
+                ["brush_demand", "Brush"],
                 ["isochrone", "Isochrone"],
               ] as [EditorTool, string][]
             ).map(([tool, label]) => (
@@ -386,9 +437,11 @@ export function HudOverlay() {
                           ? "bg-amber-500 text-zinc-950"
                           : tool === "draw_bus"
                             ? "bg-sky-500 text-zinc-950"
-                            : tool === "isochrone"
-                              ? "bg-emerald-500 text-zinc-950"
-                              : "bg-zinc-200 text-zinc-950"
+                            : tool === "brush_demand"
+                              ? "bg-cyan-400 text-zinc-950"
+                              : tool === "isochrone"
+                                ? "bg-emerald-500 text-zinc-950"
+                                : "bg-zinc-200 text-zinc-950"
                     : "text-zinc-300 hover:bg-zinc-800 hover:text-white"
                 }`}
               >
@@ -433,6 +486,19 @@ export function HudOverlay() {
           {activeCity && (
             <>
               <button
+                disabled={!simResult}
+                onClick={toggleDemandView}
+                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-35 whitespace-nowrap ${
+                  layers.h3Hexes && layers.desireLines && h3Metric === "balance"
+                    ? "bg-amber-500 text-zinc-950"
+                    : "bg-zinc-800/90 text-amber-200 hover:bg-zinc-700"
+                }`}
+                title="1-click Demand View: 3D Housing vs Jobs towers + OD desire arcs"
+              >
+                <Users className="h-3.5 w-3.5" />
+                Demand
+              </button>
+              <button
                 onClick={() => {
                   setRightPanelOpen(true);
                   setOptimizerOpen(!optimizerOpen);
@@ -446,6 +512,15 @@ export function HudOverlay() {
               >
                 <Sparkles className="h-3.5 w-3.5" />
                 Optimize
+              </button>
+              <button
+                disabled={!simResult}
+                onClick={exportCaseStudyReport}
+                className="flex items-center gap-1 rounded-lg bg-zinc-800/90 px-2 py-1 text-xs font-medium text-sky-200 hover:bg-zinc-700 disabled:opacity-35 whitespace-nowrap"
+                title="Export self-contained Takt Case Study HTML report"
+              >
+                <FileDown className="h-3.5 w-3.5" />
+                Report
               </button>
               <button
                 disabled={!simResult}
@@ -611,6 +686,70 @@ export function HudOverlay() {
               </>
             )}
 
+            {editorTool === "brush_demand" && (
+              <>
+                <Paintbrush className="h-3.5 w-3.5 text-cyan-400" />
+                <span className="text-zinc-200">Click map to paint new demand:</span>
+                {(
+                  [
+                    ["residents", "+Housing", "bg-amber-500 text-zinc-950"],
+                    ["jobs", "+Jobs", "bg-cyan-400 text-zinc-950"],
+                    ["mixed", "+Mixed", "bg-violet-500 text-white"],
+                  ] as [DemandBrushKind, string, string][]
+                ).map(([k, lbl, activeCls]) => (
+                  <button
+                    key={k}
+                    onClick={() => setDemandBrushKind(k)}
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                      demandBrushKind === k
+                        ? activeCls
+                        : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+                <label className="flex items-center gap-1 text-[10px] font-mono text-zinc-300">
+                  R:{demandBrushRadiusM}m
+                  <input
+                    type="range"
+                    min={200}
+                    max={1200}
+                    step={50}
+                    value={demandBrushRadiusM}
+                    onChange={(e) => setDemandBrushRadiusM(Number(e.target.value))}
+                    className="h-1 w-14 accent-cyan-400"
+                  />
+                </label>
+                <label className="flex items-center gap-1 text-[10px] font-mono text-zinc-300">
+                  {demandBrushIntensity.toFixed(1)}x
+                  <input
+                    type="range"
+                    min={1.0}
+                    max={5.0}
+                    step={0.5}
+                    value={demandBrushIntensity}
+                    onChange={(e) => setDemandBrushIntensity(Number(e.target.value))}
+                    className="h-1 w-14 accent-amber-400"
+                  />
+                </label>
+                {demandBrushes.length > 0 && (
+                  <button
+                    onClick={() => void clearAllDemandBrushes()}
+                    className="rounded bg-rose-950/70 border border-rose-500/40 px-2 py-0.5 text-[10px] text-rose-200 hover:bg-rose-900"
+                  >
+                    Clear ({demandBrushes.length})
+                  </button>
+                )}
+                <button
+                  onClick={() => setEditorTool("inspect")}
+                  className="rounded p-1 text-zinc-400 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+
             {editorTool === "isochrone" && (
               <>
                 <Compass className="h-3.5 w-3.5 text-emerald-400" />
@@ -665,11 +804,25 @@ export function HudOverlay() {
                 </div>
 
               <div className="space-y-1.5 text-[11px]">
-                <div className="flex justify-between text-zinc-300">
+                <div className="flex items-center justify-between text-zinc-300">
                   <span>Population</span>
-                  <span className="font-mono text-sky-300">
-                    {simPopulation.toLocaleString()}
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {activeCity.stats.estimated_population > 0 &&
+                      simPopulation !== activeCity.stats.estimated_population && (
+                        <button
+                          onClick={() =>
+                            setSimPopulation(activeCity.stats.estimated_population)
+                          }
+                          className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[9px] text-amber-300 hover:bg-zinc-700"
+                          title="Reset to OSM building & road density estimate"
+                        >
+                          Auto ({Math.round(activeCity.stats.estimated_population / 1000)}k)
+                        </button>
+                      )}
+                    <span className="font-mono text-sky-300">
+                      {simPopulation.toLocaleString()}
+                    </span>
+                  </div>
                 </div>
                 <input
                   type="range"
@@ -693,6 +846,22 @@ export function HudOverlay() {
                   value={simIters}
                   onChange={(e) => setSimIters(Number(e.target.value))}
                   className="h-1.5 w-full accent-emerald-400"
+                />
+
+                <div className="flex justify-between text-zinc-300">
+                  <span>Visual Comets (GPU)</span>
+                  <span className="font-mono text-sky-300">
+                    {(maxVisualTrips / 1000).toFixed(0)}k
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={12_000}
+                  max={56_000}
+                  step={4_000}
+                  value={maxVisualTrips}
+                  onChange={(e) => setMaxVisualTrips(Number(e.target.value))}
+                  className="h-1.5 w-full accent-sky-400"
                 />
               </div>
 
@@ -1174,21 +1343,32 @@ export function HudOverlay() {
                   Layers &amp; Analytics
                 </h2>
 
-          <div className="grid grid-cols-3 gap-1 rounded-lg bg-zinc-900 p-1 text-[10px]">
+          <div className="grid grid-cols-4 gap-1 rounded-lg bg-zinc-900 p-1 text-[10px]">
             {(
               [
                 ["roadClass", "Roads"],
                 ["grade", "Grade %"],
                 ["congestion", "Traffic"],
+                ["delta", "Δ A/B"],
               ] as const
             ).map(([m, label]) => (
               <button
                 key={m}
-                disabled={m === "congestion" && !simResult}
+                disabled={
+                  (m === "congestion" && !simResult) ||
+                  (m === "delta" && (!simResult || !baselineEdgeLoads))
+                }
                 onClick={() => setColorMode(m)}
+                title={
+                  m === "delta" && !baselineEdgeLoads
+                    ? "Pin Scenario A first to visualize road congestion delta"
+                    : undefined
+                }
                 className={`rounded-md py-1 font-medium transition-colors disabled:opacity-35 ${
                   colorMode === m
-                    ? "bg-zinc-700 text-white"
+                    ? m === "delta"
+                      ? "bg-emerald-600 text-white"
+                      : "bg-zinc-700 text-white"
                     : "text-zinc-400 hover:text-zinc-200"
                 }`}
               >
@@ -1227,14 +1407,22 @@ export function HudOverlay() {
           </div>
 
           {layers.h3Hexes && simResult && (
-            <div className="grid grid-cols-2 gap-1 rounded-lg bg-zinc-900 p-1 text-[10px]">
+            <div className="grid grid-cols-3 gap-1 rounded-lg bg-zinc-900 p-1 text-[10px]">
+              <button
+                onClick={() => setH3Metric("balance")}
+                className={`rounded py-1 font-medium ${
+                  h3Metric === "balance" ? "bg-gradient-to-r from-amber-500 to-cyan-500 text-zinc-950 font-semibold" : "text-zinc-400"
+                }`}
+              >
+                H/J Split
+              </button>
               <button
                 onClick={() => setH3Metric("residents")}
                 className={`rounded py-1 font-medium ${
                   h3Metric === "residents" ? "bg-sky-600 text-white" : "text-zinc-400"
                 }`}
               >
-                H3 Residents
+                Residents
               </button>
               <button
                 onClick={() => setH3Metric("jobs")}
@@ -1242,7 +1430,7 @@ export function HudOverlay() {
                   h3Metric === "jobs" ? "bg-amber-600 text-white" : "text-zinc-400"
                 }`}
               >
-                H3 Workplaces
+                Jobs
               </button>
             </div>
           )}
@@ -1568,8 +1756,194 @@ export function HudOverlay() {
         ) : null}
       </div>
 
-      {/* Bottom Row: Longitudinal Cross-Section + 24h Timeline + Elevation Readout & Dynamic Legend */}
+      {/* Bottom Row: City X-Ray Cards + Longitudinal Cross-Section + 24h Timeline + Elevation Readout & Dynamic Legend */}
       <div className="flex flex-col gap-2">
+        {/* City X-Ray Inspector Cards (Select-Link Bottleneck / Station / Agent Daily Tour) */}
+        {(selectLinkResult || inspectedStop || inspectedAgent) && (
+          <div className="flex justify-center">
+            {selectLinkResult && (
+              <div className="pointer-events-auto w-full max-w-lg rounded-xl border border-amber-500/50 bg-zinc-950/94 p-3 text-xs backdrop-blur-md shadow-2xl">
+                <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                      SELECT-LINK X-RAY
+                    </span>
+                    <span className="font-semibold text-zinc-100">
+                      {selectLinkResult.road_class} Link #{selectLinkResult.edge_id}
+                    </span>
+                    <span className="font-mono text-[10px] text-zinc-500">
+                      {selectLinkResult.compute_ms.toFixed(1)} ms
+                    </span>
+                  </div>
+                  <button
+                    onClick={clearSelectLink}
+                    className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="mt-2 grid grid-cols-3 gap-2 font-mono text-[11px]">
+                  <div className="rounded-lg bg-zinc-900/80 p-1.5">
+                    <div className="text-[9px] text-zinc-500 uppercase">24h Passing Cars</div>
+                    <div className="font-semibold text-amber-300">
+                      {selectLinkResult.daily_vehicles.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-zinc-900/80 p-1.5">
+                    <div className="text-[9px] text-zinc-500 uppercase">Peak Delay Ratio</div>
+                    <div className="font-semibold text-rose-300">
+                      {(selectLinkResult.peak_congestion_ratio * 100).toFixed(0)}%
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-zinc-900/80 p-1.5">
+                    <div className="text-[9px] text-zinc-500 uppercase">Top OD Flows</div>
+                    <div className="font-semibold text-sky-300">
+                      {selectLinkResult.top_od_pairs.length} pairs
+                    </div>
+                  </div>
+                </div>
+                {selectLinkResult.suggested_corridor_lonlat.length >= 2 && (
+                  <div className="mt-2 flex items-center justify-between gap-2 pt-1.5 border-t border-zinc-800/80">
+                    <span className="text-[10px] text-zinc-400">
+                      Relieve this bottleneck corridor directly:
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={() => void buildLineFromSelectLink("Tram")}
+                        className="rounded-md bg-rose-500/20 border border-rose-500/50 px-2 py-1 text-[10px] font-semibold text-rose-200 hover:bg-rose-500/35"
+                      >
+                        + Build Tram
+                      </button>
+                      <button
+                        onClick={() => void buildLineFromSelectLink("Metro")}
+                        className="rounded-md bg-violet-500/25 border border-violet-500/50 px-2 py-1 text-[10px] font-semibold text-violet-200 hover:bg-violet-500/40"
+                      >
+                        + Build Metro
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {inspectedStop && activeCity && (
+              <div className="pointer-events-auto w-full max-w-md rounded-xl border border-violet-500/50 bg-zinc-950/94 p-3 text-xs backdrop-blur-md shadow-2xl">
+                <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-violet-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-300">
+                      STATION
+                    </span>
+                    <span className="font-semibold text-zinc-100">{inspectedStop.name}</span>
+                  </div>
+                  <button
+                    onClick={() => inspectTransitStop(null)}
+                    className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="mt-2 grid grid-cols-3 gap-2 font-mono text-[11px]">
+                  <div className="rounded-lg bg-zinc-900/80 p-1.5">
+                    <div className="text-[9px] text-zinc-500 uppercase">Mode</div>
+                    <div className="font-semibold text-violet-300">{inspectedStop.mode}</div>
+                  </div>
+                  <div className="rounded-lg bg-zinc-900/80 p-1.5">
+                    <div className="text-[9px] text-zinc-500 uppercase">Platform Depth</div>
+                    <div className="font-semibold text-sky-300">
+                      {inspectedStop.depth_m > 0.5 ? `-${inspectedStop.depth_m.toFixed(0)} m` : "Street"}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-zinc-900/80 p-1.5">
+                    <div className="text-[9px] text-zinc-500 uppercase">Access Time</div>
+                    <div className="font-semibold text-emerald-300">
+                      {Math.round(inspectedStop.vertical_access_s)} s
+                    </div>
+                  </div>
+                </div>
+                <div className="mt-2 flex items-center justify-between border-t border-zinc-800/80 pt-1.5">
+                  <span className="text-[10px] text-zinc-400">
+                    Serving{" "}
+                    {transitSnapshot?.lines
+                      .filter((l) => l.stop_ids.includes(inspectedStop.id))
+                      .map((l) => l.name)
+                      .join(", ") || "Active Line"}
+                  </span>
+                  <button
+                    onClick={() => {
+                      const proj = activeCity.meta.proj;
+                      const lon = proj.origin.lon + inspectedStop.x / proj.meters_per_deg_lon;
+                      const lat = proj.origin.lat + inspectedStop.y / proj.meters_per_deg_lat;
+                      void computeIsochroneAt(lon, lat);
+                    }}
+                    className="rounded-md bg-emerald-500/20 border border-emerald-500/50 px-2 py-1 text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/35"
+                  >
+                    Show 15/30/45m Catchment
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {inspectedAgent && (
+              <div className="pointer-events-auto w-full max-w-lg rounded-xl border border-sky-500/50 bg-zinc-950/94 p-3 text-xs backdrop-blur-md shadow-2xl">
+                <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
+                      AGENT #{inspectedAgent.agent_id}
+                    </span>
+                    <span className="font-mono text-[11px] text-zinc-200">
+                      {inspectedAgent.primary_mode} · {inspectedAgent.total_daily_travel_min.toFixed(1)} min/day
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() => setFollowAgent(!followAgent)}
+                      className={`flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-semibold ${
+                        followAgent
+                          ? "bg-sky-500 text-zinc-950"
+                          : "bg-zinc-800 text-sky-300 hover:bg-zinc-700"
+                      }`}
+                    >
+                      <Navigation className="h-3 w-3" />
+                      {followAgent ? "Following" : "Follow Camera"}
+                    </button>
+                    <button
+                      onClick={clearInspectedAgent}
+                      className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+                <div className="mt-2 max-h-28 space-y-1 overflow-y-auto font-mono text-[10px]">
+                  {inspectedAgent.legs.map((leg) => {
+                    const hh = String(Math.floor(leg.departure_s / 3600) % 24).padStart(2, "0");
+                    const mm = String(Math.floor((leg.departure_s % 3600) / 60)).padStart(2, "0");
+                    return (
+                      <div
+                        key={leg.trip_id}
+                        className={`flex items-center justify-between rounded px-2 py-1 ${
+                          leg.trip_id === inspectedAgent.selected_trip_id
+                            ? "bg-sky-950/60 border border-sky-500/40 text-sky-100"
+                            : "bg-zinc-900/70 text-zinc-300"
+                        }`}
+                      >
+                        <span>
+                          {hh}:{mm} · {leg.purpose}
+                        </span>
+                        <span>
+                          {leg.mode} · {leg.distance_km.toFixed(1)} km ·{" "}
+                          <strong className="text-emerald-300">
+                            {leg.duration_min.toFixed(1)}m
+                          </strong>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
         <CrossSectionPanel />
         <TimelineDock />
         <div className="flex items-center justify-between gap-2 pr-10">
@@ -1603,7 +1977,20 @@ export function HudOverlay() {
           {/* Dynamic Color Legend */}
           {activeCity && (
             <div className="pointer-events-auto hidden md:flex items-center gap-2.5 rounded-lg border border-zinc-800/90 bg-zinc-950/88 px-2.5 py-1 font-mono text-[10px] text-zinc-300 backdrop-blur-md">
-              {colorMode === "congestion" ? (
+              {colorMode === "delta" ? (
+                <>
+                  <span className="text-zinc-500">Traffic Δ (vs A):</span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-emerald-400" /> Relief
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-slate-500" /> Unchanged
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-rose-500" /> Worse
+                  </span>
+                </>
+              ) : colorMode === "congestion" ? (
                 <>
                   <span className="text-zinc-500">Traffic:</span>
                   <span className="flex items-center gap-1">

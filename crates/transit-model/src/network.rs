@@ -702,8 +702,8 @@ impl TransitNetwork {
             .unwrap_or(0);
         let line_id = LineId::new(next_raw_id);
 
-        // For Metro, detect BOTH near-station interchanges AND mid-span tunnel crossings
-        // against all existing Metro profiles to enforce >= 7.5m vertical separation!
+        // For Metro, detect near-station interchanges, mid-span tunnel crossings, AND close
+        // parallel/hub approaches against all existing Metro profiles to enforce >= 8.5m vertical separation!
         let mut metro_profile = None;
         let mut station_depths = vec![0.0f32; waypoints.len()];
         if mode == TransitMode::Metro {
@@ -711,20 +711,23 @@ impl TransitNetwork {
             for (wi, &wxy) in waypoints.iter().enumerate() {
                 for existing_stop in &self.stops {
                     if existing_stop.mode == TransitMode::Metro
-                        && existing_stop.xy.distance_to(wxy) < 120.0
+                        && existing_stop.xy.distance_to(wxy) < 130.0
                     {
-                        min_depths[wi] = min_depths[wi].max(existing_stop.depth_m() + 7.5);
+                        min_depths[wi] = min_depths[wi].max(existing_stop.depth_m() + 8.5);
                     }
                 }
             }
 
-            // Detect mid-span 2D segment crossings with existing Metro tunnel alignments
+            // Detect mid-span 2D segment crossings AND close parallel approaches with existing Metro tunnels
             let mut crossing_ceilings: Vec<(f32, f32)> = Vec::new();
             let mut cum_d = 0.0f32;
             for seg in 0..(waypoints.len() - 1) {
                 let a0 = waypoints[seg];
                 let a1 = waypoints[seg + 1];
                 let seg_len = a0.distance_to(a1).max(1.0);
+                let dx = a1.x - a0.x;
+                let dy = a1.y - a0.y;
+                let len2 = (dx * dx + dy * dy).max(1.0);
                 for existing in &self.lines {
                     if existing.mode != TransitMode::Metro {
                         continue;
@@ -738,8 +741,19 @@ impl TransitNetwork {
                         if let Some((ta, tb, _)) = segment_intersection_2d(a0, a1, b0, b1) {
                             let cross_dist = cum_d + ta * seg_len;
                             let ex_z = w[0].tunnel_z_m + tb * (w[1].tunnel_z_m - w[0].tunnel_z_m);
-                            // Route new tunnel at least 7.5m below the existing tunnel elevation
-                            crossing_ceilings.push((cross_dist, ex_z - 7.5));
+                            // Route new tunnel at least 8.5m below the existing tunnel elevation
+                            crossing_ceilings.push((cross_dist, ex_z - 8.5));
+                        } else {
+                            // Also guard against collinear/near-parallel hub approaches (< 48m)
+                            let t_proj = (((b0.x - a0.x) * dx + (b0.y - a0.y) * dy) / len2)
+                                .clamp(0.0, 1.0);
+                            let px = a0.x + t_proj * dx;
+                            let py = a0.y + t_proj * dy;
+                            let d2 = (b0.x - px) * (b0.x - px) + (b0.y - py) * (b0.y - py);
+                            if d2 <= 48.0 * 48.0 {
+                                crossing_ceilings
+                                    .push((cum_d + t_proj * seg_len, w[0].tunnel_z_m - 8.5));
+                            }
                         }
                     }
                 }
