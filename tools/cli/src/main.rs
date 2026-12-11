@@ -493,15 +493,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 dem_ms
             );
 
-            // 3. Baseline Car + Walk 24h Equilibrium Sim
+            // 3. Baseline Car + Walk 24h Equilibrium Sim (cold build of `SimRouterCache`, reused for MultiModal!)
             let sim_cfg = sim_engine::SimConfig {
                 equilibrium_iters: iters,
                 seed,
                 ..Default::default()
             };
             let t_base = Instant::now();
-            let base_sim =
-                sim_engine::run_meso_simulation(&world, &demand, &sim_cfg, None, None)?;
+            let router_cache = sim_engine::SimRouterCache::build(
+                &world,
+                sim_cfg.walk_speed_mps,
+                sim_cfg.max_walk_dist_m,
+            );
+            let base_sim = sim_engine::run_meso_simulation_with_transit_and_cache(
+                &world,
+                &demand,
+                None,
+                &sim_cfg,
+                Some(&router_cache),
+                None,
+                None,
+            )?;
             let base_ms = t_base.elapsed().as_secs_f64() * 1000.0;
             println!(
                 "3. Baseline 24h Sim ({} it):  {:>8.1} ms | Car {:.1}% | Walk {:.1}% | Avg {:.1}m | {:.1} km/h | Gridlock {}",
@@ -559,9 +571,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|a| a.network.clone())
                 .unwrap_or_default();
 
-            // 5. Multi-Modal 24h Sim WITH Transit + RAPTOR Crowding Feedback
+            // 5. Multi-Modal 24h Sim WITH Transit + RAPTOR Crowding Feedback (warm `SimRouterCache`, as in Desktop!)
             let t_mm = Instant::now();
-            let mm_sim = sim_engine::run_meso_simulation_with_transit(
+            let mm_sim = sim_engine::run_meso_simulation_with_transit_and_cache(
                 &world,
                 &demand,
                 if transit_net.lines.is_empty() {
@@ -570,6 +582,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Some(&transit_net)
                 },
                 &sim_cfg,
+                Some(&router_cache),
                 None,
                 None,
             )?;

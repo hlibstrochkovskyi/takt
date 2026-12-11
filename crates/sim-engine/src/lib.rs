@@ -21,8 +21,9 @@ pub use error::SimError;
 pub use fast::{FastEvalContext, FastEvalMetrics};
 pub use isochrone::{compute_isochrone, IsochroneHex, IsochroneMode, IsochroneResult};
 pub use meso::{
-    run_meso_simulation, run_meso_simulation_with_transit, DirectTrajectory, SimOutput,
-    SimProgress, SimProgressSink,
+    run_meso_simulation, run_meso_simulation_with_transit,
+    run_meso_simulation_with_transit_and_cache, DirectTrajectory, SimOutput, SimProgress,
+    SimProgressSink, SimRouterCache,
 };
 pub use raptor::{
     RaptorNetwork, RaptorObjective, RaptorResult, RaptorRoute, TransitJourney, TransitLeg,
@@ -509,5 +510,124 @@ mod tests {
         );
         assert_eq!(r1.edge_congestion_x1000, r2.edge_congestion_x1000);
         assert!((r1.metrics.avg_travel_time_min - r2.metrics.avg_travel_time_min).abs() < 1e-6);
+    }
+
+    #[test]
+    fn walk_alt_matches_exact_dijkstra() {
+        let city = build_grid_city(14, 150.0);
+        let g = &city.graph;
+        let walk_speed = 1.35f32;
+        let max_walk_m = 1_200.0f32;
+        let router = WalkRouter::build(g, walk_speed, max_walk_m);
+        let mut scratch = SearchScratch::new(g.num_nodes());
+
+        let n = g.num_nodes();
+        let mut checked = 0usize;
+        for s in (0..n).step_by(7) {
+            let targets: Vec<NodeId> = (0..n).step_by(5).map(|t| NodeId::new(t as u32)).collect();
+            let want = vec![false; targets.len()];
+            let mut ref_times = Vec::new();
+            let mut ref_paths = Vec::new();
+            router.batch_origin_times_and_sampled_paths(
+                g,
+                NodeId::new(s as u32),
+                &targets,
+                &want,
+                &mut scratch,
+                &mut ref_times,
+                &mut ref_paths,
+            );
+            for (idx, &tn) in targets.iter().enumerate() {
+                let alt_t = router.route_time_alt(g, NodeId::new(s as u32), tn, &mut scratch);
+                let alt_p = router.route_path_alt(g, NodeId::new(s as u32), tn, &mut scratch);
+                match (ref_times[idx], alt_t) {
+                    (Some(rt), Some(at)) => {
+                        assert!(
+                            (rt - at).abs() < 1e-2 * rt.max(1.0),
+                            "walk ALT mismatch ({s} -> {}): ref={rt} alt={at}",
+                            tn.0
+                        );
+                        let (pt, edges) = alt_p.expect("route_path_alt must succeed");
+                        assert!((pt - rt).abs() < 1e-2 * rt.max(1.0));
+                        let mut cur = NodeId::new(s as u32);
+                        for (e, _) in &edges {
+                            assert_eq!(g.edge_sources[e.as_usize()], cur);
+                            cur = g.edge_targets[e.as_usize()];
+                        }
+                        assert_eq!(cur, tn);
+                    }
+                    (None, None) => {
+                        assert!(alt_p.is_none());
+                    }
+                    (r, a) => panic!("walk reachability mismatch ({s} -> {}): ref={r:?} alt={a:?}", tn.0),
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 200);
+    }
+
+    #[test]
+    fn walk_ch_matches_exact_dijkstra() {
+        let city = build_grid_city(14, 150.0);
+        let g = &city.graph;
+        let walk_speed = 1.35f32;
+        let max_walk_m = 1_200.0f32;
+        let max_walk_t = (max_walk_m / walk_speed) * 1.4;
+        let walk_edge_s: Vec<f32> = (0..g.num_edges())
+            .map(|e| routing::walk_edge_time_s(g, e, walk_speed))
+            .collect();
+        let router = WalkRouter::build(g, walk_speed, max_walk_m);
+        let ch = routing::WalkCh::build(g, &walk_edge_s, max_walk_t);
+        let mut d_scratch = SearchScratch::new(g.num_nodes());
+        let mut ch_scratch = routing::WalkChScratch::new(g.num_nodes());
+
+        let n = g.num_nodes();
+        let mut checked = 0usize;
+        for s in (0..n).step_by(7) {
+            let targets: Vec<NodeId> = (0..n).step_by(5).map(|t| NodeId::new(t as u32)).collect();
+            let pairs: Vec<(u32, u32)> = targets.iter().map(|t| (s as u32, t.0)).collect();
+            let want = vec![false; targets.len()];
+            let mut ref_times = Vec::new();
+            let mut ref_paths = Vec::new();
+            router.batch_origin_times_and_sampled_paths(
+                g,
+                NodeId::new(s as u32),
+                &targets,
+                &want,
+                &mut d_scratch,
+                &mut ref_times,
+                &mut ref_paths,
+            );
+            let mut ch_times = vec![None; targets.len()];
+            ch.query_dist_batch_pair_slice(NodeId::new(s as u32), &pairs, &mut ch_scratch, &mut ch_times);
+            for (idx, &tn) in targets.iter().enumerate() {
+                match (ref_times[idx], ch_times[idx]) {
+                    (Some(rt), Some(ct)) => {
+                        assert!(
+                            (rt - ct).abs() < 1e-2 * rt.max(1.0),
+                            "walk CH mismatch ({s} -> {}): ref={rt} ch={ct}",
+                            tn.0
+                        );
+                        let (pt, edges) = ch
+                            .query_path(NodeId::new(s as u32), tn, &mut ch_scratch)
+                            .expect("WalkCh::query_path must succeed");
+                        assert!((pt - rt).abs() < 1e-2 * rt.max(1.0));
+                        let mut cur = NodeId::new(s as u32);
+                        for e in &edges {
+                            assert_eq!(g.edge_sources[e.as_usize()], cur);
+                            cur = g.edge_targets[e.as_usize()];
+                        }
+                        assert_eq!(cur, tn);
+                    }
+                    (None, None) => {
+                        assert!(ch.query_path(NodeId::new(s as u32), tn, &mut ch_scratch).is_none());
+                    }
+                    (r, c) => panic!("walk CH reachability mismatch ({s} -> {}): ref={r:?} ch={c:?}", tn.0),
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 200);
     }
 }

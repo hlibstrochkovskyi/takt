@@ -8,8 +8,8 @@ use econ_model::{evaluate_economics, BudgetMode, EconConfig, EconomicsSummary};
 use serde::{Deserialize, Serialize};
 use sim_engine::{
     compute_isochrone, encode_edge_loads_binary, encode_trajectories_binary,
-    run_meso_simulation_with_transit, FastEvalMetrics, IsochroneMode, IsochroneResult, SimConfig,
-    SimMetrics, SimProgress,
+    run_meso_simulation_with_transit_and_cache, FastEvalMetrics, IsochroneMode, IsochroneResult,
+    SimConfig, SimMetrics, SimProgress, SimRouterCache,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -335,9 +335,18 @@ pub async fn run_simulation(
 
     let world_bg = Arc::clone(&world);
     let transit_snap = state.current_transit();
+    let existing_router_cache = state
+        .active_router_cache
+        .read()
+        .ok()
+        .and_then(|g| {
+            g.as_ref()
+                .filter(|(rev, _)| *rev == city_rev)
+                .map(|(_, c)| Arc::clone(c))
+        });
     let run_id_init = Arc::clone(&state.active_sim_run_id);
     let city_rev_init = Arc::clone(&state.city_revision);
-    let (demand, sim) = tokio::task::spawn_blocking(move || {
+    let (demand, sim, used_router_cache) = tokio::task::spawn_blocking(move || {
         if run_id_init.load(std::sync::atomic::Ordering::Relaxed) == run_id
             && city_rev_init.load(std::sync::atomic::Ordering::Relaxed) == city_rev
         {
@@ -370,21 +379,30 @@ pub async fn run_simulation(
         if let Some(fare) = req.transit_fare_usd {
             s_cfg.transit_fare_usd = fare.max(0.0);
         }
+        let router_cache = match existing_router_cache {
+            Some(c) if c.matches(&world_bg, &s_cfg) => c,
+            _ => Arc::new(SimRouterCache::build(
+                &world_bg,
+                s_cfg.walk_speed_mps,
+                s_cfg.max_walk_dist_m,
+            )),
+        };
         let transit_opt = if transit_snap.lines.is_empty() {
             None
         } else {
             Some(&transit_snap)
         };
-        let sim = run_meso_simulation_with_transit(
+        let sim = run_meso_simulation_with_transit_and_cache(
             &world_bg,
             &demand,
             transit_opt,
             &s_cfg,
+            Some(&router_cache),
             Some(&cancel),
             Some(progress),
         )
         .map_err(|e| e.to_string())?;
-        Ok::<_, String>((demand, sim))
+        Ok::<_, String>((demand, sim, router_cache))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -399,6 +417,9 @@ pub async fn run_simulation(
             "Simulation result discarded because the city or transit network changed during the run."
                 .into(),
         );
+    }
+    if let Ok(mut g) = state.active_router_cache.write() {
+        *g = Some((city_rev, used_router_cache));
     }
 
     let mut timings = demand.timings.clone();

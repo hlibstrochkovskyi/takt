@@ -1131,14 +1131,14 @@ export function HudOverlay() {
         {/* Right Panel: Tabbed Analytics / Optimize Studio (no 3-column pileup!) */}
         {rightPanelOpen ? (
           <div
-            className={`pointer-events-auto flex max-h-full flex-col gap-2.5 overflow-y-auto rounded-xl border bg-zinc-950/88 p-3 backdrop-blur-md shadow-xl transition-all ${
+            className={`pointer-events-auto flex max-h-full flex-col overflow-hidden rounded-xl border bg-zinc-950/88 backdrop-blur-md shadow-xl transition-all ${
               activeCity && optimizerOpen
                 ? "w-96 border-violet-500/45"
                 : "w-76 border-zinc-800/90"
             }`}
           >
             {activeCity && (
-              <div className="sticky top-0 z-10 -mx-3 -mt-3 mb-0.5 grid grid-cols-2 gap-1 border-b border-zinc-800/80 bg-zinc-950/95 p-2 text-[11px] backdrop-blur-md">
+              <div className="shrink-0 grid grid-cols-2 gap-1 border-b border-zinc-800/80 bg-zinc-950/95 p-2 text-[11px]">
                 <button
                   onClick={() => setOptimizerOpen(false)}
                   className={`flex items-center justify-center gap-1 rounded-md py-1 font-medium transition-colors ${
@@ -1164,6 +1164,7 @@ export function HudOverlay() {
               </div>
             )}
 
+            <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto p-3">
             {activeCity && optimizerOpen ? (
               <OptimizerDock embedded />
             ) : (
@@ -1562,6 +1563,7 @@ export function HudOverlay() {
           )}
               </>
             )}
+            </div>
           </div>
         ) : null}
       </div>

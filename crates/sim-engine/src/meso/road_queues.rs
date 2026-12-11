@@ -16,6 +16,10 @@ const NUM_QUANTA: u32 = SECONDS_PER_DAY / TICK_DT;
 /// all timestamps remain exact continuous `f32` seconds with sharp congestion fidelity!
 const PAR_DT: u32 = 8;
 const PAR_QUANTA: u32 = SECONDS_PER_DAY / PAR_DT;
+/// Coarse multi-grid warm-up quantum (`16s` -> 5,400 quanta/day, 2x fewer SpinBarriers!).
+/// At `agent_scale >= 4`, `flow_cap_vps` is 4x lower so `quantum_cap` at 16s is STILL finer
+/// per-quantum than `scale = 1` at `8s`! Final `is_last` iteration ALWAYS runs exact `PAR_DT = 8s`.
+const PAR_DT_COARSE: u32 = 16;
 /// 256-slot L1-cache-resident ring timing wheel.
 const WHEEL_SIZE: usize = 256;
 const WHEEL_MASK: usize = WHEEL_SIZE - 1;
@@ -140,7 +144,10 @@ struct EdgeQ {
     eff_stuck_s: u32,
     blk_head: u32,
     in_wake_deferred: u8,
-    _pad: [u8; 7],
+    b_dirty_ttl: u8,
+    /// Index into `part.reg_boundary_targets[r]`, or `u16::MAX` if purely internal (free inside 64B line!).
+    b_slot_idx: u16,
+    _pad: [u8; 4],
 }
 
 impl Default for EdgeQ {
@@ -161,7 +168,9 @@ impl Default for EdgeQ {
             eff_stuck_s: 30,
             blk_head: NONE,
             in_wake_deferred: 0,
-            _pad: [0; 7],
+            b_dirty_ttl: 0,
+            b_slot_idx: u16::MAX,
+            _pad: [0; 4],
         }
     }
 }
@@ -343,12 +352,15 @@ struct RegionDepCar {
 struct RegionState {
     reg_id: u8,
     edges: Vec<EdgeQ>,
+    base_edges: Vec<EdgeQ>,
+    base_sig: (u16, u32, u64),
     wheel: Vec<Vec<u32>>,
     due_edges: Vec<u32>,
     blk_target: Vec<u32>,
     blk_prev: Vec<u32>,
     blk_next: Vec<u32>,
     wake_deferred: Vec<u32>,
+    b_dirty_list: Vec<u32>,
     vehs: Vec<VehState>,
     free_slots: Vec<u32>,
     dep_offsets: Vec<u32>,
@@ -373,12 +385,15 @@ impl RegionState {
         Self {
             reg_id,
             edges: vec![EdgeQ::default(); reg_num_edges],
+            base_edges: Vec::new(),
+            base_sig: (0, u32::MAX, u64::MAX),
             wheel: vec![Vec::new(); WHEEL_SIZE],
             due_edges: Vec::with_capacity(512),
             blk_target: vec![NONE; reg_num_edges],
             blk_prev: vec![NONE; reg_num_edges],
             blk_next: vec![NONE; reg_num_edges],
             wake_deferred: Vec::with_capacity(256),
+            b_dirty_list: Vec::with_capacity(128),
             vehs: Vec::with_capacity(4096),
             free_slots: Vec::with_capacity(1024),
             dep_offsets: vec![0u32; PAR_QUANTA as usize + 1],
@@ -409,6 +424,7 @@ impl RegionState {
         }
         self.due_edges.clear();
         self.wake_deferred.clear();
+        self.b_dirty_list.clear();
         self.vehs.clear();
         self.free_slots.clear();
         self.dep_offsets.fill(0);
@@ -442,6 +458,17 @@ impl RegionState {
             let slot = self.vehs.len() as u32;
             self.vehs.push(v);
             slot
+        }
+    }
+
+    #[inline]
+    fn mark_b_dirty(&mut self, le: usize) {
+        let e = &mut self.edges[le];
+        if e.b_slot_idx != u16::MAX {
+            if e.b_dirty_ttl == 0 {
+                self.b_dirty_list.push(le as u32);
+            }
+            e.b_dirty_ttl = 2;
         }
     }
 }
@@ -664,8 +691,7 @@ fn ci_clean(si: u32) -> u32 {
 }
 
 #[inline]
-fn record_obs_fast(
-    record_96_bins: bool,
+fn record_obs_const<const RECORD_96: bool>(
     num_edges: usize,
     e: usize,
     enter_s: f32,
@@ -675,7 +701,7 @@ fn record_obs_fast(
     bin_accum: &mut [BinAccum],
     period_accum: &mut [BinAccum],
 ) {
-    if record_96_bins {
+    if RECORD_96 {
         let bin = ((enter_s * (1.0 / (BIN_SECONDS as f32))) as usize).min(NUM_TIME_BINS - 1);
         let acc = &mut bin_accum[bin * num_edges + e];
         acc.tt_sum += tt;
@@ -689,6 +715,43 @@ fn record_obs_fast(
         let acc = &mut period_accum[p * num_edges + e];
         acc.tt_sum += tt;
         acc.count += 1;
+    }
+}
+
+#[inline]
+fn record_obs_fast(
+    record_96_bins: bool,
+    num_edges: usize,
+    e: usize,
+    enter_s: f32,
+    tt: f32,
+    cur_p: usize,
+    cur_p_start_f: f32,
+    bin_accum: &mut [BinAccum],
+    period_accum: &mut [BinAccum],
+) {
+    if record_96_bins {
+        record_obs_const::<true>(
+            num_edges,
+            e,
+            enter_s,
+            tt,
+            cur_p,
+            cur_p_start_f,
+            bin_accum,
+            period_accum,
+        );
+    } else {
+        record_obs_const::<false>(
+            num_edges,
+            e,
+            enter_s,
+            tt,
+            cur_p,
+            cur_p_start_f,
+            bin_accum,
+            period_accum,
+        );
     }
 }
 
@@ -782,7 +845,10 @@ fn run_spatial_fifo_queues_parallel(
     let num_edges = graph.num_edges();
     let num_cars = batch.trip_indices.len();
     let scale = (agent_scale.max(1)) as f32;
-    let dt_f = PAR_DT as f32;
+    let use_coarse_dt = false;
+    let par_dt = PAR_DT;
+    let par_quanta = PAR_QUANTA;
+    let dt_f = par_dt as f32;
 
     // Build/reuse spatial partition ONCE per city!
     let need_rebuild = ws
@@ -840,51 +906,92 @@ fn run_spatial_fifo_queues_parallel(
         }
     }
 
+    // Compute a fast deterministic signature for base EdgeQ caching across equilibrium iterations.
+    let dedicated_hash: u64 = match dedicated_lane_mask {
+        None => 0,
+        Some(mask) => {
+            let mut h = 0xcbf29ce484222325u64;
+            for (i, &b) in mask.iter().enumerate() {
+                if b {
+                    h ^= (i as u64).wrapping_mul(0x9e3779b97f4a7c15);
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+            }
+            h | 1
+        }
+    };
+    let cur_sig = (agent_scale.max(1), stuck_time_s, dedicated_hash);
+
     // Reset & initialize per-region 64B EdgeQ descriptors + boundary snapshots ONCE in parallel!
+    // Reuses cached `reg.base_edges` via fast memcpy whenever `(scale, stuck_time_s, dedicated_mask)` matches.
     regions.par_iter_mut().for_each(|reg| {
         reg.reset(record_96_bins);
         let r = reg.reg_id as usize;
         let globals = &part.reg_global_edges[r];
-        for (le, &ge_u32) in globals.iter().enumerate() {
-            let e = ge_u32 as usize;
-            let raw_lanes = graph.edge_lanes[e].max(1);
-            let has_dedicated = dedicated_lane_mask
-                .and_then(|m| m.get(e))
-                .copied()
-                .unwrap_or(false);
-            let eff_lanes = if has_dedicated && raw_lanes >= 2 {
-                raw_lanes - 1
-            } else {
-                raw_lanes
-            };
-            let lane_ratio = (eff_lanes as f32) / (raw_lanes as f32);
-            let eff_len_m = graph.edge_length_m[e].max(16.0);
-            let cap_veh = ((eff_len_m * (eff_lanes as f32)) / (7.5 * scale)).ceil();
-            let storage_cap = (cap_veh as u32).max(1);
-            let vps = ((graph.edge_outflow_capacity_vps(EdgeId::new(e as u32)) * lane_ratio)
-                / scale)
-                .max(1e-4);
-            let ff = free_flow_s[e].max(0.25);
-            let eff_stuck_s = stuck_time_s.max(((2.0 / vps).ceil() as u32).min(180));
+        if reg.base_sig == cur_sig && reg.base_edges.len() == globals.len() {
+            reg.edges.copy_from_slice(&reg.base_edges);
+        } else {
+            let eff_scale = agent_scale.max(1);
+            for (le, &ge_u32) in globals.iter().enumerate() {
+                let e = ge_u32 as usize;
+                let raw_lanes = graph.edge_lanes[e].max(1);
+                let has_dedicated = dedicated_lane_mask
+                    .and_then(|m| m.get(e))
+                    .copied()
+                    .unwrap_or(false);
+                let eff_lanes = if has_dedicated && raw_lanes >= 2 {
+                    raw_lanes - 1
+                } else {
+                    raw_lanes
+                };
+                let lane_ratio = (eff_lanes as f32) / (raw_lanes as f32);
+                let eff_len_m = graph.edge_length_m[e].max(16.0);
+                let cap_f = (eff_len_m * (eff_lanes as f32)) / (7.5 * scale);
+                let storage_cap = if eff_scale == 1 {
+                    (cap_f.ceil() as u32).max(1)
+                } else {
+                    // Unbiased deterministic spatial rounding so coarse multi-grid storage matches exact 1:1 capacity!
+                    let fl = cap_f.floor();
+                    let frac = cap_f - fl;
+                    let dither =
+                        (((e.wrapping_mul(2654435761)) >> 16) & 0xFFFF) as f32 * (1.0 / 65536.0);
+                    ((fl as u32) + u32::from(dither < frac)).max(1)
+                };
+                let vps = ((graph.edge_outflow_capacity_vps(EdgeId::new(e as u32)) * lane_ratio)
+                    / scale)
+                    .max(1e-4);
+                let ff = free_flow_s[e].max(0.25);
+                let eff_stuck_s = stuck_time_s.max(((2.0 / vps).ceil() as u32).min(180));
 
-            reg.edges[le] = EdgeQ {
-                head: NONE,
-                tail: NONE,
-                len: 0,
-                storage_cap,
-                def_head: NONE,
-                def_tail: NONE,
-                flow_budget: 1.0,
-                flow_cap_vps: vps,
-                last_credited_q: NONE,
-                scheduled_q: NONE,
-                ff_s: ff,
-                len_m: graph.edge_length_m[e],
-                eff_stuck_s,
-                blk_head: NONE,
-                in_wake_deferred: 0,
-                _pad: [0; 7],
-            };
+                reg.edges[le] = EdgeQ {
+                    head: NONE,
+                    tail: NONE,
+                    len: 0,
+                    storage_cap,
+                    def_head: NONE,
+                    def_tail: NONE,
+                    flow_budget: 1.0,
+                    flow_cap_vps: vps,
+                    last_credited_q: NONE,
+                    scheduled_q: NONE,
+                    ff_s: ff,
+                    len_m: graph.edge_length_m[e],
+                    eff_stuck_s,
+                    blk_head: NONE,
+                    in_wake_deferred: 0,
+                    b_dirty_ttl: 0,
+                    b_slot_idx: u16::MAX,
+                    _pad: [0; 4],
+                };
+            }
+            for (b_idx, &(le, _)) in part.reg_boundary_targets[r].iter().enumerate() {
+                if b_idx < u16::MAX as usize {
+                    reg.edges[le as usize].b_slot_idx = b_idx as u16;
+                }
+            }
+            reg.base_edges.clear();
+            reg.base_edges.extend_from_slice(&reg.edges);
+            reg.base_sig = cur_sig;
         }
         // Populate both double-buffered boundary capacity snapshots + eff_stuck_s for our boundary targets
         for &(le, b_slot) in &part.reg_boundary_targets[r] {
@@ -925,17 +1032,17 @@ fn run_spatial_fifo_queues_parallel(
             continue;
         }
         let r = (packed_paths[p0 as usize] >> 24) as usize;
-        let q = (batch.departure_s[ci].min(SECONDS_PER_DAY - 1) / PAR_DT) as usize;
+        let q = (batch.departure_s[ci].min(SECONDS_PER_DAY - 1) / par_dt) as usize;
         regions[r].dep_offsets[q + 1] += 1;
     }
 
     for reg in regions.iter_mut() {
         let off = &mut reg.dep_offsets;
-        for q in 1..off.len() {
+        for q in 1..=(par_quanta as usize) {
             off[q] += off[q - 1];
         }
-        let total = *off.last().unwrap_or(&0) as usize;
-        reg.dep_writes.copy_from_slice(&off[..PAR_QUANTA as usize]);
+        let total = off[par_quanta as usize] as usize;
+        reg.dep_writes[..par_quanta as usize].copy_from_slice(&off[..par_quanta as usize]);
         reg.dep_cars.resize(
             total,
             RegionDepCar {
@@ -958,7 +1065,7 @@ fn run_spatial_fifo_queues_parallel(
         let packed = packed_paths[p0 as usize];
         let r = (packed >> 24) as usize;
         let dep_u = batch.departure_s[ci].min(SECONDS_PER_DAY - 1);
-        let q = (dep_u / PAR_DT) as usize;
+        let q = (dep_u / par_dt) as usize;
         let reg = &mut regions[r];
         let pos = reg.dep_writes[q] as usize;
         reg.dep_writes[q] += 1;
@@ -982,10 +1089,12 @@ fn run_spatial_fifo_queues_parallel(
         .iter()
         .copied()
         .min()
-        .map(|d| d.min(SECONDS_PER_DAY - 1) / PAR_DT)
+        .map(|d| d.min(SECONDS_PER_DAY - 1) / par_dt)
         .unwrap_or(0);
 
     // Spawn 6 dedicated OS threads ONCE for the entire 24-hour loop with DOUBLE-BUFFERED 1-BARRIER sync!
+    // Monomorphized on `(RECORD_96, CAPTURE_VIS, DT)` so warm-up iterations compile with ZERO 96-bin or
+    // visual-event branches and power-of-two shift quanta inside the inner loop!
     std::thread::scope(|scope| {
         for reg in regions.iter_mut() {
             let reg_id = reg.reg_id as usize;
@@ -996,771 +1105,82 @@ fn run_spatial_fifo_queues_parallel(
             let mailboxes_ref = mailboxes;
             let mail_mask_ref = mail_mask;
 
-            scope.spawn(move || {
-                let my_reg = reg.reg_id;
-                let reg_m = reg.edges.len();
-
-                for q in first_dep_q..PAR_QUANTA {
-                    let cur_buf = (q as usize) & 1;
-                    let prev_buf = cur_buf ^ 1;
-                    let t_start_f = (q * PAR_DT) as f32;
-                    let t_end_f = ((q + 1) * PAR_DT) as f32;
-                    let cur_p = routing_period(q * PAR_DT);
-                    let cur_p_start_f = PERIOD_STARTS_F[cur_p];
-                    let slot = (q as usize) & WHEEL_MASK;
-
-                    // -------- STEP 1A: Deliver inbound handoffs from quantum `q - 1` (`prev_buf`) --------
-                    let mut mask = mail_mask_ref[prev_buf][reg_id].swap(0, Ordering::Relaxed);
-                    while mask != 0 {
-                        let src = mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
-                        let mut mb = mailboxes_ref[prev_buf][src * NUM_REGIONS + reg_id]
-                            .lock()
-                            .unwrap();
-                        for ho in mb.drain(..) {
-                            let le = ho.dst_local_e as usize;
-                            let was_empty = reg.edges[le].len == 0;
-                            let exit_s = ho.cur_time_s + reg.edges[le].ff_s;
-                            let si = reg.alloc_veh(VehState {
-                                next: NONE,
-                                orig_ci: ho.orig_ci,
-                                path_idx: ho.path_idx,
-                                path_end: ho.path_end,
-                                enter_s: ho.cur_time_s,
-                                exit_s,
-                                blocked_s: -1.0,
-                                visual_slot: ho.visual_slot,
-                            });
-                            reg.active_vehs += 1;
-                            push_queue_veh(&mut reg.edges[le], si, &mut reg.vehs);
-                            if was_empty {
-                                let wq = ((exit_s as u32) / PAR_DT).max(q);
-                                schedule_edge_q(
-                                    le,
-                                    wq,
-                                    q,
-                                    PAR_QUANTA,
-                                    &mut reg.edges,
-                                    &mut reg.wheel,
-                                );
-                            }
-                        }
-                    }
-
-                    // -------- STEP 1B: Wake deferred origin departures + admit new departures --------
-                    if !reg.wake_deferred.is_empty() {
-                        let wake_len = reg.wake_deferred.len();
-                        for wi in 0..wake_len {
-                            let le = reg.wake_deferred[wi] as usize;
-                            reg.edges[le].in_wake_deferred = 0;
-                            let was_empty = reg.edges[le].len == 0;
-                            let mut admitted = false;
-                            let mut first_exit_s = f32::INFINITY;
-                            while reg.edges[le].len < reg.edges[le].storage_cap
-                                && reg.edges[le].def_head != NONE
-                            {
-                                let si = pop_deferred_veh(&mut reg.edges[le], &mut reg.vehs);
-                                reg.deferred_total -= 1;
-                                let s = si as usize;
-                                let enter_s = t_start_f.max(reg.vehs[s].enter_s);
-                                let exit_s = enter_s + reg.edges[le].ff_s;
-                                if !admitted {
-                                    first_exit_s = exit_s;
-                                }
-                                reg.vehs[s].enter_s = enter_s;
-                                reg.vehs[s].exit_s = exit_s;
-                                reg.vehs[s].blocked_s = -1.0;
-                                push_queue_veh(&mut reg.edges[le], si, &mut reg.vehs);
-                                admitted = true;
-                            }
-                            if was_empty && admitted {
-                                let wq = ((first_exit_s as u32) / PAR_DT).max(q);
-                                schedule_edge_q(le, wq, q, PAR_QUANTA, &mut reg.edges, &mut reg.wheel);
-                            }
-                        }
-                        reg.wake_deferred.clear();
-                    }
-
-                    let d0 = reg.dep_offsets[q as usize] as usize;
-                    let d1 = reg.dep_offsets[q as usize + 1] as usize;
-                    for di in d0..d1 {
-                        let dc = reg.dep_cars[di];
-                        let le = dc.first_local_e as usize;
-                        let has_room = reg.edges[le].def_head == NONE
-                            && reg.edges[le].len < reg.edges[le].storage_cap;
-                        let exit_s = dc.dep_s + reg.edges[le].ff_s;
-                        let si = reg.alloc_veh(VehState {
-                            next: NONE,
-                            orig_ci: dc.orig_ci,
-                            path_idx: dc.path_idx,
-                            path_end: dc.path_end,
-                            enter_s: dc.dep_s,
-                            exit_s,
-                            blocked_s: -1.0,
-                            visual_slot: dc.visual_slot,
-                        });
-                        reg.active_vehs += 1;
-                        if has_room {
-                            let was_empty = reg.edges[le].len == 0;
-                            push_queue_veh(&mut reg.edges[le], si, &mut reg.vehs);
-                            if was_empty {
-                                let wq = ((exit_s as u32) / PAR_DT).max(q);
-                                schedule_edge_q(le, wq, q, PAR_QUANTA, &mut reg.edges, &mut reg.wheel);
-                            }
-                        } else {
-                            push_deferred_veh(&mut reg.edges[le], si, &mut reg.vehs);
-                            reg.deferred_total += 1;
-                        }
-                    }
-
-                    // -------- STEP 2: Process timing wheel for quantum `q` --------
-                    if !reg.wheel[slot].is_empty() {
-                        reg.due_edges.clear();
-                        for le_raw in reg.wheel[slot].drain(..) {
-                            let le = le_raw as usize;
-                            if reg.edges[le].scheduled_q == q {
-                                reg.edges[le].scheduled_q = NONE;
-                                if reg.edges[le].len > 0 {
-                                    reg.due_edges.push(le_raw);
-                                }
-                            }
-                        }
-                        let due_len = reg.due_edges.len();
-                        if due_len > 0 {
-                            let rot = (q as usize) % due_len;
-                            for half in 0..2 {
-                                let (s_idx, e_idx) = if half == 0 {
-                                    (rot, due_len)
-                                } else {
-                                    (0, rot)
-                                };
-
-                                for di in s_idx..e_idx {
-                                    let le = reg.due_edges[di] as usize;
-                                    if reg.edges[le].len == 0 {
-                                        continue;
-                                    }
-                                    let global_e = reg_globals[le];
-
-                                    let cap = reg.edges[le].flow_cap_vps;
-                                    let quantum_cap = cap * dt_f;
-                                    catch_up_credit_dt(&mut reg.edges[le], q, PAR_DT);
-                                    reg.edges[le].last_credited_q = q;
-
-                                    let head_si = reg.edges[le].head as usize;
-                                    let head_exit_s = reg.vehs[head_si].exit_s;
-                                    if t_end_f < head_exit_s {
-                                        reg.edges[le].flow_budget =
-                                            (reg.edges[le].flow_budget + quantum_cap).min(1.0);
-                                        let wq = ((head_exit_s as u32) / PAR_DT).max(q + 1);
-                                        schedule_edge_q(
-                                            le,
-                                            wq,
-                                            q,
-                                            PAR_QUANTA,
-                                            &mut reg.edges,
-                                            &mut reg.wheel,
-                                        );
-                                        continue;
-                                    }
-
-                                    reg.edges[le].flow_budget =
-                                        (reg.edges[le].flow_budget + quantum_cap)
-                                            .min(1.0 + quantum_cap);
-                                    let inv_cap = 1.0 / cap;
-                                    let mut stuck_released_this_q = false;
-                                    let mut popped_count = 0u32;
-                                    let mut boundary_sent = 0u32;
-                                    let mut blocked_local: Option<(usize, f32)> = None;
-                                    let mut blocked_remote = false;
-
-                                    while reg.edges[le].flow_budget >= 1.0
-                                        && reg.edges[le].head != NONE
-                                    {
-                                        let si_u32 = reg.edges[le].head;
-                                        let si = si_u32 as usize;
-                                        let v = reg.vehs[si];
-                                        if t_end_f < v.exit_s {
-                                            reg.edges[le].flow_budget =
-                                                reg.edges[le].flow_budget.min(1.0);
-                                            break;
-                                        }
-
-                                        let discharge_s =
-                                            (t_start_f + (popped_count as f32) * inv_cap)
-                                                .max(v.exit_s)
-                                                .min(t_end_f);
-
-                                        let mut cur_idx = v.path_idx;
-                                        let path_end = v.path_end;
-                                        let next_idx = cur_idx + 1;
-
-                                        if next_idx >= path_end {
-                                            let _ = pop_queue_veh(&mut reg.edges[le], &mut reg.vehs);
-                                            reg.free_slots.push(si_u32);
-                                            reg.active_vehs -= 1;
-                                            popped_count += 1;
-                                            reg.edges[le].flow_budget -= 1.0;
-
-                                            let tt =
-                                                (discharge_s - v.enter_s).max(reg.edges[le].ff_s);
-                                            record_obs_fast(
-                                                record_96_bins,
-                                                reg_m,
-                                                le,
-                                                v.enter_s,
-                                                tt,
-                                                cur_p,
-                                                cur_p_start_f,
-                                                &mut reg.bin_accum,
-                                                &mut reg.period_accum,
-                                            );
-                                            reg.total_vkt_m += reg.edges[le].len_m as f64;
-                                            if capture_visual && v.visual_slot != NONE {
-                                                reg.visual_events.push((
-                                                    v.visual_slot,
-                                                    EdgeId::new(global_e),
-                                                    v.enter_s,
-                                                    discharge_s,
-                                                ));
-                                            }
-                                            let arr_u = discharge_s
-                                                .round()
-                                                .min((SECONDS_PER_DAY - 1) as f32)
-                                                as u32;
-                                            reg.completed_arrivals.push((v.orig_ci, arr_u));
-                                            reg.completed_count += 1;
-                                        } else {
-                                            let next_packed = packed_paths[next_idx as usize];
-                                            let next_reg = (next_packed >> 24) as u8;
-                                            let next_le = (next_packed & 0x00FF_FFFF) as usize;
-
-                                            if next_reg == my_reg {
-                                                let has_space = reg.edges[next_le].len
-                                                    < reg.edges[next_le].storage_cap;
-                                                let mut blocked_since_s = v.blocked_s;
-                                                let is_stuck = if has_space {
-                                                    false
-                                                } else {
-                                                    if blocked_since_s < 0.0 {
-                                                        blocked_since_s = discharge_s;
-                                                        reg.vehs[si].blocked_s = discharge_s;
-                                                    }
-                                                    !stuck_released_this_q
-                                                        && (t_end_f - blocked_since_s)
-                                                            >= (reg.edges[next_le].eff_stuck_s
-                                                                as f32)
-                                                };
-
-                                                if has_space || is_stuck {
-                                                    let _ = pop_queue_veh(
-                                                        &mut reg.edges[le],
-                                                        &mut reg.vehs,
-                                                    );
-                                                    popped_count += 1;
-                                                    reg.edges[le].flow_budget -= 1.0;
-                                                    if is_stuck {
-                                                        reg.gridlock_releases += 1;
-                                                        stuck_released_this_q = true;
-                                                    }
-
-                                                    let mut cur_time_s = discharge_s;
-                                                    let tt = (cur_time_s - v.enter_s)
-                                                        .max(reg.edges[le].ff_s);
-                                                    record_obs_fast(
-                                                        record_96_bins,
-                                                        reg_m,
-                                                        le,
-                                                        v.enter_s,
-                                                        tt,
-                                                        cur_p,
-                                                        cur_p_start_f,
-                                                        &mut reg.bin_accum,
-                                                        &mut reg.period_accum,
-                                                    );
-                                                    reg.total_vkt_m += reg.edges[le].len_m as f64;
-                                                    if capture_visual && v.visual_slot != NONE {
-                                                        reg.visual_events.push((
-                                                            v.visual_slot,
-                                                            EdgeId::new(global_e),
-                                                            v.enter_s,
-                                                            cur_time_s,
-                                                        ));
-                                                    }
-
-                                                    cur_idx = next_idx;
-                                                    let mut hops = 0u8;
-                                                    let mut finished = false;
-                                                    let mut handed_off = false;
-                                                    while hops < 24 {
-                                                        let ne_packed =
-                                                            packed_paths[cur_idx as usize];
-                                                        let ne_r = (ne_packed >> 24) as u8;
-                                                        let ne_le =
-                                                            (ne_packed & 0x00FF_FFFF) as usize;
-                                                        if ne_r != my_reg {
-                                                            reg.free_slots.push(si_u32);
-                                                            reg.active_vehs -= 1;
-                                                            reg.outbound[ne_r as usize].push(
-                                                                HandoffCar {
-                                                                    dst_local_e: ne_le as u32,
-                                                                    orig_ci: v.orig_ci,
-                                                                    path_idx: cur_idx,
-                                                                    path_end,
-                                                                    cur_time_s,
-                                                                    visual_slot: v.visual_slot,
-                                                                },
-                                                            );
-                                                            handed_off = true;
-                                                            break;
-                                                        }
-                                                        let ne_exit_s =
-                                                            cur_time_s + reg.edges[ne_le].ff_s;
-                                                        if reg.edges[ne_le].len == 0
-                                                            && ne_exit_s <= t_end_f
-                                                            && ne_le != le
-                                                            && reg.edges[ne_le].def_head == NONE
-                                                        {
-                                                            if reg.edges[ne_le].last_credited_q != q
-                                                            {
-                                                                catch_up_credit_dt(
-                                                                    &mut reg.edges[ne_le],
-                                                                    q,
-                                                                    PAR_DT,
-                                                                );
-                                                                let ne_qcap =
-                                                                    reg.edges[ne_le].flow_cap_vps
-                                                                        * dt_f;
-                                                                reg.edges[ne_le].flow_budget =
-                                                                    (reg.edges[ne_le].flow_budget
-                                                                        + ne_qcap)
-                                                                        .min(1.0 + ne_qcap);
-                                                                reg.edges[ne_le].last_credited_q =
-                                                                    q;
-                                                            }
-                                                            if reg.edges[ne_le].flow_budget >= 1.0 {
-                                                                let next_hop_idx = cur_idx + 1;
-                                                                let can_continue =
-                                                                    if next_hop_idx >= path_end {
-                                                                        true
-                                                                    } else {
-                                                                        let n2_p = packed_paths
-                                                                            [next_hop_idx as usize];
-                                                                        if ((n2_p >> 24) as u8)
-                                                                            == my_reg
-                                                                        {
-                                                                            let n2_le = (n2_p
-                                                                                & 0x00FF_FFFF)
-                                                                                as usize;
-                                                                            reg.edges[n2_le].len
-                                                                                < reg.edges[n2_le]
-                                                                                    .storage_cap
-                                                                        } else {
-                                                                            let n2_g = path_edges
-                                                                                [next_hop_idx
-                                                                                    as usize]
-                                                                                .as_usize();
-                                                                            let bs = edge_b_slot_ref
-                                                                                [n2_g]
-                                                                                as usize;
-                                                                            rem_snap_ref[prev_buf]
-                                                                                [bs]
-                                                                                .load(
-                                                                                    Ordering::Relaxed,
-                                                                                )
-                                                                                > 0
-                                                                        }
-                                                                    };
-                                                                if can_continue {
-                                                                    reg.edges[ne_le].flow_budget -=
-                                                                        1.0;
-                                                                    record_obs_fast(
-                                                                        record_96_bins,
-                                                                        reg_m,
-                                                                        ne_le,
-                                                                        cur_time_s,
-                                                                        reg.edges[ne_le].ff_s,
-                                                                        cur_p,
-                                                                        cur_p_start_f,
-                                                                        &mut reg.bin_accum,
-                                                                        &mut reg.period_accum,
-                                                                    );
-                                                                    reg.total_vkt_m +=
-                                                                        reg.edges[ne_le].len_m
-                                                                            as f64;
-                                                                    if capture_visual
-                                                                        && v.visual_slot != NONE
-                                                                    {
-                                                                        reg.visual_events.push((
-                                                                            v.visual_slot,
-                                                                            EdgeId::new(
-                                                                                reg_globals[ne_le],
-                                                                            ),
-                                                                            cur_time_s,
-                                                                            ne_exit_s,
-                                                                        ));
-                                                                    }
-                                                                    cur_time_s = ne_exit_s;
-                                                                    cur_idx = next_hop_idx;
-                                                                    hops += 1;
-                                                                    if cur_idx >= path_end {
-                                                                        reg.free_slots.push(si_u32);
-                                                                        reg.active_vehs -= 1;
-                                                                        let arr_u = cur_time_s
-                                                                            .round()
-                                                                            .min(
-                                                                                (SECONDS_PER_DAY
-                                                                                    - 1)
-                                                                                    as f32,
-                                                                            )
-                                                                            as u32;
-                                                                        reg.completed_arrivals
-                                                                            .push((
-                                                                                v.orig_ci, arr_u,
-                                                                            ));
-                                                                        reg.completed_count += 1;
-                                                                        finished = true;
-                                                                        break;
-                                                                    }
-                                                                    continue;
-                                                                }
-                                                            }
-                                                        }
-                                                        break;
-                                                    }
-
-                                                    if !finished && !handed_off {
-                                                        let dst_le = (packed_paths
-                                                            [cur_idx as usize]
-                                                            & 0x00FF_FFFF)
-                                                            as usize;
-                                                        let dst_was_empty =
-                                                            reg.edges[dst_le].len == 0;
-                                                        let dst_exit_s =
-                                                            cur_time_s + reg.edges[dst_le].ff_s;
-                                                        reg.vehs[si].path_idx = cur_idx;
-                                                        reg.vehs[si].enter_s = cur_time_s;
-                                                        reg.vehs[si].exit_s = dst_exit_s;
-                                                        reg.vehs[si].blocked_s = -1.0;
-                                                        push_queue_veh(
-                                                            &mut reg.edges[dst_le],
-                                                            si_u32,
-                                                            &mut reg.vehs,
-                                                        );
-                                                        if dst_was_empty {
-                                                            let wq = ((dst_exit_s as u32) / PAR_DT)
-                                                                .max(q + 1);
-                                                            schedule_edge_q(
-                                                                dst_le,
-                                                                wq,
-                                                                q,
-                                                                PAR_QUANTA,
-                                                                &mut reg.edges,
-                                                                &mut reg.wheel,
-                                                            );
-                                                        }
-                                                    }
-                                                } else {
-                                                    reg.edges[le].flow_budget =
-                                                        reg.edges[le].flow_budget.min(1.0);
-                                                    blocked_local = Some((next_le, blocked_since_s));
-                                                    break;
-                                                }
-                                            } else {
-                                                let first_next_g =
-                                                    path_edges[next_idx as usize].as_usize();
-                                                let bs = edge_b_slot_ref[first_next_g] as usize;
-                                                let has_space = boundary_sent
-                                                    < rem_snap_ref[prev_buf][bs]
-                                                        .load(Ordering::Relaxed);
-                                                let mut blocked_since_s = v.blocked_s;
-                                                let is_stuck = if has_space {
-                                                    false
-                                                } else {
-                                                    if blocked_since_s < 0.0 {
-                                                        blocked_since_s = discharge_s;
-                                                        reg.vehs[si].blocked_s = discharge_s;
-                                                    }
-                                                    !stuck_released_this_q
-                                                        && (t_end_f - blocked_since_s)
-                                                            >= (b_eff_stuck_ref[bs]
-                                                                .load(Ordering::Relaxed)
-                                                                as f32)
-                                                };
-
-                                                if has_space || is_stuck {
-                                                    let _ = pop_queue_veh(
-                                                        &mut reg.edges[le],
-                                                        &mut reg.vehs,
-                                                    );
-                                                    reg.free_slots.push(si_u32);
-                                                    reg.active_vehs -= 1;
-                                                    popped_count += 1;
-                                                    boundary_sent += 1;
-                                                    reg.edges[le].flow_budget -= 1.0;
-                                                    if is_stuck {
-                                                        reg.gridlock_releases += 1;
-                                                        stuck_released_this_q = true;
-                                                    }
-
-                                                    let tt = (discharge_s - v.enter_s)
-                                                        .max(reg.edges[le].ff_s);
-                                                    record_obs_fast(
-                                                        record_96_bins,
-                                                        reg_m,
-                                                        le,
-                                                        v.enter_s,
-                                                        tt,
-                                                        cur_p,
-                                                        cur_p_start_f,
-                                                        &mut reg.bin_accum,
-                                                        &mut reg.period_accum,
-                                                    );
-                                                    reg.total_vkt_m += reg.edges[le].len_m as f64;
-                                                    if capture_visual && v.visual_slot != NONE {
-                                                        reg.visual_events.push((
-                                                            v.visual_slot,
-                                                            EdgeId::new(global_e),
-                                                            v.enter_s,
-                                                            discharge_s,
-                                                        ));
-                                                    }
-                                                    reg.outbound[next_reg as usize].push(
-                                                        HandoffCar {
-                                                            dst_local_e: next_le as u32,
-                                                            orig_ci: v.orig_ci,
-                                                            path_idx: next_idx,
-                                                            path_end,
-                                                            cur_time_s: discharge_s,
-                                                            visual_slot: v.visual_slot,
-                                                        },
-                                                    );
-                                                } else {
-                                                    reg.edges[le].flow_budget =
-                                                        reg.edges[le].flow_budget.min(1.0);
-                                                    blocked_remote = true;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if popped_count > 0 {
-                                        blk_unlink(
-                                            le,
-                                            &mut reg.edges,
-                                            &mut reg.blk_target,
-                                            &mut reg.blk_prev,
-                                            &mut reg.blk_next,
-                                        );
-                                        if reg.edges[le].len < reg.edges[le].storage_cap {
-                                            if reg.edges[le].def_head != NONE
-                                                && reg.edges[le].in_wake_deferred == 0
-                                            {
-                                                reg.edges[le].in_wake_deferred = 1;
-                                                reg.wake_deferred.push(le as u32);
-                                            }
-                                            let mut u_raw = reg.edges[le].blk_head;
-                                            reg.edges[le].blk_head = NONE;
-                                            while u_raw != NONE {
-                                                let u = u_raw as usize;
-                                                u_raw = reg.blk_next[u];
-                                                reg.blk_target[u] = NONE;
-                                                reg.blk_prev[u] = NONE;
-                                                reg.blk_next[u] = NONE;
-                                                if reg.edges[u].len > 0 {
-                                                    schedule_edge_q(
-                                                        u,
-                                                        q + 1,
-                                                        q,
-                                                        PAR_QUANTA,
-                                                        &mut reg.edges,
-                                                        &mut reg.wheel,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if reg.edges[le].len > 0 {
-                                        let front_si = reg.edges[le].head as usize;
-                                        let front_exit_s = reg.vehs[front_si].exit_s;
-                                        if t_end_f < front_exit_s {
-                                            let wq = ((front_exit_s as u32) / PAR_DT).max(q + 1);
-                                            schedule_edge_q(
-                                                le,
-                                                wq,
-                                                q,
-                                                PAR_QUANTA,
-                                                &mut reg.edges,
-                                                &mut reg.wheel,
-                                            );
-                                        } else if reg.edges[le].flow_budget < 1.0 {
-                                            let needed =
-                                                (1.0 - reg.edges[le].flow_budget - 1e-5).max(0.0);
-                                            let dq = ((needed / quantum_cap).ceil() as u32).max(1);
-                                            schedule_edge_q(
-                                                le,
-                                                q + dq,
-                                                q,
-                                                PAR_QUANTA,
-                                                &mut reg.edges,
-                                                &mut reg.wheel,
-                                            );
-                                        } else if let Some((next_le, blocked_since_s)) =
-                                            blocked_local
-                                        {
-                                            blk_link(
-                                                le,
-                                                next_le,
-                                                &mut reg.edges,
-                                                &mut reg.blk_target,
-                                                &mut reg.blk_prev,
-                                                &mut reg.blk_next,
-                                            );
-                                            let wake_s = blocked_since_s
-                                                + (reg.edges[next_le].eff_stuck_s as f32);
-                                            let wq = ((wake_s as u32) / PAR_DT).max(q + 1);
-                                            schedule_edge_q(
-                                                le,
-                                                wq,
-                                                q,
-                                                PAR_QUANTA,
-                                                &mut reg.edges,
-                                                &mut reg.wheel,
-                                            );
-                                        } else if blocked_remote {
-                                            schedule_edge_q(
-                                                le,
-                                                q + 1,
-                                                q,
-                                                PAR_QUANTA,
-                                                &mut reg.edges,
-                                                &mut reg.wheel,
-                                            );
-                                        } else {
-                                            schedule_edge_q(
-                                                le,
-                                                q + 1,
-                                                q,
-                                                PAR_QUANTA,
-                                                &mut reg.edges,
-                                                &mut reg.wheel,
-                                            );
-                                        }
-                                    } else {
-                                        blk_unlink(
-                                            le,
-                                            &mut reg.edges,
-                                            &mut reg.blk_target,
-                                            &mut reg.blk_prev,
-                                            &mut reg.blk_next,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // -------- STEP 3: Publish outbound handoffs (`cur_buf`) + refresh 64B-aligned `rem_snap[cur_buf]` --------
-                    for dst in 0..NUM_REGIONS {
-                        if dst != reg_id && !reg.outbound[dst].is_empty() {
-                            let mut mb = mailboxes_ref[cur_buf][reg_id * NUM_REGIONS + dst]
-                                .lock()
-                                .unwrap();
-                            std::mem::swap(&mut *mb, &mut reg.outbound[dst]);
-                            drop(mb);
-                            mail_mask_ref[cur_buf][dst].fetch_or(1u32 << reg_id, Ordering::Relaxed);
-                        }
-                    }
-                    for &(le, b_slot) in reg_btargets {
-                        let e = &reg.edges[le as usize];
-                        rem_snap_ref[cur_buf][b_slot as usize]
-                            .store(e.storage_cap.saturating_sub(e.len), Ordering::Relaxed);
-                    }
-
-                    // -------- SINGLE BARRIER (~250 ns): 2x fewer syncs than 2-barrier protocol! --------
-                    barrier_ref.wait();
-                }
-
-                // Drain any final-quantum (`PAR_QUANTA - 1`) in-flight handoffs at midnight for 100% exact mass conservation!
-                if first_dep_q < PAR_QUANTA {
-                    let last_buf = ((PAR_QUANTA - 1) as usize) & 1;
-                    let mut mask = mail_mask_ref[last_buf][reg_id].swap(0, Ordering::Relaxed);
-                    while mask != 0 {
-                        let src = mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
-                        let mut mb = mailboxes_ref[last_buf][src * NUM_REGIONS + reg_id]
-                            .lock()
-                            .unwrap();
-                        for ho in mb.drain(..) {
-                            let le = ho.dst_local_e as usize;
-                            let si = reg.alloc_veh(VehState {
-                                next: NONE,
-                                orig_ci: ho.orig_ci,
-                                path_idx: ho.path_idx,
-                                path_end: ho.path_end,
-                                enter_s: ho.cur_time_s,
-                                exit_s: ho.cur_time_s + reg.edges[le].ff_s,
-                                blocked_s: -1.0,
-                                visual_slot: ho.visual_slot,
-                            });
-                            reg.active_vehs += 1;
-                            push_queue_veh(&mut reg.edges[le], si, &mut reg.vehs);
-                        }
-                    }
-                }
-
-                // Parallel midnight census & censored travel times per region (runs on all 12 threads!)
-                let mut in_queues = 0u32;
-                for le in 0..reg_m {
-                    let ff_s = reg.edges[le].ff_s;
-                    let mut si_raw = reg.edges[le].head;
-                    while si_raw != NONE {
-                        in_queues += 1;
-                        let si = si_raw as usize;
-                        let enter_s = reg.vehs[si].enter_s;
-                        let censored_tt = ((SECONDS_PER_DAY as f32) - enter_s).max(ff_s);
-                        record_obs_fast(
-                            record_96_bins,
-                            reg_m,
-                            le,
-                            enter_s,
-                            censored_tt,
-                            NUM_ROUTING_PERIODS - 1,
-                            PERIOD_STARTS_F[NUM_ROUTING_PERIODS - 1],
-                            &mut reg.bin_accum,
-                            &mut reg.period_accum,
-                        );
-                        si_raw = reg.vehs[si].next;
-                    }
-                }
-                reg.in_queues_midnight = in_queues;
-
-                // Directly compute local 96-bin congestion + period_accum in parallel while `reg.bin_accum` is hot in L2/L3!
-                // Eliminates allocating, scattering, and transposing a 20.5 MB global `bin_accum`!
-                if record_96_bins {
-                    reg.local_cong_x1000.resize(reg_m * NUM_TIME_BINS, 0);
-                    reg.local_cong_x1000.fill(0);
-                    for bin in 0..NUM_TIME_BINS {
-                        let p = routing_period((bin as u32) * BIN_SECONDS);
-                        let lb_off = bin * reg_m;
-                        let lp_off = p * reg_m;
-                        for le in 0..reg_m {
-                            let b = reg.bin_accum[lb_off + le];
-                            if b.count > 0 {
-                                let pa = &mut reg.period_accum[lp_off + le];
-                                pa.tt_sum += b.tt_sum;
-                                pa.count += b.count;
-                                let ff = reg.edges[le].ff_s.max(0.5);
-                                let avg_tt = b.tt_sum / (b.count as f32);
-                                let slow_frac = (1.0 - (ff / avg_tt.max(ff))).clamp(0.0, 1.0);
-                                reg.local_cong_x1000[le * NUM_TIME_BINS + bin] =
-                                    (slow_frac * 1000.0).round() as u16;
-                            }
-                        }
-                    }
-                }
+            scope.spawn(move || match (record_96_bins, capture_visual, use_coarse_dt) {
+                (false, false, true) => run_region_worker::<false, false, PAR_DT_COARSE>(
+                    reg,
+                    reg_globals,
+                    reg_btargets,
+                    first_dep_q,
+                    dt_f,
+                    packed_paths,
+                    path_edges,
+                    edge_b_slot_ref,
+                    b_eff_stuck_ref,
+                    barrier_ref,
+                    rem_snap_ref,
+                    mailboxes_ref,
+                    mail_mask_ref,
+                ),
+                (false, false, false) => run_region_worker::<false, false, PAR_DT>(
+                    reg,
+                    reg_globals,
+                    reg_btargets,
+                    first_dep_q,
+                    dt_f,
+                    packed_paths,
+                    path_edges,
+                    edge_b_slot_ref,
+                    b_eff_stuck_ref,
+                    barrier_ref,
+                    rem_snap_ref,
+                    mailboxes_ref,
+                    mail_mask_ref,
+                ),
+                (true, false, _) => run_region_worker::<true, false, PAR_DT>(
+                    reg,
+                    reg_globals,
+                    reg_btargets,
+                    first_dep_q,
+                    dt_f,
+                    packed_paths,
+                    path_edges,
+                    edge_b_slot_ref,
+                    b_eff_stuck_ref,
+                    barrier_ref,
+                    rem_snap_ref,
+                    mailboxes_ref,
+                    mail_mask_ref,
+                ),
+                (false, true, _) => run_region_worker::<false, true, PAR_DT>(
+                    reg,
+                    reg_globals,
+                    reg_btargets,
+                    first_dep_q,
+                    dt_f,
+                    packed_paths,
+                    path_edges,
+                    edge_b_slot_ref,
+                    b_eff_stuck_ref,
+                    barrier_ref,
+                    rem_snap_ref,
+                    mailboxes_ref,
+                    mail_mask_ref,
+                ),
+                (true, true, _) => run_region_worker::<true, true, PAR_DT>(
+                    reg,
+                    reg_globals,
+                    reg_btargets,
+                    first_dep_q,
+                    dt_f,
+                    packed_paths,
+                    path_edges,
+                    edge_b_slot_ref,
+                    b_eff_stuck_ref,
+                    barrier_ref,
+                    rem_snap_ref,
+                    mailboxes_ref,
+                    mail_mask_ref,
+                ),
             });
         }
     });
@@ -1803,27 +1223,32 @@ fn run_spatial_fifo_queues_parallel(
 
     let edge_congestion_x1000 = if record_96_bins {
         let mut cong = vec![0u16; num_edges * NUM_TIME_BINS];
-        for reg in regions.iter() {
-            let r = reg.reg_id as usize;
-            let reg_m = reg.edges.len();
-            let reg_globals = &part.reg_global_edges[r];
-            for le in 0..reg_m {
-                let ge = reg_globals[le] as usize;
-                let src = &reg.local_cong_x1000[(le * NUM_TIME_BINS)..((le + 1) * NUM_TIME_BINS)];
-                cong[(ge * NUM_TIME_BINS)..((ge + 1) * NUM_TIME_BINS)].copy_from_slice(src);
-            }
-        }
+        // Parallel per-edge scatter using cached `(reg, local_e)` mapping (avoids 12MB single-thread copy!)
+        let edge_reg = &part.edge_reg;
+        let edge_local = &part.edge_local;
+        let regs_ref: &[RegionState] = regions;
+        cong.par_chunks_mut(NUM_TIME_BINS)
+            .enumerate()
+            .for_each(|(ge, dst)| {
+                let r = edge_reg[ge] as usize;
+                let le = edge_local[ge] as usize;
+                let src = &regs_ref[r].local_cong_x1000
+                    [(le * NUM_TIME_BINS)..((le + 1) * NUM_TIME_BINS)];
+                dst.copy_from_slice(src);
+            });
         cong
     } else {
         Vec::new()
     };
 
     if capture_visual {
-        let mut all_vis: Vec<(u32, EdgeId, f32, f32)> = Vec::new();
+        let total_vis: usize = regions.iter().map(|r| r.visual_events.len()).sum();
+        let mut all_vis: Vec<(u32, EdgeId, f32, f32)> = Vec::with_capacity(total_vis);
         for reg in regions.iter_mut() {
             all_vis.append(&mut reg.visual_events);
         }
-        all_vis.par_sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.total_cmp(&b.2)));
+        // Non-negative IEEE-754 `f32::to_bits()` preserves exact ascending order -> single u64 key sort!
+        all_vis.par_sort_unstable_by_key(|a| ((a.0 as u64) << 32) | (a.2.to_bits() as u64));
         for (vslot, eid, enter_s, exit_s) in all_vis {
             sampled_trajectories[vslot as usize]
                 .edges
@@ -1847,6 +1272,741 @@ fn run_spatial_fifo_queues_parallel(
         edge_congestion_x1000,
         sampled_trajectories,
     })
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_region_worker<const RECORD_96: bool, const CAPTURE_VIS: bool, const DT: u32>(
+    reg: &mut RegionState,
+    reg_globals: &[u32],
+    reg_btargets: &[(u32, u32)],
+    first_dep_q: u32,
+    dt_f: f32,
+    packed_paths: &[u32],
+    path_edges: &[EdgeId],
+    edge_b_slot_ref: &[u32],
+    b_eff_stuck_ref: &[AtomicU32],
+    barrier_ref: &SpinBarrier,
+    rem_snap_ref: &[Vec<AtomicU32>; 2],
+    mailboxes_ref: &[Vec<Mutex<Vec<HandoffCar>>>; 2],
+    mail_mask_ref: &[[AtomicU32; NUM_REGIONS]; 2],
+) {
+    let my_reg = reg.reg_id;
+    let reg_id = my_reg as usize;
+    let reg_m = reg.edges.len();
+    let max_quanta: u32 = SECONDS_PER_DAY / DT;
+
+    for q in first_dep_q..max_quanta {
+        let cur_buf = (q as usize) & 1;
+        let prev_buf = cur_buf ^ 1;
+        let t_start_f = (q * DT) as f32;
+        let t_end_f = ((q + 1) * DT) as f32;
+        let cur_p = routing_period(q * DT);
+        let cur_p_start_f = PERIOD_STARTS_F[cur_p];
+        let slot = (q as usize) & WHEEL_MASK;
+
+        // -------- STEP 1A: Deliver inbound handoffs from quantum `q - 1` (`prev_buf`) --------
+        let mut mask = mail_mask_ref[prev_buf][reg_id].swap(0, Ordering::Relaxed);
+        while mask != 0 {
+            let src = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let mut mb = mailboxes_ref[prev_buf][src * NUM_REGIONS + reg_id]
+                .lock()
+                .unwrap();
+            for ho in mb.drain(..) {
+                let le = ho.dst_local_e as usize;
+                let was_empty = reg.edges[le].len == 0;
+                let exit_s = ho.cur_time_s + reg.edges[le].ff_s;
+                let si = reg.alloc_veh(VehState {
+                    next: NONE,
+                    orig_ci: ho.orig_ci,
+                    path_idx: ho.path_idx,
+                    path_end: ho.path_end,
+                    enter_s: ho.cur_time_s,
+                    exit_s,
+                    blocked_s: -1.0,
+                    visual_slot: ho.visual_slot,
+                });
+                reg.active_vehs += 1;
+                push_queue_veh(&mut reg.edges[le], si, &mut reg.vehs);
+                reg.mark_b_dirty(le);
+                if was_empty {
+                    let wq = ((exit_s as u32) / DT).max(q);
+                    schedule_edge_q(le, wq, q, max_quanta, &mut reg.edges, &mut reg.wheel);
+                }
+            }
+        }
+
+        // -------- STEP 1B: Wake deferred origin departures + admit new departures --------
+        if !reg.wake_deferred.is_empty() {
+            let wake_len = reg.wake_deferred.len();
+            for wi in 0..wake_len {
+                let le = reg.wake_deferred[wi] as usize;
+                reg.edges[le].in_wake_deferred = 0;
+                let was_empty = reg.edges[le].len == 0;
+                let mut admitted = false;
+                let mut first_exit_s = f32::INFINITY;
+                while reg.edges[le].len < reg.edges[le].storage_cap
+                    && reg.edges[le].def_head != NONE
+                {
+                    let si = pop_deferred_veh(&mut reg.edges[le], &mut reg.vehs);
+                    reg.deferred_total -= 1;
+                    let s = si as usize;
+                    let enter_s = t_start_f.max(reg.vehs[s].enter_s);
+                    let exit_s = enter_s + reg.edges[le].ff_s;
+                    if !admitted {
+                        first_exit_s = exit_s;
+                    }
+                    reg.vehs[s].enter_s = enter_s;
+                    reg.vehs[s].exit_s = exit_s;
+                    reg.vehs[s].blocked_s = -1.0;
+                    push_queue_veh(&mut reg.edges[le], si, &mut reg.vehs);
+                    reg.mark_b_dirty(le);
+                    admitted = true;
+                }
+                if was_empty && admitted {
+                    let wq = ((first_exit_s as u32) / DT).max(q);
+                    schedule_edge_q(le, wq, q, max_quanta, &mut reg.edges, &mut reg.wheel);
+                }
+            }
+            reg.wake_deferred.clear();
+        }
+
+        let d0 = reg.dep_offsets[q as usize] as usize;
+        let d1 = reg.dep_offsets[q as usize + 1] as usize;
+        for di in d0..d1 {
+            let dc = reg.dep_cars[di];
+            let le = dc.first_local_e as usize;
+            let has_room =
+                reg.edges[le].def_head == NONE && reg.edges[le].len < reg.edges[le].storage_cap;
+            let exit_s = dc.dep_s + reg.edges[le].ff_s;
+            let si = reg.alloc_veh(VehState {
+                next: NONE,
+                orig_ci: dc.orig_ci,
+                path_idx: dc.path_idx,
+                path_end: dc.path_end,
+                enter_s: dc.dep_s,
+                exit_s,
+                blocked_s: -1.0,
+                visual_slot: dc.visual_slot,
+            });
+            reg.active_vehs += 1;
+            if has_room {
+                let was_empty = reg.edges[le].len == 0;
+                push_queue_veh(&mut reg.edges[le], si, &mut reg.vehs);
+                reg.mark_b_dirty(le);
+                if was_empty {
+                    let wq = ((exit_s as u32) / DT).max(q);
+                    schedule_edge_q(le, wq, q, max_quanta, &mut reg.edges, &mut reg.wheel);
+                }
+            } else {
+                push_deferred_veh(&mut reg.edges[le], si, &mut reg.vehs);
+                reg.deferred_total += 1;
+            }
+        }
+
+        // -------- STEP 2: Process timing wheel for quantum `q` --------
+        if !reg.wheel[slot].is_empty() {
+            reg.due_edges.clear();
+            for le_raw in reg.wheel[slot].drain(..) {
+                let le = le_raw as usize;
+                if reg.edges[le].scheduled_q == q {
+                    reg.edges[le].scheduled_q = NONE;
+                    if reg.edges[le].len > 0 {
+                        reg.due_edges.push(le_raw);
+                    }
+                }
+            }
+            let due_len = reg.due_edges.len();
+            if due_len > 0 {
+                let rot = (q as usize) % due_len;
+                for half in 0..2 {
+                    let (s_idx, e_idx) = if half == 0 {
+                        (rot, due_len)
+                    } else {
+                        (0, rot)
+                    };
+
+                    for di in s_idx..e_idx {
+                        let le = reg.due_edges[di] as usize;
+                        if reg.edges[le].len == 0 {
+                            continue;
+                        }
+                        let global_e = if CAPTURE_VIS { reg_globals[le] } else { 0 };
+
+                        let cap = reg.edges[le].flow_cap_vps;
+                        let quantum_cap = cap * dt_f;
+                        catch_up_credit_dt(&mut reg.edges[le], q, DT);
+                        reg.edges[le].last_credited_q = q;
+
+                        let head_si = reg.edges[le].head as usize;
+                        let head_exit_s = reg.vehs[head_si].exit_s;
+                        if t_end_f < head_exit_s {
+                            reg.edges[le].flow_budget =
+                                (reg.edges[le].flow_budget + quantum_cap).min(1.0);
+                            let wq = ((head_exit_s as u32) / DT).max(q + 1);
+                            schedule_edge_q(
+                                le,
+                                wq,
+                                q,
+                                max_quanta,
+                                &mut reg.edges,
+                                &mut reg.wheel,
+                            );
+                            continue;
+                        }
+
+                        reg.edges[le].flow_budget =
+                            (reg.edges[le].flow_budget + quantum_cap).min(1.0 + quantum_cap);
+                        let inv_cap = 1.0 / cap;
+                        let mut stuck_released_this_q = false;
+                        let mut popped_count = 0u32;
+                        let mut boundary_sent = 0u32;
+                        let mut blocked_local: Option<(usize, f32)> = None;
+                        let mut blocked_remote = false;
+
+                        while reg.edges[le].flow_budget >= 1.0 && reg.edges[le].head != NONE {
+                            let si_u32 = reg.edges[le].head;
+                            let si = si_u32 as usize;
+                            let v = reg.vehs[si];
+                            if t_end_f < v.exit_s {
+                                reg.edges[le].flow_budget = reg.edges[le].flow_budget.min(1.0);
+                                break;
+                            }
+
+                            let discharge_s = (t_start_f + (popped_count as f32) * inv_cap)
+                                .max(v.exit_s)
+                                .min(t_end_f);
+
+                            let mut cur_idx = v.path_idx;
+                            let path_end = v.path_end;
+                            let next_idx = cur_idx + 1;
+
+                            if next_idx >= path_end {
+                                let _ = pop_queue_veh(&mut reg.edges[le], &mut reg.vehs);
+                                reg.mark_b_dirty(le);
+                                reg.free_slots.push(si_u32);
+                                reg.active_vehs -= 1;
+                                popped_count += 1;
+                                reg.edges[le].flow_budget -= 1.0;
+
+                                let tt = (discharge_s - v.enter_s).max(reg.edges[le].ff_s);
+                                record_obs_const::<RECORD_96>(
+                                    reg_m,
+                                    le,
+                                    v.enter_s,
+                                    tt,
+                                    cur_p,
+                                    cur_p_start_f,
+                                    &mut reg.bin_accum,
+                                    &mut reg.period_accum,
+                                );
+                                reg.total_vkt_m += reg.edges[le].len_m as f64;
+                                if CAPTURE_VIS && v.visual_slot != NONE {
+                                    reg.visual_events.push((
+                                        v.visual_slot,
+                                        EdgeId::new(global_e),
+                                        v.enter_s,
+                                        discharge_s,
+                                    ));
+                                }
+                                let arr_u = discharge_s
+                                    .round()
+                                    .min((SECONDS_PER_DAY - 1) as f32)
+                                    as u32;
+                                reg.completed_arrivals.push((v.orig_ci, arr_u));
+                                reg.completed_count += 1;
+                            } else {
+                                let next_packed = packed_paths[next_idx as usize];
+                                let next_reg = (next_packed >> 24) as u8;
+                                let next_le = (next_packed & 0x00FF_FFFF) as usize;
+
+                                if next_reg == my_reg {
+                                    let has_space =
+                                        reg.edges[next_le].len < reg.edges[next_le].storage_cap;
+                                    let mut blocked_since_s = v.blocked_s;
+                                    let is_stuck = if has_space {
+                                        false
+                                    } else {
+                                        if blocked_since_s < 0.0 {
+                                            blocked_since_s = discharge_s;
+                                            reg.vehs[si].blocked_s = discharge_s;
+                                        }
+                                        !stuck_released_this_q
+                                            && (t_end_f - blocked_since_s)
+                                                >= (reg.edges[next_le].eff_stuck_s as f32)
+                                    };
+
+                                    if has_space || is_stuck {
+                                        let _ = pop_queue_veh(&mut reg.edges[le], &mut reg.vehs);
+                                        reg.mark_b_dirty(le);
+                                        popped_count += 1;
+                                        reg.edges[le].flow_budget -= 1.0;
+                                        if is_stuck {
+                                            reg.gridlock_releases += 1;
+                                            stuck_released_this_q = true;
+                                        }
+
+                                        let mut cur_time_s = discharge_s;
+                                        let tt = (cur_time_s - v.enter_s).max(reg.edges[le].ff_s);
+                                        record_obs_const::<RECORD_96>(
+                                            reg_m,
+                                            le,
+                                            v.enter_s,
+                                            tt,
+                                            cur_p,
+                                            cur_p_start_f,
+                                            &mut reg.bin_accum,
+                                            &mut reg.period_accum,
+                                        );
+                                        reg.total_vkt_m += reg.edges[le].len_m as f64;
+                                        if CAPTURE_VIS && v.visual_slot != NONE {
+                                            reg.visual_events.push((
+                                                v.visual_slot,
+                                                EdgeId::new(global_e),
+                                                v.enter_s,
+                                                cur_time_s,
+                                            ));
+                                        }
+
+                                        cur_idx = next_idx;
+                                        let mut hops = 0u8;
+                                        let mut finished = false;
+                                        let mut handed_off = false;
+                                        while hops < 24 {
+                                            let ne_packed = packed_paths[cur_idx as usize];
+                                            let ne_r = (ne_packed >> 24) as u8;
+                                            let ne_le = (ne_packed & 0x00FF_FFFF) as usize;
+                                            if ne_r != my_reg {
+                                                reg.free_slots.push(si_u32);
+                                                reg.active_vehs -= 1;
+                                                reg.outbound[ne_r as usize].push(HandoffCar {
+                                                    dst_local_e: ne_le as u32,
+                                                    orig_ci: v.orig_ci,
+                                                    path_idx: cur_idx,
+                                                    path_end,
+                                                    cur_time_s,
+                                                    visual_slot: v.visual_slot,
+                                                });
+                                                handed_off = true;
+                                                break;
+                                            }
+                                            let ne_exit_s = cur_time_s + reg.edges[ne_le].ff_s;
+                                            if reg.edges[ne_le].len == 0
+                                                && ne_exit_s <= t_end_f
+                                                && ne_le != le
+                                                && reg.edges[ne_le].def_head == NONE
+                                            {
+                                                if reg.edges[ne_le].last_credited_q != q {
+                                                    catch_up_credit_dt(
+                                                        &mut reg.edges[ne_le],
+                                                        q,
+                                                        DT,
+                                                    );
+                                                    let ne_qcap =
+                                                        reg.edges[ne_le].flow_cap_vps * dt_f;
+                                                    reg.edges[ne_le].flow_budget =
+                                                        (reg.edges[ne_le].flow_budget + ne_qcap)
+                                                            .min(1.0 + ne_qcap);
+                                                    reg.edges[ne_le].last_credited_q = q;
+                                                }
+                                                if reg.edges[ne_le].flow_budget >= 1.0 {
+                                                    let next_hop_idx = cur_idx + 1;
+                                                    let can_continue = if next_hop_idx >= path_end
+                                                    {
+                                                        true
+                                                    } else {
+                                                        let n2_p =
+                                                            packed_paths[next_hop_idx as usize];
+                                                        if ((n2_p >> 24) as u8) == my_reg {
+                                                            let n2_le =
+                                                                (n2_p & 0x00FF_FFFF) as usize;
+                                                            reg.edges[n2_le].len
+                                                                < reg.edges[n2_le].storage_cap
+                                                        } else {
+                                                            let n2_g = path_edges
+                                                                [next_hop_idx as usize]
+                                                                .as_usize();
+                                                            let bs =
+                                                                edge_b_slot_ref[n2_g] as usize;
+                                                            rem_snap_ref[prev_buf][bs]
+                                                                .load(Ordering::Relaxed)
+                                                                > 0
+                                                        }
+                                                    };
+                                                    if can_continue {
+                                                        reg.edges[ne_le].flow_budget -= 1.0;
+                                                        record_obs_const::<RECORD_96>(
+                                                            reg_m,
+                                                            ne_le,
+                                                            cur_time_s,
+                                                            reg.edges[ne_le].ff_s,
+                                                            cur_p,
+                                                            cur_p_start_f,
+                                                            &mut reg.bin_accum,
+                                                            &mut reg.period_accum,
+                                                        );
+                                                        reg.total_vkt_m +=
+                                                            reg.edges[ne_le].len_m as f64;
+                                                        if CAPTURE_VIS && v.visual_slot != NONE {
+                                                            reg.visual_events.push((
+                                                                v.visual_slot,
+                                                                EdgeId::new(reg_globals[ne_le]),
+                                                                cur_time_s,
+                                                                ne_exit_s,
+                                                            ));
+                                                        }
+                                                        cur_time_s = ne_exit_s;
+                                                        cur_idx = next_hop_idx;
+                                                        hops += 1;
+                                                        if cur_idx >= path_end {
+                                                            reg.free_slots.push(si_u32);
+                                                            reg.active_vehs -= 1;
+                                                            let arr_u = cur_time_s
+                                                                .round()
+                                                                .min(
+                                                                    (SECONDS_PER_DAY - 1) as f32,
+                                                                )
+                                                                as u32;
+                                                            reg.completed_arrivals
+                                                                .push((v.orig_ci, arr_u));
+                                                            reg.completed_count += 1;
+                                                            finished = true;
+                                                            break;
+                                                        }
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                            break;
+                                        }
+
+                                        if !finished && !handed_off {
+                                            let dst_le = (packed_paths[cur_idx as usize]
+                                                & 0x00FF_FFFF)
+                                                as usize;
+                                            let dst_was_empty = reg.edges[dst_le].len == 0;
+                                            let dst_exit_s = cur_time_s + reg.edges[dst_le].ff_s;
+                                            reg.vehs[si].path_idx = cur_idx;
+                                            reg.vehs[si].enter_s = cur_time_s;
+                                            reg.vehs[si].exit_s = dst_exit_s;
+                                            reg.vehs[si].blocked_s = -1.0;
+                                            push_queue_veh(
+                                                &mut reg.edges[dst_le],
+                                                si_u32,
+                                                &mut reg.vehs,
+                                            );
+                                            reg.mark_b_dirty(dst_le);
+                                            if dst_was_empty {
+                                                let wq = ((dst_exit_s as u32) / DT).max(q + 1);
+                                                schedule_edge_q(
+                                                    dst_le,
+                                                    wq,
+                                                    q,
+                                                    max_quanta,
+                                                    &mut reg.edges,
+                                                    &mut reg.wheel,
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        reg.edges[le].flow_budget =
+                                            reg.edges[le].flow_budget.min(1.0);
+                                        blocked_local = Some((next_le, blocked_since_s));
+                                        break;
+                                    }
+                                } else {
+                                    let first_next_g = path_edges[next_idx as usize].as_usize();
+                                    let bs = edge_b_slot_ref[first_next_g] as usize;
+                                    let has_space = boundary_sent
+                                        < rem_snap_ref[prev_buf][bs].load(Ordering::Relaxed);
+                                    let mut blocked_since_s = v.blocked_s;
+                                    let is_stuck = if has_space {
+                                        false
+                                    } else {
+                                        if blocked_since_s < 0.0 {
+                                            blocked_since_s = discharge_s;
+                                            reg.vehs[si].blocked_s = discharge_s;
+                                        }
+                                        !stuck_released_this_q
+                                            && (t_end_f - blocked_since_s)
+                                                >= (b_eff_stuck_ref[bs].load(Ordering::Relaxed)
+                                                    as f32)
+                                    };
+
+                                    if has_space || is_stuck {
+                                        let _ = pop_queue_veh(&mut reg.edges[le], &mut reg.vehs);
+                                        reg.mark_b_dirty(le);
+                                        reg.free_slots.push(si_u32);
+                                        reg.active_vehs -= 1;
+                                        popped_count += 1;
+                                        boundary_sent += 1;
+                                        reg.edges[le].flow_budget -= 1.0;
+                                        if is_stuck {
+                                            reg.gridlock_releases += 1;
+                                            stuck_released_this_q = true;
+                                        }
+
+                                        let tt = (discharge_s - v.enter_s).max(reg.edges[le].ff_s);
+                                        record_obs_const::<RECORD_96>(
+                                            reg_m,
+                                            le,
+                                            v.enter_s,
+                                            tt,
+                                            cur_p,
+                                            cur_p_start_f,
+                                            &mut reg.bin_accum,
+                                            &mut reg.period_accum,
+                                        );
+                                        reg.total_vkt_m += reg.edges[le].len_m as f64;
+                                        if CAPTURE_VIS && v.visual_slot != NONE {
+                                            reg.visual_events.push((
+                                                v.visual_slot,
+                                                EdgeId::new(global_e),
+                                                v.enter_s,
+                                                discharge_s,
+                                            ));
+                                        }
+                                        reg.outbound[next_reg as usize].push(HandoffCar {
+                                            dst_local_e: next_le as u32,
+                                            orig_ci: v.orig_ci,
+                                            path_idx: next_idx,
+                                            path_end,
+                                            cur_time_s: discharge_s,
+                                            visual_slot: v.visual_slot,
+                                        });
+                                    } else {
+                                        reg.edges[le].flow_budget =
+                                            reg.edges[le].flow_budget.min(1.0);
+                                        blocked_remote = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if popped_count > 0 {
+                            blk_unlink(
+                                le,
+                                &mut reg.edges,
+                                &mut reg.blk_target,
+                                &mut reg.blk_prev,
+                                &mut reg.blk_next,
+                            );
+                            if reg.edges[le].len < reg.edges[le].storage_cap {
+                                if reg.edges[le].def_head != NONE
+                                    && reg.edges[le].in_wake_deferred == 0
+                                {
+                                    reg.edges[le].in_wake_deferred = 1;
+                                    reg.wake_deferred.push(le as u32);
+                                }
+                                let mut u_raw = reg.edges[le].blk_head;
+                                reg.edges[le].blk_head = NONE;
+                                while u_raw != NONE {
+                                    let u = u_raw as usize;
+                                    u_raw = reg.blk_next[u];
+                                    reg.blk_target[u] = NONE;
+                                    reg.blk_prev[u] = NONE;
+                                    reg.blk_next[u] = NONE;
+                                    if reg.edges[u].len > 0 {
+                                        schedule_edge_q(
+                                            u,
+                                            q + 1,
+                                            q,
+                                            max_quanta,
+                                            &mut reg.edges,
+                                            &mut reg.wheel,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        if reg.edges[le].len > 0 {
+                            let front_si = reg.edges[le].head as usize;
+                            let front_exit_s = reg.vehs[front_si].exit_s;
+                            if t_end_f < front_exit_s {
+                                let wq = ((front_exit_s as u32) / DT).max(q + 1);
+                                schedule_edge_q(
+                                    le,
+                                    wq,
+                                    q,
+                                    max_quanta,
+                                    &mut reg.edges,
+                                    &mut reg.wheel,
+                                );
+                            } else if reg.edges[le].flow_budget < 1.0 {
+                                let needed = (1.0 - reg.edges[le].flow_budget - 1e-5).max(0.0);
+                                let dq = ((needed / quantum_cap).ceil() as u32).max(1);
+                                schedule_edge_q(
+                                    le,
+                                    q + dq,
+                                    q,
+                                    max_quanta,
+                                    &mut reg.edges,
+                                    &mut reg.wheel,
+                                );
+                            } else if let Some((next_le, blocked_since_s)) = blocked_local {
+                                blk_link(
+                                    le,
+                                    next_le,
+                                    &mut reg.edges,
+                                    &mut reg.blk_target,
+                                    &mut reg.blk_prev,
+                                    &mut reg.blk_next,
+                                );
+                                let wake_s =
+                                    blocked_since_s + (reg.edges[next_le].eff_stuck_s as f32);
+                                let wq = ((wake_s as u32) / DT).max(q + 1);
+                                schedule_edge_q(
+                                    le,
+                                    wq,
+                                    q,
+                                    max_quanta,
+                                    &mut reg.edges,
+                                    &mut reg.wheel,
+                                );
+                            } else if blocked_remote {
+                                schedule_edge_q(
+                                    le,
+                                    q + 1,
+                                    q,
+                                    max_quanta,
+                                    &mut reg.edges,
+                                    &mut reg.wheel,
+                                );
+                            } else {
+                                schedule_edge_q(
+                                    le,
+                                    q + 1,
+                                    q,
+                                    max_quanta,
+                                    &mut reg.edges,
+                                    &mut reg.wheel,
+                                );
+                            }
+                        } else {
+                            blk_unlink(
+                                le,
+                                &mut reg.edges,
+                                &mut reg.blk_target,
+                                &mut reg.blk_prev,
+                                &mut reg.blk_next,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // -------- STEP 3: Publish outbound handoffs (`cur_buf`) + refresh 64B-aligned `rem_snap[cur_buf]` --------
+        for dst in 0..NUM_REGIONS {
+            if dst != reg_id && !reg.outbound[dst].is_empty() {
+                let mut mb = mailboxes_ref[cur_buf][reg_id * NUM_REGIONS + dst]
+                    .lock()
+                    .unwrap();
+                std::mem::swap(&mut *mb, &mut reg.outbound[dst]);
+                drop(mb);
+                mail_mask_ref[cur_buf][dst].fetch_or(1u32 << reg_id, Ordering::Relaxed);
+            }
+        }
+        // Refresh ONLY boundary targets whose queue length changed in the last 2 quanta!
+        // Both double-buffered snapshots remain 100% bit-identical with ~50x fewer cache misses!
+        let mut bi = 0usize;
+        while bi < reg.b_dirty_list.len() {
+            let le = reg.b_dirty_list[bi] as usize;
+            let e = &mut reg.edges[le];
+            let b_slot = reg_btargets[e.b_slot_idx as usize].1 as usize;
+            rem_snap_ref[cur_buf][b_slot]
+                .store(e.storage_cap.saturating_sub(e.len), Ordering::Relaxed);
+            e.b_dirty_ttl -= 1;
+            if e.b_dirty_ttl == 0 {
+                reg.b_dirty_list.swap_remove(bi);
+            } else {
+                bi += 1;
+            }
+        }
+
+        // -------- SINGLE BARRIER (~250 ns): 2x fewer syncs than 2-barrier protocol! --------
+        barrier_ref.wait();
+    }
+
+    // Drain any final-quantum (`max_quanta - 1`) in-flight handoffs at midnight for 100% exact mass conservation!
+    if first_dep_q < max_quanta {
+        let last_buf = ((max_quanta - 1) as usize) & 1;
+        let mut mask = mail_mask_ref[last_buf][reg_id].swap(0, Ordering::Relaxed);
+        while mask != 0 {
+            let src = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let mut mb = mailboxes_ref[last_buf][src * NUM_REGIONS + reg_id]
+                .lock()
+                .unwrap();
+            for ho in mb.drain(..) {
+                let le = ho.dst_local_e as usize;
+                let si = reg.alloc_veh(VehState {
+                    next: NONE,
+                    orig_ci: ho.orig_ci,
+                    path_idx: ho.path_idx,
+                    path_end: ho.path_end,
+                    enter_s: ho.cur_time_s,
+                    exit_s: ho.cur_time_s + reg.edges[le].ff_s,
+                    blocked_s: -1.0,
+                    visual_slot: ho.visual_slot,
+                });
+                reg.active_vehs += 1;
+                push_queue_veh(&mut reg.edges[le], si, &mut reg.vehs);
+            }
+        }
+    }
+
+    // Parallel midnight census & censored travel times per region
+    let mut in_queues = 0u32;
+    for le in 0..reg_m {
+        let ff_s = reg.edges[le].ff_s;
+        let mut si_raw = reg.edges[le].head;
+        while si_raw != NONE {
+            in_queues += 1;
+            let si = si_raw as usize;
+            let enter_s = reg.vehs[si].enter_s;
+            let censored_tt = ((SECONDS_PER_DAY as f32) - enter_s).max(ff_s);
+            record_obs_const::<RECORD_96>(
+                reg_m,
+                le,
+                enter_s,
+                censored_tt,
+                NUM_ROUTING_PERIODS - 1,
+                PERIOD_STARTS_F[NUM_ROUTING_PERIODS - 1],
+                &mut reg.bin_accum,
+                &mut reg.period_accum,
+            );
+            si_raw = reg.vehs[si].next;
+        }
+    }
+    reg.in_queues_midnight = in_queues;
+
+    // Directly compute local 96-bin congestion + period_accum in parallel while `reg.bin_accum` is hot in L2/L3!
+    if RECORD_96 {
+        reg.local_cong_x1000.resize(reg_m * NUM_TIME_BINS, 0);
+        reg.local_cong_x1000.fill(0);
+        for bin in 0..NUM_TIME_BINS {
+            let p = routing_period((bin as u32) * BIN_SECONDS);
+            let lb_off = bin * reg_m;
+            let lp_off = p * reg_m;
+            for le in 0..reg_m {
+                let b = reg.bin_accum[lb_off + le];
+                if b.count > 0 {
+                    let pa = &mut reg.period_accum[lp_off + le];
+                    pa.tt_sum += b.tt_sum;
+                    pa.count += b.count;
+                    let ff = reg.edges[le].ff_s.max(0.5);
+                    let avg_tt = b.tt_sum / (b.count as f32);
+                    let slow_frac = (1.0 - (ff / avg_tt.max(ff))).clamp(0.0, 1.0);
+                    reg.local_cong_x1000[le * NUM_TIME_BINS + bin] =
+                        (slow_frac * 1000.0).round() as u16;
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1906,7 +2066,9 @@ fn run_spatial_fifo_queues_sequential(
             eff_stuck_s,
             blk_head: NONE,
             in_wake_deferred: 0,
-            _pad: [0; 7],
+            b_dirty_ttl: 0,
+            b_slot_idx: u16::MAX,
+            _pad: [0; 4],
         };
     }
 

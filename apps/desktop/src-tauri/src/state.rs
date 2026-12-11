@@ -3,7 +3,7 @@ use city_store::CityStore;
 use core_types::CityWorld;
 use demand_gen::DemandModel;
 use econ_model::EconomicsSummary;
-use sim_engine::{SimMetrics, SimOutput};
+use sim_engine::{SimMetrics, SimOutput, SimRouterCache};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use transit_model::TransitNetwork;
@@ -47,6 +47,7 @@ pub struct AppState {
     pub store: CityStore,
     pub active_world: RwLock<Option<Arc<CityWorld>>>,
     pub active_sim_snapshot: RwLock<Option<Arc<SimSnapshot>>>,
+    pub active_router_cache: RwLock<Option<(u64, Arc<SimRouterCache>)>>,
     pub active_transit: RwLock<TransitNetwork>,
     pub active_pareto: RwLock<ParetoArchive>,
     pub active_policy: RwLock<Option<Arc<MlpPolicy>>>,
@@ -76,6 +77,7 @@ impl AppState {
             store,
             active_world: RwLock::new(None),
             active_sim_snapshot: RwLock::new(None),
+            active_router_cache: RwLock::new(None),
             active_transit: RwLock::new(TransitNetwork::default()),
             active_pareto: RwLock::new(ParetoArchive::default()),
             active_policy: RwLock::new(None),
@@ -165,8 +167,11 @@ impl AppState {
         if let Ok(mut guard) = self.active_world.write() {
             *guard = Some(world);
         }
-        // Clear stale demand/sim/transit/optimizer/baseline snapshots when switching cities
+        // Clear stale demand/sim/router/transit/optimizer/baseline snapshots when switching cities
         if let Ok(mut g) = self.active_sim_snapshot.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.active_router_cache.write() {
             *g = None;
         }
         if let Ok(mut g) = self.active_transit.write() {
