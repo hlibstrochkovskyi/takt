@@ -215,6 +215,7 @@ export function HudOverlay() {
     isochroneMode,
     isochroneResult,
     gtfsStatusMessage,
+    isImportingOsm,
     econParams,
     economicsSummary,
     optimizerOpen,
@@ -245,6 +246,7 @@ export function HudOverlay() {
     removeDepot,
     clearTransitNetwork,
     importGtfs,
+    importOsmTransit,
     selectLineForProfile,
     setIsochroneMode,
     setIsochroneDepS,
@@ -309,6 +311,7 @@ export function HudOverlay() {
       isochroneMode: s.isochroneMode,
       isochroneResult: s.isochroneResult,
       gtfsStatusMessage: s.gtfsStatusMessage,
+      isImportingOsm: s.isImportingOsm,
       econParams: s.econParams,
       economicsSummary: s.economicsSummary,
       optimizerOpen: s.optimizerOpen,
@@ -339,6 +342,7 @@ export function HudOverlay() {
       removeDepot: s.removeDepot,
       clearTransitNetwork: s.clearTransitNetwork,
       importGtfs: s.importGtfs,
+      importOsmTransit: s.importOsmTransit,
       selectLineForProfile: s.selectLineForProfile,
       setIsochroneMode: s.setIsochroneMode,
       setIsochroneDepS: s.setIsochroneDepS,
@@ -1090,6 +1094,15 @@ export function HudOverlay() {
                   title={`Network (${transitSnapshot?.lines.length ?? 0})`}
                   right={
                     <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={isImportingOsm || isSimulating || isIngesting}
+                        onClick={() => void importOsmTransit()}
+                        className="takt-btn-secondary rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-medium disabled:opacity-40"
+                        title="Import existing Tram, Light Rail, and Metro routes from OpenStreetMap as Locked Baseline"
+                      >
+                        {isImportingOsm ? "OSM…" : "+ OSM"}
+                      </button>
                       <button
                         type="button"
                         onClick={() => void importGtfs()}

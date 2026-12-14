@@ -237,6 +237,8 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
     cordonEnabled,
     cordonRadiusM,
     cordonTollUsd,
+    bikeAccessEnabled,
+    parkAndRideEnabled,
     setOptimizerOpen,
     updateEconParams,
     toggleOptMode,
@@ -246,6 +248,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
     setCordonEnabled,
     setCordonRadiusM,
     setCordonTollUsd,
+    setTransitAccess,
     runLockAndOptimize,
     cancelCurrentOptimizer,
     applyParetoAlt,
@@ -275,6 +278,8 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
       cordonEnabled: s.cordonEnabled,
       cordonRadiusM: s.cordonRadiusM,
       cordonTollUsd: s.cordonTollUsd,
+      bikeAccessEnabled: s.bikeAccessEnabled,
+      parkAndRideEnabled: s.parkAndRideEnabled,
       setOptimizerOpen: s.setOptimizerOpen,
       updateEconParams: s.updateEconParams,
       toggleOptMode: s.toggleOptMode,
@@ -284,6 +289,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
       setCordonEnabled: s.setCordonEnabled,
       setCordonRadiusM: s.setCordonRadiusM,
       setCordonTollUsd: s.setCordonTollUsd,
+      setTransitAccess: s.setTransitAccess,
       runLockAndOptimize: s.runLockAndOptimize,
       cancelCurrentOptimizer: s.cancelCurrentOptimizer,
       applyParetoAlt: s.applyParetoAlt,
@@ -488,7 +494,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
             valueDisplay={optMaxNewLines}
             value={optMaxNewLines}
             min={2}
-            max={10}
+            max={24}
             step={1}
             onChange={setOptMaxNewLines}
           />
@@ -501,6 +507,20 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
             max={80}
             step={8}
             onChange={setOptIterations}
+          />
+        </div>
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          <ToggleSwitch
+            label="Bike+Ride"
+            checked={bikeAccessEnabled}
+            disabled={isOptimizing || isSimulating}
+            onChange={(v) => void setTransitAccess(v, parkAndRideEnabled)}
+          />
+          <ToggleSwitch
+            label="Park & Ride"
+            checked={parkAndRideEnabled}
+            disabled={isOptimizing || isSimulating}
+            onChange={(v) => void setTransitAccess(bikeAccessEnabled, v)}
           />
         </div>
       </div>

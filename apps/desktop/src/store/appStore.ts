@@ -221,7 +221,12 @@ interface AppStoreState {
   removeTransitLine: (lineId: number) => Promise<void>;
   removeDepot: (depotId: number) => Promise<void>;
   clearTransitNetwork: () => Promise<void>;
+  isImportingOsm: boolean;
+  bikeAccessEnabled: boolean;
+  parkAndRideEnabled: boolean;
   importGtfs: () => Promise<void>;
+  importOsmTransit: () => Promise<void>;
+  setTransitAccess: (bike: boolean, pnr: boolean) => Promise<void>;
   selectLineForProfile: (lineId: number | null) => Promise<void>;
   setIsochroneMode: (mode: IsochroneMode) => Promise<void>;
   setIsochroneDepS: (depS: number) => Promise<void>;
@@ -334,8 +339,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   economicsSummary: null,
   optimizerOpen: false,
   optAllowedModes: ["Bus", "Brt", "Tram", "Metro"],
-  optMaxNewLines: 6,
+  optMaxNewLines: 10,
   optIterations: 48,
+  isImportingOsm: false,
+  bikeAccessEnabled: false,
+  parkAndRideEnabled: false,
   optWeights: {
     travel_time: 0.3,
     transit_share: 0.25,
@@ -462,6 +470,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         simRunProvenance: null,
         simStale: false,
         simPopulation: payload.stats.estimated_population || 60_000,
+        optMaxNewLines: Math.max(
+          6,
+          Math.min(20, Math.round(Math.sqrt(Math.max(1, payload.meta.area_km2)) * 2.1)),
+        ),
+        bikeAccessEnabled: false,
+        parkAndRideEnabled: false,
         demandBrushes: [],
         edgeLoads: null,
         baselineEdgeLoads: null,
@@ -552,6 +566,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         simRunProvenance: null,
         simStale: false,
         simPopulation: payload.stats.estimated_population || 60_000,
+        optMaxNewLines: Math.max(
+          6,
+          Math.min(20, Math.round(Math.sqrt(Math.max(1, payload.meta.area_km2)) * 2.1)),
+        ),
+        bikeAccessEnabled: false,
+        parkAndRideEnabled: false,
         demandBrushes: [],
         edgeLoads: null,
         baselineEdgeLoads: null,
@@ -646,6 +666,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         simRunProvenance: null,
         simStale: false,
         simPopulation: payload.stats.estimated_population || 60_000,
+        optMaxNewLines: Math.max(
+          6,
+          Math.min(20, Math.round(Math.sqrt(Math.max(1, payload.meta.area_km2)) * 2.1)),
+        ),
+        bikeAccessEnabled: false,
+        parkAndRideEnabled: false,
         demandBrushes: [],
         edgeLoads: null,
         baselineEdgeLoads: null,
@@ -725,6 +751,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         simRunProvenance: null,
         simStale: false,
         simPopulation: payload.stats.estimated_population || 60_000,
+        optMaxNewLines: Math.max(
+          6,
+          Math.min(20, Math.round(Math.sqrt(Math.max(1, payload.meta.area_km2)) * 2.1)),
+        ),
+        bikeAccessEnabled: false,
+        parkAndRideEnabled: false,
         demandBrushes: [],
         edgeLoads: null,
         baselineEdgeLoads: null,
@@ -1128,11 +1160,55 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         transitSnapshot: res.snapshot,
         selectedLineId: null,
         selectedLineProfile: null,
+        simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
         gtfsStatusMessage: `Imported ${res.imported_lines} lines (${res.imported_stops} stops, ${res.skipped_routes} skipped)`,
         error: null,
       }));
       void get().refreshEconomics();
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  importOsmTransit: async () => {
+    const { activeCity, isImportingOsm } = get();
+    if (!activeCity || isImportingOsm) {
+      if (!activeCity) set({ error: "Load or ingest a city before importing OSM transit." });
+      return;
+    }
+    set({ isImportingOsm: true, error: null, gtfsStatusMessage: "Fetching existing OSM tram/rail routes..." });
+    try {
+      const res = await api.importOsmTransit();
+      set((s) => ({
+        transitSnapshot: res.snapshot,
+        selectedLineId: null,
+        selectedLineProfile: null,
+        appliedParetoId: null,
+        simInputEpoch: s.simInputEpoch + 1,
+        simStale: s.simResult !== null,
+        isImportingOsm: false,
+        gtfsStatusMessage: `Imported ${res.imported_lines} existing OSM lines (${res.imported_stops} stops, locked)`,
+        error: null,
+      }));
+      void get().refreshEconomics();
+    } catch (err) {
+      set({ isImportingOsm: false, gtfsStatusMessage: null, error: String(err) });
+    }
+  },
+
+  setTransitAccess: async (bike, pnr) => {
+    if (!get().activeCity) return;
+    try {
+      const snapshot = await api.setTransitAccessOptions(bike, pnr);
+      set((s) => ({
+        bikeAccessEnabled: bike,
+        parkAndRideEnabled: pnr,
+        transitSnapshot: snapshot,
+        simInputEpoch: s.simInputEpoch + 1,
+        simStale: s.simResult !== null,
+        error: null,
+      }));
     } catch (err) {
       set({ error: String(err) });
     }

@@ -73,6 +73,10 @@ pub fn compute_weighted_score(
     if validation.error_count > 0 {
         score -= 500.0 + (validation.error_count as f64) * 150.0;
     }
+    // Gentle engineering-cleanliness penalty for soft warnings (sharp curves, narrow roads)
+    if validation.warning_count > 0 {
+        score -= (validation.warning_count as f64) * 1.15;
+    }
     if !econ.within_budget {
         let over_c = (econ.capex_utilization_pct - 100.0).max(0.0);
         let over_o = (econ.opex_utilization_pct - 100.0).max(0.0);

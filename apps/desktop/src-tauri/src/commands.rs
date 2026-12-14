@@ -1084,6 +1084,193 @@ pub async fn import_gtfs_cmd(
     })
 }
 
+/// Queries OpenStreetMap Overpass for existing `tram`, `light_rail`, and `subway` relations
+/// inside the active city's bbox and imports them as `ExistingLocked` Baseline A lines!
+#[tauri::command]
+pub async fn import_osm_transit_cmd(
+    state: State<'_, AppState>,
+) -> Result<GtfsImportDto, String> {
+    let (city_rev, _) = state.current_revisions();
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let world_bg = Arc::clone(&world);
+    let tile_cache = state.store.tile_cache().clone();
+    let current_net = state.current_transit();
+
+    let (net, imported_lines, skipped_routes) = tokio::task::spawn_blocking(move || {
+        let cancel = city_ingest::CancelFlag::new();
+        let drafts = city_ingest::fetch_osm_transit_routes(
+            &world_bg.meta.bbox,
+            &tile_cache,
+            &cancel,
+        )
+        .map_err(|e| e.to_string())?;
+
+        if drafts.is_empty() {
+            return Err(
+                "No existing OSM tram, light_rail, or subway relations found in this zone.".into(),
+            );
+        }
+
+        let mut net = TransitNetwork {
+            bike_access_enabled: current_net.bike_access_enabled,
+            park_and_ride_enabled: current_net.park_and_ride_enabled,
+            ..Default::default()
+        };
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        let mut mode_has_lines = [false; 4];
+
+        for d in drafts {
+            let mode = match d.mode.as_str() {
+                "Metro" => TransitMode::Metro,
+                _ => TransitMode::Tram,
+            };
+            let waypoints: Vec<core_types::MetersXY> = d
+                .stop_lonlats
+                .iter()
+                .map(|&ll| world_bg.meta.proj.to_local(ll))
+                .collect();
+            let ded = mode == TransitMode::Tram;
+            let tsp = mode == TransitMode::Tram;
+            if net
+                .add_line_from_waypoints_opts(
+                    &world_bg,
+                    d.name,
+                    mode,
+                    &waypoints,
+                    ded,
+                    tsp,
+                    LockState::ExistingLocked,
+                    d.color,
+                    false,
+                )
+                .is_some()
+            {
+                if let Some(line) = net.lines.last_mut() {
+                    line.service = if mode == TransitMode::Metro {
+                        transit_model::ServiceProfile {
+                            peak_headway_s: 240,
+                            offpeak_headway_s: 360,
+                            night_headway_s: None,
+                        }
+                    } else {
+                        transit_model::ServiceProfile {
+                            peak_headway_s: 420,
+                            offpeak_headway_s: 600,
+                            night_headway_s: Some(1800),
+                        }
+                    };
+                }
+                mode_has_lines[mode as usize] = true;
+                added += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+
+        if added == 0 {
+            return Err("OSM transit routes could not be snapped onto the local street graph.".into());
+        }
+
+        // Add existing baseline depots so imported existing lines pass fleet/depot validation with $0 new CAPEX
+        for mode in [TransitMode::Tram, TransitMode::Metro] {
+            if !mode_has_lines[mode as usize] {
+                continue;
+            }
+            let total_fleet: u32 = net
+                .lines
+                .iter()
+                .filter(|l| l.mode == mode)
+                .map(|l| {
+                    let ow = l.free_flow_one_way_time_s(&world_bg, &net.stops);
+                    l.fleet_requirement(ow).1
+                })
+                .sum();
+            let cap = ((total_fleet as f32) * 1.25).ceil().max(15.0) as u32;
+            let did = net.add_depot_raw(
+                &world_bg,
+                format!("Existing {mode:?} Depot"),
+                mode,
+                core_types::MetersXY::new(0.0, 0.0),
+                cap,
+                true,
+            );
+            for l in &mut net.lines {
+                if l.mode == mode && l.depot_id.is_none() {
+                    l.depot_id = Some(did);
+                }
+            }
+        }
+
+        net.rebuild_transfers();
+        Ok::<_, String>((net, added, skipped))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if state.current_revisions().0 != city_rev {
+        return Err("OSM transit import discarded because the active city changed.".into());
+    }
+    let imported_stops = net.stops.len();
+    let snapshot = build_transit_snapshot(&world, &net);
+    {
+        let mut guard = state
+            .active_transit
+            .write()
+            .map_err(|_| "transit lock poisoned".to_string())?;
+        *guard = net;
+    }
+    state.bump_network_revision();
+
+    Ok(GtfsImportDto {
+        snapshot,
+        imported_lines,
+        imported_stops,
+        skipped_routes,
+    })
+}
+
+/// Updates multimodal first/last-mile access options (`Bike+Ride` and `Park & Ride`) on the active network.
+#[tauri::command]
+pub fn set_transit_access_options(
+    bike_access_enabled: bool,
+    park_and_ride_enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<TransitNetworkSnapshotDto, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let mut guard = state
+        .active_transit
+        .write()
+        .map_err(|_| "transit lock poisoned".to_string())?;
+    guard.bike_access_enabled = bike_access_enabled;
+    guard.park_and_ride_enabled = park_and_ride_enabled;
+
+    // Update terminus Park-and-Ride flags on existing lines
+    let mut terminus_stops = std::collections::BTreeSet::new();
+    for l in &guard.lines {
+        if matches!(l.mode, TransitMode::Metro | TransitMode::Tram | TransitMode::Brt) {
+            if let Some(&first) = l.forward_stops.first() {
+                terminus_stops.insert(first.0);
+            }
+            if let Some(&last) = l.forward_stops.last() {
+                terminus_stops.insert(last.0);
+            }
+        }
+    }
+    for st in &mut guard.stops {
+        let is_term = terminus_stops.contains(&st.id.0);
+        let dist_from_center = (st.xy.x * st.xy.x + st.xy.y * st.xy.y).sqrt();
+        st.is_park_and_ride = park_and_ride_enabled && is_term && dist_from_center >= 1400.0;
+    }
+
+    state.bump_network_revision();
+    Ok(build_transit_snapshot(&world, &guard))
+}
+
 #[tauri::command]
 pub async fn get_line_vertical_profile(
     line_id: u16,
@@ -1516,7 +1703,7 @@ pub async fn run_optimizer_cmd(
             econ: req.econ.to_econ_config(),
             weights: req.weights,
             allowed_modes: req.allowed_modes,
-            max_new_lines: req.max_new_lines.clamp(1, 10),
+            max_new_lines: req.max_new_lines.clamp(1, 24),
             max_iterations: req.max_iterations.clamp(8, 120),
             pareto_count: req.pareto_count.clamp(2, 6),
             seed: req.seed,

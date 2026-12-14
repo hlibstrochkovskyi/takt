@@ -17,7 +17,8 @@ pub use modes::{
     TransitMode, ESCALATOR_VERTICAL_SPEED_MPS,
 };
 pub use network::{
-    estimate_depot_land_multiplier, route_surface_edges, snap_to_road_node, Depot, LockState,
+    compute_surface_scc_mask, estimate_depot_land_multiplier, precompute_auto_spaced_line,
+    route_surface_edges, snap_to_road_node, Depot, LockState, PrecomputedLineTemplate,
     ServiceProfile, Station, TransferLink, TransitLine, TransitNetwork,
 };
 pub use validator::{validate_transit_network, EngineeringIssue, IssueSeverity, ValidationReport};

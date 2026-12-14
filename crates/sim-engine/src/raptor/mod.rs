@@ -1,4 +1,4 @@
-use crate::common::{routing_period, NUM_ROUTING_PERIODS};
+use crate::common::{mode_in_vehicle_comfort_mult, routing_period, NUM_ROUTING_PERIODS};
 use core_types::{CityWorld, EdgeId, LineId, MetersXY, StopId};
 use rstar::{PointDistance, RTree, RTreeObject, AABB};
 use transit_model::{
@@ -393,7 +393,7 @@ impl RaptorNetwork {
             }
         }
 
-        let transfer_penalty_s = 210.0f32;
+        let transfer_penalty_s = 180.0f32;
         let num_routes = self.routes.len();
         let mut prev_gen = vec![f32::INFINITY; n];
         let mut prev_clock = vec![f32::INFINITY; n];
@@ -448,6 +448,8 @@ impl RaptorNetwork {
                 route_min_pos[r_idx as usize] = u16::MAX;
                 let route = &self.routes[r_idx as usize];
 
+                let mode_comfort = mode_in_vehicle_comfort_mult(route.mode);
+
                 // Active boarded state: (board_pos, board_stop, board_period, b_gen_with_wait, b_clock_with_wait, b_round, b_via_xfer, acc_gen_inveh, acc_clock_inveh)
                 let mut boarded: Option<(u16, StopId, usize, f32, f32, u8, bool, f32, f32)> = None;
 
@@ -455,15 +457,15 @@ impl RaptorNetwork {
                     let sid = route.stops[pos];
                     let si = sid.as_usize();
 
-                    // Advance on-board in-vehicle time & multiplicative crowding discomfort across segment (pos-1 -> pos)
+                    // Advance on-board in-vehicle time, empirical mode comfort, & multiplicative crowding discomfort across segment (pos-1 -> pos)
                     if pos > 0 {
                         if let Some(ref mut b) = boarded {
                             let bp = b.2;
                             let cum_t = &route.cum_time_by_period[bp];
                             let seg_dt = (cum_t[pos] - cum_t[pos - 1]).max(0.0);
                             let mult = route.seg_crowd_mult_by_period[bp][pos - 1];
-                            b.7 += seg_dt * mult; // Generalized in-vehicle time (includes crowding discomfort)
-                            b.8 += seg_dt; // Pure clock in-vehicle time (NO fake crowding time)
+                            b.7 += seg_dt * mode_comfort * mult; // Generalized in-vehicle time (comfort + crowding)
+                            b.8 += seg_dt; // Pure clock in-vehicle time (NO fake time distortion)
                         }
                     }
 

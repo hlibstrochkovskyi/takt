@@ -1,5 +1,82 @@
 use crate::common::config::{SimConfig, NUM_ROUTING_PERIODS};
+use core_types::{CityWorld, MetersXY};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use transit_model::TransitMode;
+
+/// Spatial 250m grid of local building floor-area density (m²/km²) used to model realistic
+/// destination parking search + egress + tariff friction symmetrically in BOTH Meso and FastEval!
+/// On synthetic grids with zero buildings, falls back smoothly to flat `cfg.car_parking_overhead_s`.
+#[derive(Debug, Clone, Default)]
+pub struct ParkingDensityGrid {
+    cell_gfa_m2: HashMap<(i32, i32), f32>,
+    has_buildings: bool,
+}
+
+impl ParkingDensityGrid {
+    const CELL_M: f32 = 250.0;
+
+    pub fn build(world: &CityWorld) -> Self {
+        if world.buildings.is_empty() {
+            return Self::default();
+        }
+        let mut cell_gfa_m2: HashMap<(i32, i32), f32> =
+            HashMap::with_capacity((world.buildings.len() / 8).max(64));
+        let inv = 1.0 / Self::CELL_M;
+        for b in &world.buildings {
+            let cx = (b.centroid.x * inv).floor() as i32;
+            let cy = (b.centroid.y * inv).floor() as i32;
+            let gfa = (b.footprint_area_m2.max(20.0)) * (b.levels.max(1.0));
+            *cell_gfa_m2.entry((cx, cy)).or_insert(0.0) += gfa;
+        }
+        Self {
+            cell_gfa_m2,
+            has_buildings: true,
+        }
+    }
+
+    /// Returns destination-specific car parking/access overhead in seconds.
+    /// - Empty/synthetic world: exact `base_s`
+    /// - Low-density suburb (<= 120k m²/km²): `0.85 * base_s` (~3.4 min)
+    /// - Medium urban district (~350k m²/km²): `1.10 * base_s` (~4.4 min)
+    /// - Dense European CBD core (>= 1.2M m²/km²): `1.85 * base_s` (~7.4 min, search + walk + meter equiv)
+    #[inline]
+    pub fn overhead_s(&self, dest_xy: MetersXY, base_s: f32) -> f32 {
+        if !self.has_buildings {
+            return base_s;
+        }
+        let inv = 1.0 / Self::CELL_M;
+        let cx = (dest_xy.x * inv).floor() as i32;
+        let cy = (dest_xy.y * inv).floor() as i32;
+        // 3x3 smoothed neighborhood = 750m x 750m = 0.5625 km²
+        let mut gfa_sum = 0.0f32;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(&v) = self.cell_gfa_m2.get(&(cx + dx, cy + dy)) {
+                    gfa_sum += v;
+                }
+            }
+        }
+        let density_m2_per_km2 = gfa_sum / 0.5625;
+        let t = ((density_m2_per_km2 - 120_000.0) / 1_080_000.0).clamp(0.0, 1.0);
+        // Smoothstep ramp from 0.85x (suburban) to 1.85x (dense CBD core)
+        let s = t * t * (3.0 - 2.0 * t);
+        base_s * (0.85 + 1.00 * s)
+    }
+}
+
+/// Empirical perceived in-vehicle time multiplier by transit mode (TRB TCRP 118 / ETH Zurich VSS).
+/// Reflects smoother ride quality, legibility, and reliability of guided rail vs mixed-traffic bus.
+/// Affects generalized behavioral choice ONLY (never alters physical clock travel time!).
+#[inline]
+pub const fn mode_in_vehicle_comfort_mult(mode: TransitMode) -> f32 {
+    match mode {
+        TransitMode::Bus => 1.00,
+        TransitMode::Brt => 0.96,
+        TransitMode::Tram => 0.92,
+        TransitMode::Metro => 0.88,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -46,7 +123,17 @@ pub fn bpr_travel_time_s(free_flow_s: f32, volume_vph: f32, capacity_vph: f32) -
 /// Computes generalized cost in equivalent minutes for Car travel (in-vehicle + parking + monetary cost).
 #[inline]
 pub fn car_generalized_cost_min(in_vehicle_s: f32, cfg: &SimConfig) -> f32 {
-    (in_vehicle_s + cfg.car_parking_overhead_s + cfg.car_monetary_equiv_s) / 60.0
+    car_generalized_cost_with_parking_min(in_vehicle_s, cfg.car_parking_overhead_s, cfg)
+}
+
+/// Computes generalized cost in equivalent minutes for Car travel with location-specific parking overhead.
+#[inline]
+pub fn car_generalized_cost_with_parking_min(
+    in_vehicle_s: f32,
+    parking_overhead_s: f32,
+    cfg: &SimConfig,
+) -> f32 {
+    (in_vehicle_s + parking_overhead_s + cfg.car_monetary_equiv_s) / 60.0
 }
 
 /// Computes Congestion Pricing Cordon equivalent time penalty in minutes for a car trip

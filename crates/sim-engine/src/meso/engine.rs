@@ -1,7 +1,7 @@
 use crate::common::{
-    car_cordon_toll_min, car_generalized_cost_min, mnl_choose_3mode, routing_period,
-    transit_generalized_cost_min, walk_generalized_cost_min, LineRidershipSummary, SimConfig,
-    SimMetrics, TravelMode, NUM_ROUTING_PERIODS, NUM_TIME_BINS,
+    car_cordon_toll_min, car_generalized_cost_with_parking_min, mnl_choose_3mode, routing_period,
+    transit_generalized_cost_min, walk_generalized_cost_min, LineRidershipSummary,
+    ParkingDensityGrid, SimConfig, SimMetrics, TravelMode, NUM_ROUTING_PERIODS, NUM_TIME_BINS,
 };
 use crate::error::SimError;
 use crate::meso::road_queues::{
@@ -444,6 +444,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
         3
     };
     let mut agent_planned = vec![false; max_agent_id + 1];
+    let parking_grid = ParkingDensityGrid::build(world);
 
     for iter in 0..config.equilibrium_iters {
         if is_cancelled() {
@@ -694,11 +695,14 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 let o_xy = world.graph.node_xy[demand.trips.origin_node[ti].as_usize()];
                 let d_xy = world.graph.node_xy[demand.trips.dest_node[ti].as_usize()];
                 let cordon_min = car_cordon_toll_min(o_xy, d_xy, config);
+                let park_s = parking_grid.overhead_s(d_xy, config.car_parking_overhead_s);
                 let car_cost = primary_keys
                     .binary_search(&key)
                     .ok()
                     .and_then(|idx| primary_dists[idx])
-                    .map(|car_s| car_generalized_cost_min(car_s, config) + cordon_min);
+                    .map(|car_s| {
+                        car_generalized_cost_with_parking_min(car_s, park_s, config) + cordon_min
+                    });
                 let transit_cost = transit_opts_ref
                     .get(ti)
                     .and_then(|o| o.as_ref())
@@ -814,11 +818,14 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 let o_xy = world.graph.node_xy[demand.trips.origin_node[ti].as_usize()];
                 let d_xy = world.graph.node_xy[demand.trips.dest_node[ti].as_usize()];
                 let cordon_min = car_cordon_toll_min(o_xy, d_xy, config);
+                let park_s = parking_grid.overhead_s(d_xy, config.car_parking_overhead_s);
                 let car_cost = primary_keys
                     .binary_search(&ckey)
                     .ok()
                     .and_then(|idx| primary_dists[idx])
-                    .map(|car_s| car_generalized_cost_min(car_s, config) + cordon_min);
+                    .map(|car_s| {
+                        car_generalized_cost_with_parking_min(car_s, park_s, config) + cordon_min
+                    });
                 let walk_cost = wt.map(|ws| walk_generalized_cost_min(ws, config));
                 let transit_cost = transit_opts_ref
                     .get(ti)
@@ -1513,9 +1520,11 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     let realized_s = (arr - dep_s).max(1) as f32;
                     let dist_m = plan.car_dist_m as f64;
                     let ff_s = plan.car_ff_s as f64;
-                    // Apples-to-apples door-to-door trip time (driving + parking/access overhead),
+                    let d_xy = world.graph.node_xy[demand.trips.dest_node[ti].as_usize()];
+                    let park_s = parking_grid.overhead_s(d_xy, config.car_parking_overhead_s);
+                    // Apples-to-apples door-to-door trip time (driving + density-scaled parking/access),
                     // while `car_time_sum_s` and `hourly_time_s` track pure on-road driving speed.
-                    let door_s = realized_s + config.car_parking_overhead_s;
+                    let door_s = realized_s + park_s;
                     trip_duration_s[ti] = door_s;
                     all_times_s.push(door_s);
                     car_time_sum_s += realized_s as f64;
@@ -1524,7 +1533,9 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     hourly_dist_m[h] += dist_m;
                     hourly_time_s[h] += realized_s as f64;
                 } else {
-                    trip_duration_s[ti] = plan.car_ff_s + config.car_parking_overhead_s;
+                    let d_xy = world.graph.node_xy[demand.trips.dest_node[ti].as_usize()];
+                    let park_s = parking_grid.overhead_s(d_xy, config.car_parking_overhead_s);
+                    trip_duration_s[ti] = plan.car_ff_s + park_s;
                 }
             }
             TravelMode::Walk => {

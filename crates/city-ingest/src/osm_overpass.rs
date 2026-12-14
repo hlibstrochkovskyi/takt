@@ -536,6 +536,202 @@ pub(crate) fn assemble_water_relations(
     }
 }
 
+/// Parsed existing rail/tram/subway transit route imported from OpenStreetMap `type=route` relations.
+#[derive(Debug, Clone)]
+pub struct OsmTransitRouteDraft {
+    pub name: String,
+    /// `"Metro"` for `subway`, `"Tram"` for `tram` / `light_rail`.
+    pub mode: String,
+    pub color: Option<[u8; 3]>,
+    pub stop_lonlats: Vec<LonLat>,
+}
+
+fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
+    let hex = s.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+/// Queries OpenStreetMap Overpass (cached on disk, 5 resilient mirrors) for existing
+/// `tram`, `light_rail`, and `subway` route relations inside `bbox`, deduplicating bidirectional
+/// variants and extracting ordered stop coordinates for Locked Baseline A import!
+pub fn fetch_osm_transit_routes(
+    bbox: &BBox,
+    cache: &TileCache,
+    cancel: &CancelFlag,
+) -> Result<Vec<OsmTransitRouteDraft>, IngestError> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .user_agent("TaktUrbanTransitSimulator/2.0 (desktop; open-source)")
+        .build()
+        .map_err(|e| IngestError::Network(e.to_string()))?;
+
+    let mut mirrors: Vec<&str> = Vec::with_capacity(OVERPASS_MIRRORS.len() + 1);
+    if bbox_in_switzerland(bbox) {
+        mirrors.push(OVERPASS_CH_MIRROR);
+    }
+    mirrors.extend_from_slice(OVERPASS_MIRRORS);
+
+    let b = bbox.expand_meters(250.0);
+    let query = format!(
+        "[out:json][timeout:45];\
+        (relation[\"type\"=\"route\"][\"route\"~\"^(tram|light_rail|subway)$\"]({:.6},{:.6},{:.6},{:.6}););\
+        out body;\
+        >;\
+        out skel qt;",
+        b.min_lat, b.min_lon, b.max_lat, b.max_lon
+    );
+
+    let resp = query_overpass_cached(&client, cache, cancel, &query, "transit_routes", &mirrors)?;
+
+    let mut nodes: BTreeMap<i64, LonLat> = BTreeMap::new();
+    let mut ways_raw: Vec<(i64, Vec<i64>)> = Vec::new();
+    let mut rels: Vec<OverpassElement> = Vec::new();
+
+    for el in resp.elements {
+        match el.kind.as_str() {
+            "node" => {
+                if let (Some(lat), Some(lon)) = (el.lat, el.lon) {
+                    nodes.insert(el.id, LonLat::new(lon, lat));
+                }
+            }
+            "way" => {
+                ways_raw.push((el.id, el.nodes));
+            }
+            "relation" => {
+                rels.push(el);
+            }
+            _ => {}
+        }
+    }
+
+    let mut way_centers: BTreeMap<i64, LonLat> = BTreeMap::new();
+    for (wid, nids) in ways_raw {
+        let mut sx = 0.0f64;
+        let mut sy = 0.0f64;
+        let mut cnt = 0u32;
+        for nid in nids {
+            if let Some(ll) = nodes.get(&nid) {
+                sx += ll.lon;
+                sy += ll.lat;
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            way_centers.insert(wid, LonLat::new(sx / (cnt as f64), sy / (cnt as f64)));
+        }
+    }
+
+    let proj = core_types::LocalProj::from_origin(bbox.center());
+    let clip_box = bbox.expand_meters(250.0);
+
+    // Deduplicate bidirectional variants by `(mode, canonical_ref)` keeping the variant with the most stops inside bbox
+    let mut best_by_key: BTreeMap<(String, String), OsmTransitRouteDraft> = BTreeMap::new();
+
+    for rel in rels {
+        let route_tag = rel.tags.get("route").map(|s| s.as_str()).unwrap_or("");
+        let mode = match route_tag {
+            "subway" => "Metro",
+            "tram" | "light_rail" => "Tram",
+            _ => continue,
+        };
+        let ref_str = rel
+            .tags
+            .get("ref")
+            .or_else(|| rel.tags.get("name"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{mode}-{}", rel.id));
+
+        let mut stop_pts: Vec<LonLat> = Vec::new();
+        let mut platform_pts: Vec<LonLat> = Vec::new();
+
+        for m in &rel.members {
+            let role = m.role.as_str();
+            let is_stop = role == "stop" || role.starts_with("stop_");
+            let is_plat = role == "platform" || role.starts_with("platform_");
+            if !is_stop && !is_plat {
+                continue;
+            }
+            let ll_opt = match m.kind.as_str() {
+                "node" => nodes.get(&m.ref_id).copied(),
+                "way" => way_centers.get(&m.ref_id).copied(),
+                _ => None,
+            };
+            let Some(ll) = ll_opt else { continue };
+            if ll.lon < clip_box.min_lon
+                || ll.lon > clip_box.max_lon
+                || ll.lat < clip_box.min_lat
+                || ll.lat > clip_box.max_lat
+            {
+                continue;
+            }
+            if is_stop {
+                stop_pts.push(ll);
+            } else {
+                platform_pts.push(ll);
+            }
+        }
+
+        let raw_pts = if stop_pts.len() >= 2 {
+            stop_pts
+        } else {
+            platform_pts
+        };
+        if raw_pts.len() < 2 {
+            continue;
+        }
+
+        // Deduplicate consecutive points closer than 120m
+        let mut clean_pts: Vec<LonLat> = Vec::with_capacity(raw_pts.len());
+        let mut last_xy: Option<core_types::MetersXY> = None;
+        for ll in raw_pts {
+            let xy = proj.to_local(ll);
+            if last_xy.map(|p| p.distance_to(xy) >= 120.0).unwrap_or(true) {
+                clean_pts.push(ll);
+                last_xy = Some(xy);
+            }
+        }
+        if clean_pts.len() < 2 {
+            continue;
+        }
+
+        let key = (mode.to_string(), ref_str.to_ascii_lowercase());
+        let replace = match best_by_key.get(&key) {
+            None => true,
+            Some(prev) => clean_pts.len() > prev.stop_lonlats.len(),
+        };
+        if replace {
+            let color = rel.tags.get("colour").and_then(|c| parse_hex_color(c));
+            let prefix = if mode == "Metro" { "M" } else { "T" };
+            let display_name = if ref_str.len() <= 8 {
+                format!("{prefix}{ref_str}")
+            } else {
+                ref_str.chars().take(16).collect()
+            };
+            best_by_key.insert(
+                key,
+                OsmTransitRouteDraft {
+                    name: display_name,
+                    mode: mode.to_string(),
+                    color,
+                    stop_lonlats: clean_pts,
+                },
+            );
+        }
+    }
+
+    let mut out: Vec<OsmTransitRouteDraft> = best_by_key.into_values().collect();
+    out.sort_by(|a, b| b.stop_lonlats.len().cmp(&a.stop_lonlats.len()));
+    out.truncate(16);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

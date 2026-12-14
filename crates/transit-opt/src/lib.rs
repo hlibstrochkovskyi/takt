@@ -10,8 +10,9 @@ pub use config::{
     OptimizerProgress, ParetoAlternative, PreviewLine, ScenarioDiff,
 };
 pub use corridors::{
-    discover_candidate_corridors, find_best_depot_site, pick_depot_site_near,
-    precompute_depot_sites, CandidateCorridor, CorridorRole,
+    corridor_role_allows_mode, discover_candidate_corridors, discover_candidate_corridors_with_flows,
+    discover_major_hubs, find_best_depot_site, pick_depot_site_near, precompute_depot_sites,
+    CandidateCorridor, CorridorRole, CorridorRouteCache,
 };
 pub use policy::{parse_json_mlp, parse_onnx_mlp, Activation, DenseLayer, MlpPolicy, PolicySummary};
 pub use rl_env::{

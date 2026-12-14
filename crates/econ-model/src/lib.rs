@@ -194,16 +194,18 @@ pub fn evaluate_economics(
                     (infra * reg, st_cost * reg, fleet)
                 }
                 TransitMode::Tram => {
-                    let track_rate = if line.dedicated_lane { 28.0 } else { 18.0 };
+                    // Calibrated to Central European modern LRT/tramway benchmarks (e.g. German VDV / Stadler TINA):
+                    // ~$18M/km dedicated green-track double track, ~$11M/km street-running, ~$0.65M/platform, ~$3.2M/tram.
+                    let track_rate = if line.dedicated_lane { 18.0 } else { 11.0 };
                     let tsp_cost = if line.tsp_enabled {
-                        one_way_len_km * 0.35
+                        one_way_len_km * 0.30
                     } else {
                         0.0
                     };
-                    let turnback = if line.has_turnback_sidings { 3.0 } else { 0.0 };
+                    let turnback = if line.has_turnback_sidings { 2.0 } else { 0.0 };
                     let infra = (one_way_len_km * track_rate + tsp_cost + turnback) * reg;
-                    let stations = num_stops * 1.2 * reg;
-                    let fleet = (total_fleet as f64) * 3.8; // Low-floor articulated tram
+                    let stations = num_stops * 0.65 * reg;
+                    let fleet = (total_fleet as f64) * 3.2; // Low-floor articulated tram (e.g. Stadler TINA)
                     (infra, stations, fleet)
                 }
                 TransitMode::Brt => {
@@ -251,7 +253,7 @@ pub fn evaluate_economics(
         //   e-BRT ~1.4 kWh/km -> 0.42 kg/km; e-Bus ~1.15 kWh/km -> 0.35 kg/km.
         let (opex_per_vkm_usd, fixed_km_m, fixed_station_m, co2_kg_per_vkm) = match line.mode {
             TransitMode::Metro => (14.5, 0.85, 0.55, 4.80),
-            TransitMode::Tram => (9.2, 0.22, 0.04, 1.14),
+            TransitMode::Tram => (7.8, 0.16, 0.025, 1.14),
             TransitMode::Brt => (6.4, 0.09, 0.03, 0.42),
             TransitMode::Bus => (5.1, 0.01, 0.005, 0.35),
         };

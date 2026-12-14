@@ -40,6 +40,8 @@ pub fn run() {
             commands::delete_depot,
             commands::clear_transit,
             commands::import_gtfs_cmd,
+            commands::import_osm_transit_cmd,
+            commands::set_transit_access_options,
             commands::get_line_vertical_profile,
             commands::compute_isochrone_cmd,
             commands::evaluate_transit_economics,

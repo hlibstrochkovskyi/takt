@@ -9,6 +9,7 @@ pub mod progress;
 pub mod water;
 
 pub use error::IngestError;
+pub use osm_overpass::{fetch_osm_transit_routes, OsmTransitRouteDraft};
 pub use progress::{CancelFlag, IngestProgress, IngestStage, ProgressSink};
 
 use crate::buildings::extract_buildings_and_pois;

@@ -260,6 +260,20 @@ export async function importGtfsZip(path: string): Promise<GtfsImportDto> {
   return invoke<GtfsImportDto>("import_gtfs_cmd", { path });
 }
 
+export async function importOsmTransit(): Promise<GtfsImportDto> {
+  return invoke<GtfsImportDto>("import_osm_transit_cmd");
+}
+
+export async function setTransitAccessOptions(
+  bikeAccessEnabled: boolean,
+  parkAndRideEnabled: boolean,
+): Promise<TransitNetworkSnapshotDto> {
+  return invoke<TransitNetworkSnapshotDto>("set_transit_access_options", {
+    bikeAccessEnabled,
+    parkAndRideEnabled,
+  });
+}
+
 export async function getLineVerticalProfile(
   lineId: number,
 ): Promise<LineProfileDto | null> {
