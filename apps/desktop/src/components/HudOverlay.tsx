@@ -849,15 +849,25 @@ export function HudOverlay() {
                     <span className="font-mono text-sky-300">
                       {simPopulation.toLocaleString()}
                       {(() => {
-                        const brushed = demandBrushes.reduce(
+                        const rawBrushed = demandBrushes.reduce(
                           (acc, b) => acc + Math.round(Math.max(0, b.brush.added_residents)),
                           0,
                         );
-                        return brushed > 0 ? (
-                          <span className="ml-1 text-amber-300" title="Additional residents added by active demand brushes">
-                            (+{(brushed / 1000).toFixed(1)}k)
+                        const applied = Math.min(650_000, simPopulation + rawBrushed) - simPopulation;
+                        if (applied <= 0) return null;
+                        const capped = simPopulation + rawBrushed > 650_000;
+                        return (
+                          <span
+                            className="ml-1 text-amber-300"
+                            title={
+                              capped
+                                ? "Additional residents added by demand brushes (clamped at 650k cap)"
+                                : "Additional residents added by active demand brushes"
+                            }
+                          >
+                            (+{(applied / 1000).toFixed(1)}k{capped ? " cap" : ""})
                           </span>
-                        ) : null;
+                        );
                       })()}
                     </span>
                   </div>

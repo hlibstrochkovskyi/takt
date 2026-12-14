@@ -23,12 +23,13 @@ fn min_vertex_deflection_radius_m(pts: &[MetersXY]) -> (f32, Option<MetersXY>) {
             continue;
         }
         let cos_t = ((ux * vx + uy * vy) / (a * b)).clamp(-1.0, 1.0);
-        let theta = cos_t.acos(); // 0 = straight, pi = 180 deg U-turn
-        if theta < 0.04 {
+        if cos_t > 0.9992 {
             continue; // Essentially straight (< 2.3 deg)
         }
-        let half_tan = (0.5 * theta).tan().max(1e-4);
-        let r_max = (0.5 * a.min(b)) / half_tan;
+        // Exact algebraically safe identity for `0.5 * min(a, b) / tan(theta / 2)`:
+        // avoids `f32::tan(pi/2)` sign-flip overflow on exact 180-degree reversals!
+        let cot_half = ((1.0 + cos_t).max(0.0) / (1.0 - cos_t).max(1e-6)).sqrt();
+        let r_max = 0.5 * a.min(b) * cot_half;
         if r_max < min_r {
             min_r = r_max;
             worst_xy = Some(w[1]);
@@ -59,10 +60,11 @@ fn sample_polyline_at_s(pts: &[MetersXY], cum_s: &[f32], target_s: f32) -> Meter
 }
 
 /// Computes minimum street-alignment horizontal curve radius over a physical vehicle-scale
-/// arc-length chord window `±chord_m` using the inscribed circular tangent formula
-/// `R = (0.5 * chord_m) / tan(theta / 2)`. This equals the true radius on smooth curves,
-/// collapses cleanly toward 0m on 180° hairpins, and eliminates false-positive `2m` radii
-/// from 1–4m OSM crosswalk/intersection digitization nodes.
+/// arc-length chord window `±chord_m` using the algebraically safe tangent formula
+/// `R = 0.5 * eff_chord * sqrt((1 + cos_t) / (1 - cos_t))`.
+/// - Exact `R = 0.0m` on 180° collinear reversals (immune to `f32::tan(pi/2)` sign flip!).
+/// - Clamps cleanly near polyline endpoints so sharp turns near termini are never skipped.
+/// - Eliminates false-positive `2m` radii from 1–4m OSM crosswalk/intersection digitization nodes.
 pub(crate) fn min_surface_chord_radius_m(pts: &[MetersXY], chord_m: f32) -> (f32, Option<MetersXY>) {
     if pts.len() < 3 {
         return (f32::INFINITY, None);
@@ -74,38 +76,52 @@ pub(crate) fn min_surface_chord_radius_m(pts: &[MetersXY], chord_m: f32) -> (f32
         cum_s.push(cum_s.last().copied().unwrap_or(0.0) + d);
     }
     let total_s = *cum_s.last().unwrap_or(&0.0);
-    if total_s < chord_m * 2.0 + 1.0 {
+    if total_s < 8.0 {
         return (f32::INFINITY, None);
     }
 
-    let step = (chord_m * 0.25).max(4.0);
-    let mut s = chord_m;
+    let eff_chord = chord_m.min(total_s * 0.45).max(4.0);
+    let step = (eff_chord * 0.25).max(4.0);
     let mut min_r = f32::INFINITY;
     let mut worst_xy = None;
-    while s <= total_s - chord_m {
-        let p0 = sample_polyline_at_s(pts, &cum_s, s - chord_m);
+
+    let mut eval_at = |s: f32| {
+        let half = eff_chord.min(s).min(total_s - s);
+        if half < 3.0 {
+            return;
+        }
+        let p0 = sample_polyline_at_s(pts, &cum_s, s - half);
         let p1 = sample_polyline_at_s(pts, &cum_s, s);
-        let p2 = sample_polyline_at_s(pts, &cum_s, s + chord_m);
+        let p2 = sample_polyline_at_s(pts, &cum_s, s + half);
         let ux = p1.x - p0.x;
         let uy = p1.y - p0.y;
         let vx = p2.x - p1.x;
         let vy = p2.y - p1.y;
         let a = (ux * ux + uy * uy).sqrt();
         let b = (vx * vx + vy * vy).sqrt();
-        if a > 1.0 && b > 1.0 {
+        if a > 0.5 && b > 0.5 {
             let cos_t = ((ux * vx + uy * vy) / (a * b)).clamp(-1.0, 1.0);
-            let theta = cos_t.acos();
-            if theta >= 0.04 {
-                let half_tan = (0.5 * theta).tan().max(1e-4);
-                let r = (0.5 * chord_m) / half_tan;
+            if cos_t <= 0.9992 {
+                let cot_half = ((1.0 + cos_t).max(0.0) / (1.0 - cos_t).max(1e-6)).sqrt();
+                let r = 0.5 * half * cot_half;
                 if r < min_r {
                     min_r = r;
                     worst_xy = Some(p1);
                 }
             }
         }
+    };
+
+    // Sample uniformly along arc length AND directly at interior polyline vertices
+    let mut s = 6.0f32.min(total_s * 0.5);
+    while s <= total_s - 6.0f32.min(total_s * 0.5) {
+        eval_at(s);
         s += step;
     }
+    for &vs in &cum_s[1..cum_s.len() - 1] {
+        eval_at(vs);
+    }
+
     (min_r, worst_xy)
 }
 

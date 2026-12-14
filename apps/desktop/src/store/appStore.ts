@@ -1,8 +1,9 @@
 import { create } from "zustand";
-import type {
-  DecodedEdgeLoads,
-  DecodedRoadBuffers,
-  DecodedTrajectories,
+import {
+  findTrajectorySlot,
+  type DecodedEdgeLoads,
+  type DecodedRoadBuffers,
+  type DecodedTrajectories,
 } from "../ipc/binary";
 import * as api from "../ipc/client";
 import type {
@@ -66,6 +67,8 @@ export interface SimRunProvenance {
 }
 
 let xraySeqCounter = 0;
+let isoSeqCounter = 0;
+let baselineSeqCounter = 0;
 
 interface AppStoreState {
   cachedCities: CachedCitySummary[];
@@ -839,17 +842,20 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         simTimeSec: 7.75 * 3600,
         isPlaying: true,
       });
-      // Auto-pin the first clean car-only baseline so A/B Diff & Δ A/B road map work out of the box!
-      if (
+      // Auto-pin the first clean car-only baseline ONLY when no inputs changed mid-flight!
+      const shouldAutoPin =
+        !inputsChangedInFlight &&
         !get().pinnedBaselineName &&
         !get().userClearedBaseline &&
         (snapTransitAtStart?.lines.length ?? 0) === 0 &&
         !cordonEnabled &&
-        brushCountAtStart === 0
-      ) {
+        brushCountAtStart === 0;
+      if (shouldAutoPin) {
         await get().pinCurrentAsBaselineA();
+        await get().refreshEconomics();
+      } else {
+        await Promise.all([get().refreshEconomics(), get().refreshScenarioDiff()]);
       }
-      await Promise.all([get().refreshEconomics(), get().refreshScenarioDiff()]);
     } catch (err) {
       if (get().activeCity?.meta.id !== startCityId) {
         return;
@@ -1171,7 +1177,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   computeIsochroneAt: async (lon, lat, depSOverride) => {
     const { activeCity, isochroneMode, simTimeSec } = get();
     if (!activeCity) return;
+    const seq = ++isoSeqCounter;
+    const startCityId = activeCity.meta.id;
     const depS = Math.floor(depSOverride ?? simTimeSec);
+    // Record requested origin & departure synchronously so rapid Mode/Time clicks never read stale values!
+    set({ isochroneOriginLonLat: [lon, lat], isochroneDepS: depS });
     try {
       const res = await api.computeIsochrone({
         lon,
@@ -1179,6 +1189,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         depS,
         mode: isochroneMode,
       });
+      if (seq !== isoSeqCounter || get().activeCity?.meta.id !== startCityId) {
+        return;
+      }
       set({
         isochroneResult: res,
         isochroneOriginLonLat: [lon, lat],
@@ -1186,12 +1199,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         error: null,
       });
     } catch (err) {
-      set({ error: String(err) });
+      if (seq === isoSeqCounter && get().activeCity?.meta.id === startCityId) {
+        set({ error: String(err) });
+      }
     }
   },
 
-  clearIsochrone: () =>
-    set({ isochroneResult: null, isochroneOriginLonLat: null, isochroneDepS: null }),
+  clearIsochrone: () => {
+    isoSeqCounter++;
+    set({ isochroneResult: null, isochroneOriginLonLat: null, isochroneDepS: null });
+  },
 
   setOptimizerOpen: (open) =>
     set((s) => ({
@@ -1297,7 +1314,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         maxNewLines: optMaxNewLines,
         maxIterations: optIterations,
         paretoCount: 4,
-        seed: 2026,
+        seed: 42,
         useRlPolicy: Boolean(useRlPolicy && loadedPolicy !== null),
         cordonEnabled,
         cordonRadiusM,
@@ -1353,30 +1370,43 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   pinCurrentAsBaselineA: async () => {
-    const { activeCity, simResult, transitSnapshot, econParams } = get();
+    const { activeCity, simResult, simRunProvenance, edgeLoads, econParams } = get();
     if (!activeCity || !simResult) {
       set({ error: "Run a 24h simulation first to pin Scenario A baseline." });
       return;
     }
-    const lineCnt = transitSnapshot?.lines.length ?? 0;
+    const seq = ++baselineSeqCounter;
+    const startCityId = activeCity.meta.id;
+    const startRunId = simResult.run_id;
+    const capturedEdgeLoads = edgeLoads;
+    const lineCnt = simRunProvenance?.transitSnapshot?.lines.length ?? 0;
     const label = lineCnt === 0 ? "Car Baseline A" : `Scenario A (${lineCnt} lines)`;
     try {
       const pinned = await api.pinScenarioBaseline(label, econParams);
+      if (
+        seq !== baselineSeqCounter ||
+        get().activeCity?.meta.id !== startCityId ||
+        get().simResult?.run_id !== startRunId
+      ) {
+        return;
+      }
       set({
         pinnedBaselineName: pinned,
         userClearedBaseline: false,
-        baselineEdgeLoads: get().edgeLoads,
+        baselineEdgeLoads: capturedEdgeLoads,
         scenarioDiff: null,
         error: null,
       });
       await get().refreshScenarioDiff();
     } catch (err) {
-      set({ error: String(err) });
+      if (seq === baselineSeqCounter) {
+        set({ error: String(err) });
+      }
     }
   },
 
   clearBaselineA: async () => {
-    await api.clearScenarioBaseline();
+    baselineSeqCounter++;
     set((s) => ({
       pinnedBaselineName: null,
       userClearedBaseline: true,
@@ -1384,12 +1414,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       scenarioDiff: null,
       colorMode: s.colorMode === "delta" ? "congestion" : s.colorMode,
     }));
+    await api.clearScenarioBaseline();
   },
 
   refreshScenarioDiff: async () => {
-    if (!get().pinnedBaselineName || !get().simResult) return;
+    const { pinnedBaselineName, simResult, activeCity, econParams } = get();
+    if (!pinnedBaselineName || !simResult || !activeCity) return;
+    const seq = baselineSeqCounter;
+    const startCityId = activeCity.meta.id;
+    const startRunId = simResult.run_id;
     try {
-      const diff = await api.getScenarioDiff(get().econParams);
+      const diff = await api.getScenarioDiff(econParams);
+      if (
+        seq !== baselineSeqCounter ||
+        !get().pinnedBaselineName ||
+        get().activeCity?.meta.id !== startCityId ||
+        get().simResult?.run_id !== startRunId
+      ) {
+        return;
+      }
       set({ scenarioDiff: diff });
     } catch {
       // Ignore if baseline not ready
@@ -1538,8 +1581,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
   selectAgentLeg: (tripId, departureS) => {
+    xraySeqCounter++;
+    const traj = get().trajectories;
+    const hasSampledTrack = traj !== null && findTrajectorySlot(traj, tripId) >= 0;
     set((s) => ({
       simTimeSec: ((departureS % 86400) + 86400) % 86400,
+      followAgent: hasSampledTrack ? s.followAgent : false,
       inspectedAgent: s.inspectedAgent
         ? { ...s.inspectedAgent, selected_trip_id: tripId }
         : null,

@@ -522,81 +522,89 @@ pub fn route_surface_edges(
         if s == t {
             continue;
         }
-        gen = gen.wrapping_add(1);
-        if gen == 0 {
-            seen_gen.fill(0);
-            gen = 1;
-        }
-        heap.clear();
         let t_xy = g.node_xy[t];
-        seen_gen[s] = gen;
-        dist[s] = 0.0;
-        heap.push(Item {
-            cost: g.node_xy[s].distance_to(t_xy),
-            node: s,
-        });
 
+        // Two-pass A*:
+        // Pass 1 strictly skips edges exceeding `spec.max_grade_pct` so a short illegal steep
+        // shortcut can NEVER beat a legal-grade detour.
+        // Pass 2 (fallback ONLY if disconnected in the legal-grade subgraph) allows over-grade
+        // edges with a heavy 50x penalty so manual placement on steep hills still validates cleanly.
         let mut found = false;
-        while let Some(Item { cost: f_u, node: u }) = heap.pop() {
-            if u == t {
-                found = true;
-                break;
+        for strict_grade in [true, false] {
+            gen = gen.wrapping_add(1);
+            if gen == 0 {
+                seen_gen.fill(0);
+                gen = 1;
             }
-            let du = dist[u];
-            let h_u = g.node_xy[u].distance_to(t_xy);
-            if f_u > du + h_u + 1e-3 {
-                continue;
-            }
-            for e in g.outgoing_edge_range(NodeId::new(u as u32)) {
-                if !g.edge_access[e].intersects(req_mask) {
+            heap.clear();
+            seen_gen[s] = gen;
+            dist[s] = 0.0;
+            heap.push(Item {
+                cost: g.node_xy[s].distance_to(t_xy),
+                node: s,
+            });
+
+            while let Some(Item { cost: f_u, node: u }) = heap.pop() {
+                if u == t {
+                    found = true;
+                    break;
+                }
+                let du = dist[u];
+                let h_u = g.node_xy[u].distance_to(t_xy);
+                if f_u > du + h_u + 1e-3 {
                     continue;
                 }
-                let v = g.edge_targets[e].as_usize();
-                // Hard grade constraint MUST strictly dominate soft width/class preferences so
-                // surface routing never climbs an illegal grade (> max_grade_pct) just to avoid
-                // a slightly narrower flat street!
-                let grade_pen = if g.edge_max_grade_pct[e] > spec.max_grade_pct {
-                    35.0
-                } else {
-                    1.0
-                };
-                let width_pen = if g.edge_width_m[e] < spec.min_road_width_m {
-                    if matches!(mode, TransitMode::Tram | TransitMode::Brt) {
-                        3.2
+                for e in g.outgoing_edge_range(NodeId::new(u as u32)) {
+                    if !g.edge_access[e].intersects(req_mask) {
+                        continue;
+                    }
+                    let over_grade = g.edge_max_grade_pct[e] > spec.max_grade_pct;
+                    if strict_grade && over_grade {
+                        continue;
+                    }
+                    let v = g.edge_targets[e].as_usize();
+                    let grade_pen = if over_grade { 50.0 } else { 1.0 };
+                    let width_pen = if g.edge_width_m[e] < spec.min_road_width_m {
+                        if matches!(mode, TransitMode::Tram | TransitMode::Brt) {
+                            3.2
+                        } else {
+                            2.0
+                        }
                     } else {
-                        2.0
+                        1.0
+                    };
+                    let class_pen = if matches!(mode, TransitMode::Tram | TransitMode::Brt) {
+                        match g.edge_road_class[e] {
+                            core_types::RoadClass::Residential
+                            | core_types::RoadClass::LivingStreet
+                            | core_types::RoadClass::Service
+                            | core_types::RoadClass::Track => 1.6,
+                            _ => 1.0,
+                        }
+                    } else {
+                        1.0
+                    };
+                    let step = g.edge_length_m[e] * grade_pen * width_pen * class_pen;
+                    let cand = du + step;
+                    let cur_v = if seen_gen[v] == gen {
+                        dist[v]
+                    } else {
+                        f32::INFINITY
+                    };
+                    if cand < cur_v {
+                        seen_gen[v] = gen;
+                        dist[v] = cand;
+                        parent_e[v] = EdgeId::new(e as u32);
+                        let h_v = g.node_xy[v].distance_to(t_xy);
+                        heap.push(Item {
+                            cost: cand + h_v,
+                            node: v,
+                        });
                     }
-                } else {
-                    1.0
-                };
-                let class_pen = if matches!(mode, TransitMode::Tram | TransitMode::Brt) {
-                    match g.edge_road_class[e] {
-                        core_types::RoadClass::Residential
-                        | core_types::RoadClass::LivingStreet
-                        | core_types::RoadClass::Service
-                        | core_types::RoadClass::Track => 1.6,
-                        _ => 1.0,
-                    }
-                } else {
-                    1.0
-                };
-                let step = g.edge_length_m[e] * grade_pen * width_pen * class_pen;
-                let cand = du + step;
-                let cur_v = if seen_gen[v] == gen {
-                    dist[v]
-                } else {
-                    f32::INFINITY
-                };
-                if cand < cur_v {
-                    seen_gen[v] = gen;
-                    dist[v] = cand;
-                    parent_e[v] = EdgeId::new(e as u32);
-                    let h_v = g.node_xy[v].distance_to(t_xy);
-                    heap.push(Item {
-                        cost: cand + h_v,
-                        node: v,
-                    });
                 }
+            }
+            if found {
+                break;
             }
         }
 

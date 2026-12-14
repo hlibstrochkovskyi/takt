@@ -65,41 +65,66 @@ impl PartialOrd for DijkItem {
 /// Realistic urban car access + parking search + egress overhead (4.0 min).
 const CAR_ACCESS_PARKING_OVERHEAD_S: f32 = 240.0;
 
-/// Realistic car traversal time for accessibility isochrones:
-/// uses simulated congested period road times, discourages rat-running through
-/// quiet residential/service streets around congested arterials, and models
-/// urban intersection delay (yield/signal) at real multi-way junctions.
+/// Precomputes whether each node is a genuine multi-way CAR intersection (>= 3 distinct
+/// car-accessible neighbor nodes), ignoring footpaths/crosswalks and degree-2 road midpoints.
+fn build_car_junction_flags(g: &RoadGraph) -> Vec<bool> {
+    let n = g.num_nodes();
+    let mut flags = vec![false; n];
+    let mut seen: Vec<u32> = Vec::with_capacity(8);
+    for u in 0..n {
+        seen.clear();
+        for e in g.outgoing_edge_range(NodeId::new(u as u32)) {
+            if !g.edge_access[e].contains(AccessMask::CAR) {
+                continue;
+            }
+            let nb = g.edge_targets[e].0;
+            if !seen.contains(&nb) {
+                seen.push(nb);
+                if seen.len() >= 3 {
+                    flags[u] = true;
+                    break;
+                }
+            }
+        }
+    }
+    flags
+}
+
+/// Returns `(routing_cost_s, actual_time_s)` for a car edge in accessibility isochrones:
+/// - `actual_time_s` uses true simulated congested period times plus a light `+3.5s` signal/yield
+///   delay ONLY at uncongested genuine car intersections (never double-counting queue delay!).
+/// - `routing_cost_s` adds a gentle `1.35x` free-flow preference against rat-running through
+///   residential/service alleys WITHOUT inflating the reported travel minutes!
 #[inline]
-fn car_isochrone_edge_time_s(
+fn car_isochrone_edge_costs_s(
     g: &RoadGraph,
     period_road_tt: Option<&[Vec<f32>]>,
     period: usize,
     e: usize,
-    include_junction_delay: bool,
-) -> f32 {
-    let base = period_road_tt
+    car_junctions: Option<&[bool]>,
+) -> (f32, f32) {
+    let ff = g.free_flow_time_s(core_types::EdgeId::new(e as u32)).max(0.5);
+    let measured = period_road_tt
         .and_then(|pts| pts.get(period))
         .and_then(|v| v.get(e))
         .copied()
-        .unwrap_or_else(|| g.free_flow_time_s(core_types::EdgeId::new(e as u32)));
-    let local_mult = match g.edge_road_class[e] {
+        .unwrap_or(ff);
+    let junction_s = match car_junctions {
+        Some(flags)
+            if flags[g.edge_targets[e].as_usize()] && measured <= ff * 1.15 =>
+        {
+            3.5
+        }
+        _ => 0.0,
+    };
+    let actual_time_s = measured + junction_s;
+    let local_routing_penalty = match g.edge_road_class[e] {
         RoadClass::Residential | RoadClass::LivingStreet | RoadClass::Service | RoadClass::Track => {
-            1.45
+            ff * 0.35
         }
-        _ => 1.0,
+        _ => 0.0,
     };
-    let junction_s = if include_junction_delay {
-        let v = g.edge_targets[e];
-        let out_deg = g.outgoing_edge_range(v).len();
-        if out_deg >= 3 {
-            5.5
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
-    base * local_mult + junction_s
+    (actual_time_s + local_routing_penalty, actual_time_s)
 }
 
 /// Computes 15 / 30 / 45-minute accessibility isochrones from any local point `origin_xy`
@@ -167,46 +192,68 @@ pub fn compute_isochrone(
 
     let period = routing_period(dep_s);
     let mut node_time_s = vec![f32::INFINITY; n];
-    let connector_s = (best_d2.sqrt() / walk_mps).min(max_time_s);
+    let connector_s = best_d2.sqrt() / walk_mps;
 
     match mode {
         IsochroneMode::Car => {
-            let mut heap = BinaryHeap::new();
-            let car_start_s = (connector_s + CAR_ACCESS_PARKING_OVERHEAD_S).min(max_time_s);
-            node_time_s[start_node] = car_start_s;
-            heap.push(DijkItem {
-                time_s: car_start_s,
-                node: start_node,
-            });
-            while let Some(DijkItem { time_s, node: u }) = heap.pop() {
-                if time_s > max_time_s || time_s > node_time_s[u] {
-                    continue;
-                }
-                for e in g.outgoing_edge_range(NodeId::new(u as u32)) {
-                    if !g.edge_access[e].contains(AccessMask::CAR) {
+            let car_start_s = connector_s + CAR_ACCESS_PARKING_OVERHEAD_S;
+            if car_start_s <= max_time_s {
+                let car_junctions = build_car_junction_flags(g);
+                let mut node_cost_s = vec![f32::INFINITY; n];
+                let mut heap = BinaryHeap::new();
+                node_cost_s[start_node] = car_start_s;
+                node_time_s[start_node] = car_start_s;
+                heap.push(DijkItem {
+                    time_s: car_start_s,
+                    node: start_node,
+                });
+                while let Some(DijkItem {
+                    time_s: cost_u,
+                    node: u,
+                }) = heap.pop()
+                {
+                    if cost_u > node_cost_s[u] {
                         continue;
                     }
-                    let w = car_isochrone_edge_time_s(g, period_road_tt, period, e, true);
-                    let cand = time_s + w;
-                    let v = g.edge_targets[e].as_usize();
-                    if cand < node_time_s[v] && cand <= max_time_s {
-                        node_time_s[v] = cand;
-                        heap.push(DijkItem {
-                            time_s: cand,
-                            node: v,
-                        });
+                    let real_u = node_time_s[u];
+                    if real_u > max_time_s {
+                        continue;
+                    }
+                    for e in g.outgoing_edge_range(NodeId::new(u as u32)) {
+                        if !g.edge_access[e].contains(AccessMask::CAR) {
+                            continue;
+                        }
+                        let (w_cost, w_real) = car_isochrone_edge_costs_s(
+                            g,
+                            period_road_tt,
+                            period,
+                            e,
+                            Some(&car_junctions),
+                        );
+                        let cand_cost = cost_u + w_cost;
+                        let cand_real = real_u + w_real;
+                        let v = g.edge_targets[e].as_usize();
+                        if cand_real <= max_time_s && cand_cost < node_cost_s[v] {
+                            node_cost_s[v] = cand_cost;
+                            node_time_s[v] = cand_real;
+                            heap.push(DijkItem {
+                                time_s: cand_cost,
+                                node: v,
+                            });
+                        }
                     }
                 }
             }
         }
         IsochroneMode::Transit => {
-            // Multi-source Dijkstra initialized with (a) origin walk connector and (b) earliest-clock RAPTOR arrivals
-            let mut heap = BinaryHeap::new();
-            node_time_s[start_node] = connector_s;
-            heap.push(DijkItem {
-                time_s: connector_s,
-                node: start_node,
-            });
+            if connector_s <= max_time_s {
+                // Multi-source Dijkstra initialized with (a) origin walk connector and (b) earliest-clock RAPTOR arrivals
+                let mut heap = BinaryHeap::new();
+                node_time_s[start_node] = connector_s;
+                heap.push(DijkItem {
+                    time_s: connector_s,
+                    node: start_node,
+                });
 
             if let Some(net) = transit_net {
                 if !net.lines.is_empty() {
@@ -260,6 +307,7 @@ pub fn compute_isochrone(
                         });
                     }
                 }
+            }
             }
         }
     }
@@ -318,7 +366,9 @@ pub fn compute_isochrone(
                 continue;
             }
             let edge_w = match mode {
-                IsochroneMode::Car => car_isochrone_edge_time_s(g, period_road_tt, period, e, false),
+                IsochroneMode::Car => {
+                    car_isochrone_edge_costs_s(g, period_road_tt, period, e, None).1
+                }
                 IsochroneMode::Transit => walk_edge_time_s(g, e, walk_mps),
             };
             let len = g.edge_length_m[e];

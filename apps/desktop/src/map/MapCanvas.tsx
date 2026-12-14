@@ -1,4 +1,4 @@
-import { COORDINATE_SYSTEM, type Layer } from "@deck.gl/core";
+import { COORDINATE_SYSTEM, MapView, type Layer } from "@deck.gl/core";
 import { TripsLayer } from "@deck.gl/geo-layers";
 import {
   ArcLayer,
@@ -248,6 +248,11 @@ export function MapCanvas() {
     if (!trajectories || followedSlot < 0) return null;
     return extractTrajectoryPath(trajectories, followedSlot, 18);
   }, [trajectories, followedSlot]);
+  // Stable data container reference so PathLayer NEVER re-tessellates on 60 FPS playback!
+  const followedPathData = useMemo(
+    () => (followedPath ? [{ path: followedPath }] : null),
+    [followedPath],
+  );
   const followedEndpoints = useMemo(() => {
     if (!followedPath || followedPath.length < 2) return null;
     return [
@@ -260,8 +265,8 @@ export function MapCanvas() {
   }, [followedPath]);
   const followedSlotRef = useRef(followedSlot);
   followedSlotRef.current = followedSlot;
-  const followedPathRef = useRef(followedPath);
-  followedPathRef.current = followedPath;
+  const followedPathDataRef = useRef(followedPathData);
+  followedPathDataRef.current = followedPathData;
   const followedEndpointsRef = useRef(followedEndpoints);
   followedEndpointsRef.current = followedEndpoints;
 
@@ -368,15 +373,15 @@ export function MapCanvas() {
           }),
         );
       }
-      // 60-FPS Agent Spotlight: full route polyline + O/D pins + live moving position halo (0 React re-renders!)
+      // 60-FPS Agent Spotlight: memoized static route polyline + O/D pins (0 re-tessellation!) + 1-pt live dot
       const fSlot = followedSlotRef.current;
-      const fPath = followedPathRef.current;
+      const fPathData = followedPathDataRef.current;
       const fEnds = followedEndpointsRef.current;
-      if (fSlot >= 0 && rawTrajectoriesRef.current && fPath && fEnds) {
+      if (fSlot >= 0 && rawTrajectoriesRef.current && fPathData && fEnds) {
         dynamicLayers.push(
           new PathLayer({
             id: "inspected-agent-path",
-            data: [{ path: fPath }],
+            data: fPathData,
             coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
             coordinateOrigin: origin,
             getPath: (d: { path: [number, number, number][] }) => d.path,
@@ -502,6 +507,10 @@ export function MapCanvas() {
 
     const overlay = new MapboxOverlay({
       interleaved: false,
+      // Extended far clip plane so subterranean X-Ray tunnels (-12m..-120m) NEVER clip at zoom 16-20!
+      // (`@deck.gl/mapbox` runtime `_getViews()` natively honors a custom `id: "mapbox"` MapView,
+      // even though its `.d.ts` defaults `DeckProps<null>`.)
+      views: new MapView({ id: "mapbox", farZMultiplier: 2.5 }) as never,
       layers: [],
       onClick: (info) => {
         if (info.picked && info.layer?.id !== "h3-demand-hexes") return;
@@ -1084,20 +1093,80 @@ export function MapCanvas() {
                   widthUnits: "pixels",
                 }),
               );
-              // Crisp surface-level street entrance rings at z=3 directly above each underground platform
+              // Crisp pickable surface-level street entrance rings at z=3 directly above each underground platform
               afterTrips.push(
                 new ScatterplotLayer<TransitStopDto>({
                   id: "transit-metro-surface-portals",
                   data: metroStops,
                   coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
                   coordinateOrigin: origin,
+                  pickable: true,
+                  onHover: (info) => {
+                    if (info.object) {
+                      const s = info.object;
+                      setHoveredEntity({
+                        title: s.name,
+                        subtitle: `Metro Entrance · Platform -${s.depth_m.toFixed(0)}m`,
+                        detail: `Vertical access ${Math.round(s.vertical_access_s)}s · Click to inspect`,
+                        x: info.x,
+                        y: info.y,
+                      });
+                    } else {
+                      setHoveredEntity(null);
+                    }
+                  },
+                  onClick: (info) => {
+                    if (info.object && editorTool === "inspect") {
+                      lastDeckClickTsRef.current = performance.now();
+                      inspectTransitStop(info.object);
+                    }
+                  },
                   getPosition: (d) => [d.x, d.y, 3],
                   getRadius: 24,
-                  radiusMinPixels: 4,
-                  radiusMaxPixels: 7,
-                  getFillColor: [15, 23, 42, 170],
-                  getLineColor: [244, 244, 245, 220],
+                  radiusMinPixels: 4.5,
+                  radiusMaxPixels: 8,
+                  getFillColor: [15, 23, 42, 185],
+                  getLineColor: [244, 244, 245, 235],
                   lineWidthMinPixels: 1.5,
+                  stroked: true,
+                }),
+              );
+              // Render underground metro platform dots together with subterranean tunnels BEFORE z=0 roads
+              // so translucent street layers never depth-occlude the platforms!
+              beforeTrips.unshift(
+                new ScatterplotLayer<TransitStopDto>({
+                  id: "transit-metro-xray-platforms",
+                  data: metroStops,
+                  coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+                  coordinateOrigin: origin,
+                  pickable: true,
+                  onHover: (info) => {
+                    if (info.object) {
+                      const s = info.object;
+                      setHoveredEntity({
+                        title: s.name,
+                        subtitle: `Metro Platform · Depth -${s.depth_m.toFixed(0)}m`,
+                        detail: `Vertical access ${Math.round(s.vertical_access_s)}s · Click to inspect`,
+                        x: info.x,
+                        y: info.y,
+                      });
+                    } else {
+                      setHoveredEntity(null);
+                    }
+                  },
+                  onClick: (info) => {
+                    if (info.object && editorTool === "inspect") {
+                      lastDeckClickTsRef.current = performance.now();
+                      inspectTransitStop(info.object);
+                    }
+                  },
+                  getPosition: (d) => [d.x, d.y, -Math.max(12, d.depth_m * 1.5)],
+                  getRadius: 34,
+                  radiusMinPixels: 4,
+                  radiusMaxPixels: 9,
+                  getFillColor: [250, 250, 250, 240],
+                  getLineColor: [139, 92, 246, 255],
+                  lineWidthMinPixels: 2,
                   stroked: true,
                 }),
               );
@@ -1107,11 +1176,14 @@ export function MapCanvas() {
           }
         }
 
-        if (transitSnapshot.stops.length > 0) {
+        const visibleSurfaceStops = layers.xray
+          ? transitSnapshot.stops.filter((s) => s.mode !== "Metro")
+          : transitSnapshot.stops;
+        if (visibleSurfaceStops.length > 0) {
           afterTrips.push(
             new ScatterplotLayer<TransitStopDto>({
               id: "transit-stops",
-              data: transitSnapshot.stops,
+              data: visibleSurfaceStops,
               coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
               coordinateOrigin: origin,
               pickable: true,
@@ -1135,11 +1207,7 @@ export function MapCanvas() {
                   inspectTransitStop(info.object);
                 }
               },
-              getPosition: (d) => [
-                d.x,
-                d.y,
-                d.mode === "Metro" && layers.xray ? -Math.max(12, d.depth_m * 1.5) : 11,
-              ],
+              getPosition: (d) => [d.x, d.y, 11],
               getRadius: (d) => (d.mode === "Metro" ? 34 : 20),
               radiusMinPixels: 3.5,
               radiusMaxPixels: 9,

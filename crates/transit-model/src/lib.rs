@@ -218,6 +218,17 @@ mod tests {
             r_hairpin < 10.0,
             "genuine hairpin turn must be flagged (<10m), got {r_hairpin:.1}m"
         );
+        // Exact collinear 180-degree reversal must return ~0m (regression for f32::tan(pi/2) overflow!)
+        let exact_u_turn = vec![
+            MetersXY::new(0.0, 0.0),
+            MetersXY::new(60.0, 0.0),
+            MetersXY::new(0.0, 0.0),
+        ];
+        let (r_uturn, _) = validator::min_surface_chord_radius_m(&exact_u_turn, 30.0);
+        assert!(
+            r_uturn < 1.0,
+            "exact 180-deg collinear reversal must report <1m radius, got {r_uturn:.1}m"
+        );
     }
 
     trait Helper {

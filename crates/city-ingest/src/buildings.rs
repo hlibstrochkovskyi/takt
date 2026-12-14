@@ -140,9 +140,9 @@ pub fn extract_buildings_and_pois(
             let ne = proj.to_local(ne_ll);
             let w = (ne.x - sw.x).abs();
             let h = (ne.y - sw.y).abs();
-            // Axis-aligned bbox of rotated / courtyard urban buildings overestimates true footprint;
-            // empirical European urban fill factor is ~0.56.
-            let est_area = (w * h * 0.56).max(16.0);
+            // Keep bbox fill factor consistent across cached and newly ingested bundles;
+            // final residential density calibration lives solely in `demand-gen::estimate_realistic_population`.
+            let est_area = (w * h * 0.72).max(16.0);
             (est_area, c)
         } else {
             if b.node_ids.iter().any(|id| !raw.nodes.contains_key(id)) {

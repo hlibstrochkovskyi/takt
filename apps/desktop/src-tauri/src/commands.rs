@@ -361,6 +361,7 @@ pub async fn run_simulation(
 
     let world_bg = Arc::clone(&world);
     let transit_snap = state.current_transit();
+    let transit_arc = Arc::new(transit_snap.clone());
     let brushes = state.current_demand_brushes();
     let demand_sig = AppState::demand_brushes_signature(&brushes);
     let effective_pop = effective_population_with_brushes(req.population, &brushes);
@@ -492,6 +493,7 @@ pub async fn run_simulation(
         demand_signature: demand_sig,
         cordon_signature: cordon_sig,
         world,
+        transit: transit_arc,
         demand: Arc::new(demand),
         sim: Arc::new(sim),
     });
@@ -1381,14 +1383,11 @@ pub struct ApplyParetoPayloadDto {
 }
 
 fn current_boardings_and_vkt_saved(state: &AppState) -> (u32, f64) {
-    let sim_opt = state.current_sim();
-    let base_vkt = state
-        .baseline_scenario
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().map(|b| b.metrics.total_vkt_km));
-    match sim_opt {
-        Some(sim) => {
+    let snap_opt = state.current_sim_snapshot();
+    let base_opt = state.baseline_scenario.read().ok().and_then(|g| g.clone());
+    match snap_opt {
+        Some(snap) => {
+            let sim = &snap.sim;
             let boardings: u32 = sim
                 .metrics
                 .line_ridership
@@ -1396,8 +1395,16 @@ fn current_boardings_and_vkt_saved(state: &AppState) -> (u32, f64) {
                 .map(|r| r.daily_boardings)
                 .sum::<u32>()
                 .max(sim.metrics.transit_trips);
-            let vkt_saved = match base_vkt {
-                Some(bv) => (bv - sim.metrics.total_vkt_km).max(0.0),
+            let vkt_saved = match base_opt {
+                Some(ref base) => {
+                    let demand_changed = base.population != snap.demand.config.population
+                        || base.demand_signature != snap.demand_signature;
+                    if demand_changed {
+                        0.0
+                    } else {
+                        (base.metrics.total_vkt_km - sim.metrics.total_vkt_km).max(0.0)
+                    }
+                }
                 None => (sim.metrics.transit_trips as f64) * 3.8,
             };
             (boardings, vkt_saved)
@@ -1459,7 +1466,8 @@ pub async fn run_optimizer_cmd(
     let existing_sim = existing_snap
         .as_ref()
         .filter(|s| {
-            s.demand_revision == demand_rev
+            s.network_revision == net_rev
+                && s.demand_revision == demand_rev
                 && s.demand.config.population == effective_pop
                 && s.cordon_signature == cordon_sig
         })
@@ -1708,7 +1716,8 @@ pub fn pin_scenario_baseline(
         .current_sim_snapshot()
         .ok_or_else(|| "run a 24h simulation before pinning Scenario A baseline".to_string())?;
     let sim = &snap.sim;
-    let net = state.current_transit();
+    // Price Baseline A against the EXACT transit network that produced `snap` (never a later edit!)
+    let net = &snap.transit;
     let cfg = req.to_econ_config();
     let boardings: u32 = sim
         .metrics
@@ -1717,7 +1726,7 @@ pub fn pin_scenario_baseline(
         .map(|r| r.daily_boardings)
         .sum::<u32>()
         .max(sim.metrics.transit_trips);
-    let economics = evaluate_economics(&world, &net, &cfg, boardings, 0.0);
+    let economics = evaluate_economics(&world, net, &cfg, boardings, 0.0);
     let pinned_name = if name.trim().is_empty() {
         "Baseline A".to_string()
     } else {
@@ -1900,15 +1909,42 @@ pub fn add_demand_brush(
         "mixed" => "mixed",
         _ => "residents",
     };
+    // Reject brushes placed completely over water or outside the routable street graph so they
+    // never inflate population without placing residents/jobs inside the brushed footprint!
+    let r2 = radius_m * radius_m;
+    let has_routable_node = world
+        .graph
+        .node_xy
+        .iter()
+        .enumerate()
+        .any(|(u, xy)| {
+            let dx = xy.x - center.x;
+            let dy = xy.y - center.y;
+            dx * dx + dy * dy <= r2
+                && world
+                    .graph
+                    .outgoing_edge_range(core_types::NodeId::new(u as u32))
+                    .any(|e| {
+                        world.graph.edge_access[e]
+                            .intersects(core_types::AccessMask::CAR | core_types::AccessMask::WALK)
+                    })
+        });
+    if !has_routable_node {
+        return Err(
+            "No routable streets inside brush radius (water or outside city boundary).".to_string(),
+        );
+    }
+
     // Scale incremental development realistically by circle area (km²) and intensity,
-    // rounded to crisp 500-person increments so the user sees exact added housing/jobs.
+    // rounded to crisp 500-person increments. Pure additive weights (multiplier = 1.0)
+    // preserve existing residents across the rest of the city while adding the exact new cohort.
     let area_km2 = std::f32::consts::PI * (radius_m / 1000.0) * (radius_m / 1000.0);
     let raw_units = (area_km2 * 5_500.0 * intensity).clamp(1_000.0, 50_000.0);
     let rounded_units = (raw_units / 500.0).round() * 500.0;
     let (res_mult, job_mult, added_res, added_jobs, label) = match kind_norm {
         "jobs" => (
             1.0,
-            1.0 + 0.8 * intensity,
+            1.0,
             0.0,
             rounded_units,
             format!("Jobs Hub (+{:.1}k jobs)", rounded_units / 1000.0),
@@ -1916,15 +1952,15 @@ pub fn add_demand_brush(
         "mixed" => {
             let half = ((rounded_units * 0.6) / 500.0).round() * 500.0;
             (
-                1.0 + 0.5 * intensity,
-                1.0 + 0.5 * intensity,
+                1.0,
+                1.0,
                 half,
                 half,
                 format!("Mixed (+{:.1}k res / +{:.1}k jobs)", half / 1000.0, half / 1000.0),
             )
         }
         _ => (
-            1.0 + 0.8 * intensity,
+            1.0,
             1.0,
             rounded_units,
             0.0,

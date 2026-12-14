@@ -106,6 +106,18 @@ pub fn compute_node_weights(
     world: &CityWorld,
     brushes: &[DemandBrush],
 ) -> Result<NodeActivityWeights, DemandError> {
+    let base_pop = estimate_realistic_population(world).max(1_000);
+    compute_node_weights_for_population(world, brushes, base_pop)
+}
+
+/// Computes per-road-node activity weights with brush additive increments scaled precisely
+/// to the city's natural weight per resident (`natural_home_sum / base_pop`), applying all
+/// multipliers commutatively before additive increments so brush order never alters OD results.
+pub fn compute_node_weights_for_population(
+    world: &CityWorld,
+    brushes: &[DemandBrush],
+    base_population: u32,
+) -> Result<NodeActivityWeights, DemandError> {
     let n = world.graph.num_nodes();
     if n == 0 {
         return Err(DemandError::NoRoutableNodes);
@@ -357,43 +369,63 @@ pub fn compute_node_weights(
         }
     }
 
-    // 4. Apply user interactive DemandBrush overrides (deterministic order)
-    for brush in brushes {
-        let r2 = (brush.radius_m.max(10.0)) * (brush.radius_m.max(10.0));
-        let mut affected = Vec::new();
-        for &nid in &routable_nodes {
-            let xy = world.graph.node_xy[nid.as_usize()];
-            let dx = xy.x - brush.center.x;
-            let dy = xy.y - brush.center.y;
-            let d2 = dx * dx + dy * dy;
-            if d2 <= r2 {
-                // Smooth quadratic kernel falloff
-                let falloff = (1.0 - d2 / r2).max(0.05) as f64;
-                affected.push((nid.as_usize(), falloff));
+    // 4. Apply user interactive DemandBrush overrides COMMUTATIVELY (order-independent!):
+    //    First compute the natural total weight per resident/job so `added_residents` / `added_jobs`
+    //    produce the exact intended share of city demand regardless of building tag density;
+    //    then apply the product of all multipliers to base weights, and finally add all increments.
+    if !brushes.is_empty() {
+        let base_pop_f = (base_population.max(1_000)) as f64;
+        let nat_home_sum: f64 = home_weight.iter().sum::<f64>().max(1.0);
+        let nat_work_sum: f64 = work_weight.iter().sum::<f64>().max(1.0);
+        let home_unit = nat_home_sum / base_pop_f;
+        let work_unit = nat_work_sum / base_pop_f;
+
+        let mut home_mult_acc = vec![1.0f64; n];
+        let mut work_mult_acc = vec![1.0f64; n];
+        let mut home_add_acc = vec![0.0f64; n];
+        let mut work_add_acc = vec![0.0f64; n];
+
+        for brush in brushes {
+            let r2 = (brush.radius_m.max(10.0)) * (brush.radius_m.max(10.0));
+            let mut affected = Vec::new();
+            for &nid in &routable_nodes {
+                let xy = world.graph.node_xy[nid.as_usize()];
+                let dx = xy.x - brush.center.x;
+                let dy = xy.y - brush.center.y;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= r2 {
+                    let falloff = (1.0 - d2 / r2).max(0.05) as f64;
+                    affected.push((nid.as_usize(), falloff));
+                }
+            }
+            if affected.is_empty() {
+                continue;
+            }
+            let sum_f: f64 = affected.iter().map(|&(_, f)| f).sum();
+            for (idx, falloff) in affected {
+                let share = falloff / sum_f;
+                if brush.residents_multiplier >= 0.0
+                    && (brush.residents_multiplier - 1.0).abs() > 1e-4
+                {
+                    let m = 1.0 + ((brush.residents_multiplier as f64) - 1.0) * falloff;
+                    home_mult_acc[idx] *= m.max(0.0);
+                }
+                if brush.jobs_multiplier >= 0.0 && (brush.jobs_multiplier - 1.0).abs() > 1e-4 {
+                    let m = 1.0 + ((brush.jobs_multiplier as f64) - 1.0) * falloff;
+                    work_mult_acc[idx] *= m.max(0.0);
+                }
+                if brush.added_residents > 0.0 {
+                    home_add_acc[idx] += (brush.added_residents as f64) * home_unit * share;
+                }
+                if brush.added_jobs > 0.0 {
+                    work_add_acc[idx] += (brush.added_jobs as f64) * work_unit * share;
+                }
             }
         }
-        if affected.is_empty() {
-            continue;
-        }
-        let sum_f: f64 = affected.iter().map(|&(_, f)| f).sum();
-        for (idx, falloff) in affected {
-            let share = falloff / sum_f;
-            if brush.residents_multiplier >= 0.0 && (brush.residents_multiplier - 1.0).abs() > 1e-4 {
-                let m = 1.0 + ((brush.residents_multiplier as f64) - 1.0) * falloff;
-                home_weight[idx] *= m.max(0.0);
-            }
-            if brush.jobs_multiplier >= 0.0 && (brush.jobs_multiplier - 1.0).abs() > 1e-4 {
-                let m = 1.0 + ((brush.jobs_multiplier as f64) - 1.0) * falloff;
-                work_weight[idx] *= m.max(0.0);
-            }
-            if brush.added_residents > 0.0 {
-                // Match natural building GFA weight scale (~48 m² GFA per resident)
-                home_weight[idx] += (brush.added_residents as f64) * 48.0 * share;
-            }
-            if brush.added_jobs > 0.0 {
-                // Match workplace GFA weight scale (~40 m² GFA per job)
-                work_weight[idx] += (brush.added_jobs as f64) * 40.0 * share;
-            }
+
+        for i in 0..n {
+            home_weight[i] = home_weight[i] * home_mult_acc[i] + home_add_acc[i];
+            work_weight[i] = work_weight[i] * work_mult_acc[i] + work_add_acc[i];
         }
     }
 

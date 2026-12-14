@@ -56,6 +56,8 @@ pub struct SimSnapshot {
     /// `(enabled, radius_m_rounded, toll_cents)` so optimizer only reuses matching road speeds.
     pub cordon_signature: (bool, i32, i32),
     pub world: Arc<CityWorld>,
+    /// Exact transit network that produced `sim`, so Baseline A pinning never mixes runs/networks.
+    pub transit: Arc<TransitNetwork>,
     pub demand: Arc<DemandModel>,
     pub sim: Arc<SimOutput>,
 }

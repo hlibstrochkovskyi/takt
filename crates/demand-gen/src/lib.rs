@@ -5,7 +5,8 @@ pub mod patterns;
 pub mod prng;
 
 pub use building_weights::{
-    compute_node_weights, estimate_realistic_population, DemandBrush, NodeActivityWeights,
+    compute_node_weights, compute_node_weights_for_population, estimate_realistic_population,
+    DemandBrush, NodeActivityWeights,
 };
 pub use error::DemandError;
 pub use od_model::{choose_h3_resolution, H3Zone, TripKind, TripTable};
@@ -83,7 +84,13 @@ pub fn generate_demand(
     let mut timings = Vec::new();
 
     let t0 = Instant::now();
-    let weights = compute_node_weights(world, &config.brushes)?;
+    let added_res: u32 = config
+        .brushes
+        .iter()
+        .map(|b| b.added_residents.max(0.0).round() as u32)
+        .fold(0u32, |acc, v| acc.saturating_add(v));
+    let base_pop = config.population.saturating_sub(added_res).max(1_000);
+    let weights = compute_node_weights_for_population(world, &config.brushes, base_pop)?;
     timings.push(StageTiming {
         stage: "demand_weights".into(),
         duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
