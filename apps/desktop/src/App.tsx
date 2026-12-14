@@ -40,13 +40,23 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
-      const isEditingText =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable);
-      if (isEditingText) return;
+      const inputType =
+        target?.tagName === "INPUT" ? ((target as HTMLInputElement).type || "text").toLowerCase() : null;
+      const isTextEntry =
+        Boolean(target) &&
+        ((target!.tagName === "INPUT" && inputType !== "range" && inputType !== "checkbox" && inputType !== "radio") ||
+          target!.tagName === "TEXTAREA" ||
+          target!.tagName === "SELECT" ||
+          target!.isContentEditable);
+      if (isTextEntry) return;
+
+      const isFocusedControl =
+        Boolean(target) &&
+        (target!.tagName === "BUTTON" ||
+          target!.tagName === "A" ||
+          target!.getAttribute("role") === "button" ||
+          target!.getAttribute("role") === "switch" ||
+          target!.getAttribute("role") === "tab");
 
       const s = useAppStore.getState();
 
@@ -63,7 +73,12 @@ export function App() {
         return;
       }
 
-      if (ev.key === "Enter" && s.editorTool.startsWith("draw_") && s.draftWaypoints.length >= 2) {
+      if (
+        ev.key === "Enter" &&
+        !isFocusedControl &&
+        s.editorTool.startsWith("draw_") &&
+        s.draftWaypoints.length >= 2
+      ) {
         ev.preventDefault();
         void s.commitDraftLine();
         return;
@@ -79,7 +94,7 @@ export function App() {
         return;
       }
 
-      if (ev.code === "Space" && s.simResult) {
+      if (ev.code === "Space" && !isFocusedControl && s.simResult) {
         ev.preventDefault();
         s.setIsPlaying(!s.isPlaying);
         return;

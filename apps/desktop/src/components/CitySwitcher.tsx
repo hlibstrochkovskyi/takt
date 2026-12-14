@@ -2,7 +2,7 @@ import { BoxSelect, ChevronDown, Crosshair, Download, FileUp, Trash2, X } from "
 import { useEffect, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { estimateBboxAreaKm2, useAppStore } from "../store/appStore";
-import { SectionHeader, ToggleSwitch } from "./ui";
+import { ConfirmButton, SectionHeader, ToggleSwitch } from "./ui";
 
 const QUICK_CITIES = [
   { name: "Prague", lon: 14.42076, lat: 50.08804 },
@@ -77,17 +77,17 @@ export function CityCatalogContent({
   return (
     <div className="space-y-3">
       {/* Cached Cities */}
-      {cachedCities.length > 0 && (
+      {cachedCities.length > 0 ? (
         <div className="space-y-1.5">
           <SectionHeader
             title="Workspace"
             right={
-              <span className="font-mono text-[10px] text-[#5e636e] tabular-nums">
-                {cachedCities.length} cached
+              <span className="font-mono text-[10px] text-[var(--takt-text-3)] tabular-nums">
+                {cachedCities.length} saved
               </span>
             }
           />
-          <div className="max-h-40 divide-y divide-white/[0.05] overflow-y-auto rounded-[6px] border border-white/[0.07] bg-black/25">
+          <div className="max-h-40 divide-y divide-white/[0.06] overflow-y-auto rounded-[6px] border border-white/[0.08] bg-[var(--takt-well)]">
             {cachedCities.map((c) => {
               const isActive = activeCity?.meta.id === c.id;
               return (
@@ -95,8 +95,8 @@ export function CityCatalogContent({
                   key={c.id}
                   className={`group flex items-center justify-between px-2.5 py-1.5 transition-colors ${
                     isActive
-                      ? "bg-white/[0.075] text-[#eceef2]"
-                      : "text-[#c7cbd4] hover:bg-white/[0.04]"
+                      ? "bg-white/[0.08] text-[var(--takt-text)]"
+                      : "text-[var(--takt-text-2)] hover:bg-white/[0.045]"
                   }`}
                 >
                   <button
@@ -110,12 +110,14 @@ export function CityCatalogContent({
                     <div className="flex items-center gap-1.5">
                       <span
                         className={`h-1.5 w-1.5 rounded-full shrink-0 ${
-                          isActive ? "bg-[#eceef2]" : "bg-transparent"
+                          isActive ? "bg-[var(--takt-chalk)]" : "bg-transparent"
                         }`}
                       />
-                      <span className="truncate text-[12px] font-medium">{c.name}</span>
+                      <span className="truncate text-[12px] font-medium text-[var(--takt-text)]">
+                        {c.name}
+                      </span>
                     </div>
-                    <div className="pl-3 font-mono text-[10px] text-[#6d7380] tabular-nums">
+                    <div className="pl-3 font-mono text-[10px] text-[var(--takt-text-3)] tabular-nums">
                       {c.area_km2.toFixed(1)} km² · {(c.num_edges / 1000).toFixed(0)}k edges ·{" "}
                       {c.num_buildings >= 1000
                         ? `${(c.num_buildings / 1000).toFixed(1)}k`
@@ -123,28 +125,46 @@ export function CityCatalogContent({
                       bldgs
                     </div>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => void deleteCachedCity(c.id)}
-                    className="ml-1 rounded p-1 text-[#5e636e] opacity-0 transition-opacity hover:bg-white/[0.06] hover:text-rose-400 group-hover:opacity-100"
+                  <ConfirmButton
+                    onConfirm={() => void deleteCachedCity(c.id)}
+                    confirmLabel="Delete?"
                     title="Delete cached city"
+                    className="ml-1 rounded p-1 text-[var(--takt-text-3)] opacity-45 transition-opacity hover:bg-white/[0.08] hover:text-rose-300 hover:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
                   >
-                    <Trash2 className="h-3 w-3" strokeWidth={1.5} />
-                  </button>
+                    <Trash2 className="h-3 w-3" strokeWidth={1.6} />
+                  </ConfirmButton>
                 </div>
               );
             })}
           </div>
         </div>
+      ) : (
+        /* Clear primary first action when workspace has no saved cities yet */
+        <div className="space-y-1.5">
+          <button
+            type="button"
+            disabled={isIngesting || isSimulating || isBrowserPreview}
+            onClick={() => {
+              void loadInstantDemoCity();
+              onClose?.();
+            }}
+            className="takt-btn-primary flex w-full items-center justify-center rounded-[6px] py-2 text-[12px] font-semibold disabled:opacity-35"
+          >
+            Open Offline Demo City (9 km²)
+          </button>
+          <p className="text-[11px] text-[var(--takt-text-3)]">
+            Or select an area on the map below to import real OpenStreetMap roads and buildings.
+          </p>
+        </div>
       )}
 
       {/* New Region Ingest */}
-      <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
+      <div className="space-y-2 border-t border-white/[0.07] pt-2.5">
         <SectionHeader
-          title="Acquire Region"
+          title="Import Region"
           right={
             activeBox ? (
-              <span className="font-mono text-[10px] text-[#eceef2] tabular-nums">
+              <span className="font-mono text-[10px] text-[var(--takt-text)] tabular-nums">
                 {selectedAreaKm2.toFixed(1)} km²
               </span>
             ) : null
@@ -160,7 +180,7 @@ export function CityCatalogContent({
                 setCityNameInput(c.name);
                 jumpTo(c.lon, c.lat, 13.0);
               }}
-              className="rounded-[5px] border border-white/[0.07] bg-white/[0.03] px-2 py-0.5 text-[10px] text-[#9499a6] transition-colors hover:border-white/[0.15] hover:text-[#eceef2]"
+              className="rounded-[5px] border border-white/[0.08] bg-white/[0.035] px-2 py-0.5 text-[11px] text-[var(--takt-text-2)] transition-colors hover:border-white/[0.18] hover:text-[var(--takt-text)]"
             >
               {c.name}
             </button>
@@ -170,6 +190,7 @@ export function CityCatalogContent({
         <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
+            aria-pressed={selectionMode}
             onClick={() => {
               const next = !selectionMode;
               setSelectionMode(next);
@@ -177,21 +198,21 @@ export function CityCatalogContent({
             }}
             className={`flex items-center justify-center gap-1.5 rounded-[6px] py-1.5 text-[11px] font-medium transition-colors ${
               selectionMode
-                ? "takt-btn-primary"
+                ? "border border-white/30 bg-[var(--takt-active)] text-[var(--takt-text)]"
                 : "takt-btn-secondary"
             }`}
           >
             <BoxSelect className="h-3.5 w-3.5" strokeWidth={1.5} />
-            {selectionMode ? "Drag Box…" : "Draw BBox"}
+            {selectionMode ? "Selecting…" : "Select Area"}
           </button>
           <button
             type="button"
             onClick={() => selectCurrentViewportBox(1.0)}
             className="takt-btn-secondary flex items-center justify-center gap-1.5 rounded-[6px] py-1.5 text-[11px] font-medium"
-            title="Select a 2×2 km zone centered on the current viewport"
+            title="Select a 2×2 km area centered on the current viewport"
           >
             <Crosshair className="h-3.5 w-3.5" strokeWidth={1.5} />
-            4 km² View
+            Current View
           </button>
         </div>
 
@@ -200,11 +221,12 @@ export function CityCatalogContent({
           value={cityNameInput}
           onChange={(e) => setCityNameInput(e.target.value)}
           placeholder="Region name"
-          className="w-full rounded-[6px] border border-white/[0.08] bg-black/40 px-2.5 py-1.5 text-[11px] text-[#eceef2] placeholder-[#5e636e] focus:border-white/25 focus:outline-none"
+          aria-label="Region name"
+          className="w-full rounded-[6px] border border-white/[0.09] bg-[var(--takt-well)] px-2.5 py-1.5 text-[11px] text-[var(--takt-text)] placeholder-[var(--takt-text-3)] focus:border-white/25 focus:outline-none"
         />
 
         <div className="flex items-center justify-between gap-2 pt-0.5">
-          <ToggleSwitch checked={fetchDem} onChange={setFetchDem} label="DEM" />
+          <ToggleSwitch checked={fetchDem} onChange={setFetchDem} label="Elevation (DEM)" />
           <ToggleSwitch
             checked={includeBuildings}
             onChange={setIncludeBuildings}
@@ -213,7 +235,7 @@ export function CityCatalogContent({
         </div>
 
         {selectedAreaKm2 > 40 && (
-          <div className="rounded-[5px] border border-amber-400/25 bg-amber-500/[0.08] px-2 py-1 text-[10px] text-amber-200/90 tabular-nums">
+          <div className="rounded-[5px] border border-amber-400/25 bg-amber-500/[0.08] px-2 py-1 text-[11px] text-amber-200 tabular-nums">
             {selectedAreaKm2.toFixed(0)} km² — prefer local .osm.pbf above 40 km².
           </div>
         )}
@@ -223,9 +245,9 @@ export function CityCatalogContent({
             type="button"
             disabled={!selectedBbox || isIngesting || isSimulating || isBrowserPreview}
             onClick={() => void runOverpassIngest()}
-            className="takt-btn-primary flex flex-1 items-center justify-center gap-1.5 rounded-[6px] px-3 py-1.5 text-[11px] font-medium disabled:opacity-35"
+            className="takt-btn-primary flex flex-1 items-center justify-center gap-1.5 rounded-[6px] px-3 py-1.5 text-[11px] font-semibold disabled:opacity-35"
           >
-            <Download className="h-3.5 w-3.5" strokeWidth={1.6} />
+            <Download className="h-3.5 w-3.5" strokeWidth={1.7} />
             Fetch OSM
           </button>
           <button
@@ -240,42 +262,46 @@ export function CityCatalogContent({
         </div>
 
         {isIngesting && ingestProgress && (
-          <div className="space-y-1.5 rounded-[6px] border border-white/[0.07] bg-black/35 p-2">
-            <div className="flex items-center justify-between text-[10px]">
-              <span className="font-medium text-[#eceef2]">{ingestProgress.stage}</span>
+          <div className="space-y-1.5 rounded-[6px] border border-white/[0.08] bg-[var(--takt-well)] p-2">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-medium text-[var(--takt-text)]">{ingestProgress.stage}</span>
               <button
                 type="button"
                 onClick={() => void cancelCurrentIngest()}
-                className="text-rose-400 hover:text-rose-300 font-medium"
+                className="text-rose-300 hover:text-rose-200 font-medium"
               >
                 Cancel
               </button>
             </div>
-            <div className="h-[2px] w-full overflow-hidden rounded-full bg-white/[0.08]">
+            <div className="h-[2px] w-full overflow-hidden rounded-full bg-white/[0.1]">
               <div
-                className="h-full bg-[#eceef2] transition-all duration-200"
+                className="h-full bg-[var(--takt-chalk)] transition-all duration-200"
                 style={{ width: `${Math.round(ingestProgress.fraction * 100)}%` }}
               />
             </div>
-            <p className="truncate text-[10px] text-[#7a808d]">{ingestProgress.message}</p>
+            <p className="truncate text-[10px] text-[var(--takt-text-3)]">
+              {ingestProgress.message}
+            </p>
           </div>
         )}
       </div>
 
-      {/* Offline Sandbox Fallback */}
-      <div className="border-t border-white/[0.06] pt-2">
-        <button
-          type="button"
-          disabled={isIngesting || isSimulating || isBrowserPreview}
-          onClick={() => {
-            void loadInstantDemoCity();
-            onClose?.();
-          }}
-          className="takt-btn-secondary flex w-full items-center justify-center rounded-[6px] py-1.5 text-[11px] font-medium text-[#c7cbd4] disabled:opacity-35"
-        >
-          Open Offline Demo City (9 km²)
-        </button>
-      </div>
+      {/* Offline Demo City (secondary when user already has saved cities) */}
+      {cachedCities.length > 0 && (
+        <div className="border-t border-white/[0.07] pt-2">
+          <button
+            type="button"
+            disabled={isIngesting || isSimulating || isBrowserPreview}
+            onClick={() => {
+              void loadInstantDemoCity();
+              onClose?.();
+            }}
+            className="takt-btn-secondary flex w-full items-center justify-center rounded-[6px] py-1.5 text-[11px] font-medium disabled:opacity-35"
+          >
+            Open Offline Demo City (9 km²)
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -283,13 +309,16 @@ export function CityCatalogContent({
 export function CitySwitcher({
   open,
   setOpen,
+  onTriggerNoCity,
 }: {
   open: boolean;
   setOpen: (v: boolean) => void;
+  onTriggerNoCity?: () => void;
 }) {
   const activeCity = useAppStore((s) => s.activeCity);
   const isIngesting = useAppStore((s) => s.isIngesting);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -298,46 +327,79 @@ export function CitySwitcher({
         setOpen(false);
       }
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
     window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
   }, [open, setOpen]);
+
+  // If no city is loaded and the startup left launcher is already visible, don't spawn a duplicate popover
+  const handleTrigger = () => {
+    if (!activeCity && onTriggerNoCity) {
+      onTriggerNoCity();
+      return;
+    }
+    setOpen(!open);
+  };
 
   return (
     <div ref={wrapRef} className="relative">
       <button
+        ref={triggerRef}
         type="button"
-        onClick={() => setOpen(!open)}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        onClick={handleTrigger}
         className={`flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium transition-colors ${
           open
-            ? "bg-white/[0.09] text-[#eceef2]"
-            : "text-[#d4d7de] hover:bg-white/[0.06] hover:text-white"
+            ? "bg-white/[0.1] text-[var(--takt-text)]"
+            : "text-[var(--takt-text)] hover:bg-white/[0.06]"
         }`}
-        title="Switch city or acquire new OSM region"
+        title={activeCity ? "Switch city or import a new OSM region" : "Open or import a city"}
       >
         <span className="max-w-36 truncate">
-          {activeCity ? activeCity.meta.name : "Select City"}
+          {activeCity ? activeCity.meta.name : "Open City"}
         </span>
         {isIngesting && (
           <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
         )}
         <ChevronDown
-          className={`h-3 w-3 text-[#7a808d] transition-transform duration-150 ${
+          className={`h-3 w-3 text-[var(--takt-text-3)] transition-transform duration-150 ${
             open ? "rotate-180" : ""
           }`}
           strokeWidth={1.6}
         />
       </button>
 
-      {open && (
-        <div className="takt-panel absolute left-0 top-[calc(100%+8px)] z-40 w-[304px] rounded-[8px] p-3">
-          <div className="mb-2.5 flex items-center justify-between border-b border-white/[0.06] pb-2">
-            <span className="text-[12px] font-medium text-[#eceef2]">Cities &amp; Regions</span>
+      {open && activeCity && (
+        <div
+          role="dialog"
+          aria-label="Cities and regions"
+          className="takt-popover absolute left-0 top-[calc(100%+8px)] z-50 w-[308px] rounded-[8px] p-3"
+        >
+          <div className="mb-2.5 flex items-center justify-between border-b border-white/[0.07] pb-2">
+            <span className="text-[12px] font-semibold text-[var(--takt-text)]">
+              Cities &amp; Regions
+            </span>
             <button
               type="button"
-              onClick={() => setOpen(false)}
+              aria-label="Close city switcher"
+              onClick={() => {
+                setOpen(false);
+                triggerRef.current?.focus();
+              }}
               className="takt-btn-ghost rounded p-0.5"
             >
-              <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <X className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
           </div>
           <CityCatalogContent onClose={() => setOpen(false)} />

@@ -46,6 +46,7 @@ pub fn run() {
             commands::run_optimizer_cmd,
             commands::cancel_optimizer,
             commands::apply_pareto_solution,
+            commands::restore_pre_optimizer_network,
             commands::pin_scenario_baseline,
             commands::clear_scenario_baseline,
             commands::get_scenario_diff,

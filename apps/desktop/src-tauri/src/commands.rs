@@ -1588,6 +1588,12 @@ pub async fn run_optimizer_cmd(
         })
         .collect();
 
+    let pre_opt_network = state
+        .active_transit
+        .read()
+        .map_err(|_| "transit lock poisoned".to_string())?
+        .clone();
+
     {
         let mut guard = state
             .active_pareto
@@ -1599,6 +1605,7 @@ pub async fn run_optimizer_cmd(
             network_revision: net_rev,
             demand_revision: demand_rev,
             last_applied_revision: None,
+            pre_opt_network: Some(pre_opt_network),
             alternatives: opt_res.alternatives,
         };
     }
@@ -1701,6 +1708,73 @@ pub async fn apply_pareto_solution(
         snapshot,
         economics: alt.economics,
     })
+}
+
+#[tauri::command]
+pub async fn restore_pre_optimizer_network(
+    state: State<'_, AppState>,
+) -> Result<TransitNetworkSnapshotDto, String> {
+    let world = state
+        .current_world()
+        .ok_or_else(|| "no active city loaded".to_string())?;
+    let (cur_city_rev, cur_net_rev) = state.current_revisions();
+
+    let (prev_net, opt_run_id) = {
+        let archive = state
+            .active_pareto
+            .read()
+            .map_err(|_| "pareto lock poisoned".to_string())?;
+        if archive.city_revision != cur_city_rev {
+            return Err("Cannot restore: active city has changed.".into());
+        }
+        if archive.run_id != state.current_opt_run_id() {
+            return Err("Cannot restore: a newer optimization run was started.".into());
+        }
+        if archive.network_revision != cur_net_rev
+            && archive.last_applied_revision != Some(cur_net_rev)
+        {
+            return Err(
+                "Cannot restore: network was manually edited after applying an optimizer result."
+                    .into(),
+            );
+        }
+        let prev = archive
+            .pre_opt_network
+            .clone()
+            .ok_or_else(|| "No pre-optimizer network snapshot available.".to_string())?;
+        (prev, archive.run_id)
+    };
+
+    let (prev_net, snapshot) = tokio::task::spawn_blocking(move || {
+        let snap = build_transit_snapshot(&world, &prev_net);
+        (prev_net, snap)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let (post_city_rev, post_net_rev) = state.current_revisions();
+    if post_city_rev != cur_city_rev
+        || post_net_rev != cur_net_rev
+        || state.current_opt_run_id() != opt_run_id
+    {
+        return Err("City or network changed while restoring previous network.".into());
+    }
+
+    let mut archive = state
+        .active_pareto
+        .write()
+        .map_err(|_| "pareto lock poisoned".to_string())?;
+    {
+        let mut guard = state
+            .active_transit
+            .write()
+            .map_err(|_| "transit lock poisoned".to_string())?;
+        *guard = prev_net;
+    }
+    let new_rev = state.bump_network_revision();
+    archive.last_applied_revision = Some(new_rev);
+
+    Ok(snapshot)
 }
 
 #[tauri::command]

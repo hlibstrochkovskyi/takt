@@ -1,23 +1,33 @@
 @import "tailwindcss";
 @import "maplibre-gl/dist/maplibre-gl.css";
 
+@theme {
+  --font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 :root {
   color-scheme: dark;
   --takt-bg: #0b0c0e;
-  --takt-surface: rgba(17, 18, 21, 0.93);
-  --takt-surface-solid: #111215;
-  --takt-elevated: #1c1e23;
-  --takt-active: #252830;
-  --takt-hover: rgba(255, 255, 255, 0.055);
-  --takt-border: rgba(255, 255, 255, 0.085);
-  --takt-border-strong: rgba(255, 255, 255, 0.16);
-  --takt-divider: rgba(255, 255, 255, 0.06);
-  --takt-text: #eceef2;
-  --takt-text-2: #9499a6;
-  --takt-text-3: #5e636e;
-  --takt-chalk: #eceef2;
+  --takt-surface: #111215;
+  --takt-surface-alpha: rgba(17, 18, 21, 0.96);
+  --takt-popover: rgba(21, 23, 28, 0.97);
+  --takt-well: #0d0e11;
+  --takt-elevated: #1c1f26;
+  --takt-active: #252932;
+  --takt-hover: rgba(255, 255, 255, 0.06);
+  --takt-border: rgba(255, 255, 255, 0.09);
+  --takt-border-strong: rgba(255, 255, 255, 0.17);
+  --takt-divider: rgba(255, 255, 255, 0.065);
+  /* Three WCAG-AA (>= 4.8:1 on #111215) text levels + disabled */
+  --takt-text: #eef0f4;
+  --takt-text-2: #a5abb8;
+  --takt-text-3: #808796;
+  --takt-text-disabled: #555b68;
+  --takt-chalk: #eef0f4;
   --takt-chalk-hover: #ffffff;
   --takt-ink: #0b0c0e;
+  --takt-map-ctrl-right: 10px;
 }
 
 html,
@@ -31,9 +41,7 @@ body,
   overflow: hidden;
   background-color: var(--takt-bg);
   color: var(--takt-text);
-  font-family:
-    "Inter", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
-    sans-serif;
+  font-family: var(--font-sans);
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
 }
@@ -42,73 +50,76 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-/* Precision desktop surfaces — hairline refraction border + soft diffused depth */
-.takt-panel {
-  background: var(--takt-surface);
-  border: 1px solid var(--takt-border);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.045),
-    0 12px 32px -8px rgba(0, 0, 0, 0.65);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+@layer components {
+  /* Docked workbench chrome — crisp solid graphite, zero full-panel GPU blur */
+  .takt-panel {
+    background: var(--takt-surface-alpha);
+    border: 1px solid var(--takt-border);
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.48);
+  }
+
+  /* Transient floating overlays (popovers, tooltips, toasts) — clearly elevated above chrome */
+  .takt-popover {
+    background: var(--takt-popover);
+    border: 1px solid var(--takt-border-strong);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.055),
+      0 18px 42px -10px rgba(0, 0, 0, 0.8);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+
+  .takt-btn-primary {
+    background: var(--takt-chalk);
+    color: var(--takt-ink);
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    transition:
+      background-color 110ms ease,
+      opacity 110ms ease;
+  }
+
+  .takt-btn-primary:hover:not(:disabled) {
+    background: var(--takt-chalk-hover);
+  }
+
+  .takt-btn-secondary {
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--takt-text);
+    border: 1px solid var(--takt-border);
+    transition:
+      background-color 110ms ease,
+      border-color 110ms ease,
+      color 110ms ease;
+  }
+
+  .takt-btn-secondary:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.09);
+    border-color: var(--takt-border-strong);
+  }
+
+  .takt-btn-ghost {
+    color: var(--takt-text-2);
+    transition:
+      background-color 110ms ease,
+      color 110ms ease;
+  }
+
+  .takt-btn-ghost:hover:not(:disabled) {
+    background: var(--takt-hover);
+    color: var(--takt-text);
+  }
 }
 
-.takt-btn-primary {
-  background: var(--takt-chalk);
-  color: var(--takt-ink);
-  border: 1px solid rgba(255, 255, 255, 0.28);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.7),
-    0 1px 2px rgba(0, 0, 0, 0.45);
-  transition:
-    background-color 120ms cubic-bezier(0.2, 0, 0, 1),
-    transform 80ms cubic-bezier(0.2, 0, 0, 1),
-    opacity 120ms ease;
+button:focus-visible,
+[role="button"]:focus-visible,
+[role="switch"]:focus-visible,
+[role="tab"]:focus-visible,
+input:not([type="range"]):focus-visible {
+  outline: 1.5px solid rgba(238, 240, 244, 0.72);
+  outline-offset: 1px;
 }
 
-.takt-btn-primary:hover:not(:disabled) {
-  background: var(--takt-chalk-hover);
-}
-
-.takt-btn-primary:active:not(:disabled) {
-  transform: translateY(0.5px);
-}
-
-.takt-btn-secondary {
-  background: rgba(255, 255, 255, 0.045);
-  color: var(--takt-text);
-  border: 1px solid var(--takt-border);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
-  transition:
-    background-color 120ms cubic-bezier(0.2, 0, 0, 1),
-    border-color 120ms cubic-bezier(0.2, 0, 0, 1),
-    color 120ms ease,
-    transform 80ms cubic-bezier(0.2, 0, 0, 1);
-}
-
-.takt-btn-secondary:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.085);
-  border-color: var(--takt-border-strong);
-}
-
-.takt-btn-secondary:active:not(:disabled) {
-  transform: translateY(0.5px);
-  background: rgba(255, 255, 255, 0.035);
-}
-
-.takt-btn-ghost {
-  color: var(--takt-text-2);
-  transition:
-    background-color 110ms ease,
-    color 110ms ease;
-}
-
-.takt-btn-ghost:hover:not(:disabled) {
-  background: var(--takt-hover);
-  color: var(--takt-text);
-}
-
-/* Machined precision range input (no thick native WebKitGTK chrome!) */
+/* Machined precision range input */
 input[type="range"].takt-range {
   -webkit-appearance: none;
   appearance: none;
@@ -135,31 +146,39 @@ input[type="range"].takt-range::-webkit-slider-thumb {
   height: 11px;
   margin-top: -4.5px;
   border-radius: 999px;
-  background: #eceef2;
-  border: 1.5px solid #0b0c0e;
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.25), 0 1px 3px rgba(0, 0, 0, 0.7);
+  background: var(--takt-chalk);
+  border: 1.5px solid var(--takt-ink);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.28), 0 1px 3px rgba(0, 0, 0, 0.7);
   transition: transform 100ms ease, box-shadow 120ms ease;
 }
 
 input[type="range"].takt-range:hover::-webkit-slider-thumb {
   transform: scale(1.12);
-  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.12), 0 1px 4px rgba(0, 0, 0, 0.8);
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.14), 0 1px 4px rgba(0, 0, 0, 0.8);
+}
+
+input[type="range"].takt-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 2px var(--takt-ink), 0 0 0 4px rgba(238, 240, 244, 0.75);
 }
 
 input[type="range"].takt-range:active::-webkit-slider-thumb {
   transform: scale(1.04);
-  box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.18);
+  box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.2);
+}
+
+/* Standalone compact range (with visible rail) for contextual tool strips */
+input[type="range"].takt-range-rail::-webkit-slider-runnable-track {
+  height: 2px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.2);
 }
 
 /* Dark graphite override for MapLibre NavigationControl (+ / - / compass) */
 .maplibregl-ctrl-group {
-  background: rgba(17, 18, 21, 0.92) !important;
-  border: 1px solid rgba(255, 255, 255, 0.085) !important;
+  background: var(--takt-surface-alpha) !important;
+  border: 1px solid var(--takt-border) !important;
   border-radius: 8px !important;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.045),
-    0 8px 24px -6px rgba(0, 0, 0, 0.65) !important;
-  backdrop-filter: blur(12px);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5) !important;
   overflow: hidden;
 }
 
@@ -167,7 +186,7 @@ input[type="range"].takt-range:active::-webkit-slider-thumb {
   width: 28px !important;
   height: 28px !important;
   background-color: transparent !important;
-  border-color: rgba(255, 255, 255, 0.06) !important;
+  border-color: var(--takt-divider) !important;
   transition: background-color 110ms ease;
 }
 
@@ -176,7 +195,7 @@ input[type="range"].takt-range:active::-webkit-slider-thumb {
 }
 
 .maplibregl-ctrl-group button .maplibregl-ctrl-icon {
-  filter: invert(0.86) brightness(1.08);
+  filter: invert(0.88) brightness(1.06);
   opacity: 0.85;
 }
 
@@ -186,18 +205,19 @@ input[type="range"].takt-range:active::-webkit-slider-thumb {
 
 .maplibregl-ctrl-bottom-right {
   bottom: 36px !important;
-  right: 10px !important;
+  right: var(--takt-map-ctrl-right) !important;
+  transition: right 140ms ease;
 }
 
 .maplibregl-ctrl-attrib {
-  background: rgba(11, 12, 14, 0.65) !important;
-  color: #6b707c !important;
-  font-size: 9px !important;
+  background: rgba(11, 12, 14, 0.78) !important;
+  color: var(--takt-text-3) !important;
+  font-size: 10px !important;
   border-radius: 4px !important;
 }
 
 .maplibregl-ctrl-attrib a {
-  color: #8b909a !important;
+  color: var(--takt-text-2) !important;
 }
 
 /* Minimal dark scrollbars */
@@ -211,10 +231,10 @@ input[type="range"].takt-range:active::-webkit-slider-thumb {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.14);
   border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.26);
 }

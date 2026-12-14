@@ -353,6 +353,10 @@ export async function applyParetoSolution(
   return invoke<ApplyParetoPayloadDto>("apply_pareto_solution", { solutionId });
 }
 
+export async function restorePreOptimizerNetwork(): Promise<TransitNetworkSnapshotDto> {
+  return invoke<TransitNetworkSnapshotDto>("restore_pre_optimizer_network");
+}
+
 export async function pinScenarioBaseline(
   name: string,
   req: EconParamsRequest,

@@ -40,6 +40,7 @@ pub struct ParetoArchive {
     pub network_revision: u64,
     pub demand_revision: u64,
     pub last_applied_revision: Option<u64>,
+    pub pre_opt_network: Option<TransitNetwork>,
     pub alternatives: Vec<ParetoAlternative>,
 }
 

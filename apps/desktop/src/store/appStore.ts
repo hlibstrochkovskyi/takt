@@ -242,6 +242,7 @@ interface AppStoreState {
   runLockAndOptimize: () => Promise<void>;
   cancelCurrentOptimizer: () => Promise<void>;
   applyParetoAlt: (solutionId: number) => Promise<void>;
+  restorePreOptimizerNetwork: () => Promise<void>;
   pinCurrentAsBaselineA: () => Promise<void>;
   clearBaselineA: () => Promise<void>;
   refreshScenarioDiff: () => Promise<void>;
@@ -932,11 +933,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   setEditorTool: (tool) =>
-    set({
-      editorTool: tool,
-      selectionMode: false,
-      draftWaypoints: [],
-    }),
+    set((s) =>
+      s.editorTool === tool
+        ? { selectionMode: false }
+        : {
+            editorTool: tool,
+            selectionMode: false,
+            draftWaypoints: [],
+          },
+    ),
   addDraftWaypoint: (lon, lat) =>
     set((s) => ({ draftWaypoints: [...s.draftWaypoints, [lon, lat]] })),
   undoDraftWaypoint: () =>
@@ -1330,14 +1335,6 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         optProgress: null,
         optPreviewLines: [],
       });
-      // Immediately showcase the best non-empty Pareto network on the map so the user sees results right away!
-      const autoPick =
-        res.alternatives.find((a) => a.label.startsWith("Recommended") && a.line_count > 0) ??
-        res.alternatives.find((a) => a.line_count > 0) ??
-        res.alternatives[0];
-      if (autoPick) {
-        await get().applyParetoAlt(autoPick.id);
-      }
     } catch (err) {
       if (get().activeCity?.meta.id !== startCityId) {
         return;
@@ -1364,6 +1361,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         simStale: s.simResult !== null,
         error: null,
       }));
+    } catch (err) {
+      set({ error: String(err) });
+    }
+  },
+
+  restorePreOptimizerNetwork: async () => {
+    try {
+      const snapshot = await api.restorePreOptimizerNetwork();
+      set((s) => ({
+        transitSnapshot: snapshot,
+        appliedParetoId: null,
+        selectedLineId: null,
+        selectedLineProfile: null,
+        inspectedStop: null,
+        simInputEpoch: s.simInputEpoch + 1,
+        simStale: s.simResult !== null,
+        error: null,
+      }));
+      void get().refreshEconomics();
     } catch (err) {
       set({ error: String(err) });
     }

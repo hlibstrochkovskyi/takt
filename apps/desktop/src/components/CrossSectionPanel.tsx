@@ -9,8 +9,8 @@ export function CrossSectionPanel() {
 
   const isMetro = profile.mode === "Metro";
   const w = 680;
-  const h = 136;
-  const padL = 42;
+  const h = 132;
+  const padL = 44;
   const padR = 16;
   const padT = 14;
   const padB = 22;
@@ -31,6 +31,22 @@ export function CrossSectionPanel() {
 
   const xOf = (distM: number) => padL + (distM / totalLen) * plotW;
   const yOf = (zM: number) => padT + ((zHi - zM) / (zHi - zLo)) * plotH;
+
+  // Locate steepest grade segment so planner immediately sees where max_grade_pct occurs
+  let steepestMidDist = 0;
+  let steepestMidZ = profile.samples[0].alignment_z_m;
+  let steepestGrade = 0;
+  for (let i = 1; i < profile.samples.length; i++) {
+    const a = profile.samples[i - 1];
+    const b = profile.samples[i];
+    const dd = Math.max(1e-3, b.dist_m - a.dist_m);
+    const g = (Math.abs(b.alignment_z_m - a.alignment_z_m) / dd) * 100;
+    if (g > steepestGrade) {
+      steepestGrade = g;
+      steepestMidDist = 0.5 * (a.dist_m + b.dist_m);
+      steepestMidZ = 0.5 * (a.alignment_z_m + b.alignment_z_m);
+    }
+  }
 
   const surfacePts = profile.samples
     .map((s) => `${xOf(s.dist_m).toFixed(1)},${yOf(s.surface_z_m).toFixed(1)}`)
@@ -74,46 +90,56 @@ export function CrossSectionPanel() {
             className="h-2 w-2 shrink-0 rounded-full"
             style={{ backgroundColor: lineRgb }}
           />
-          <span className="truncate text-[12px] font-medium text-[#eceef2]">
+          <span className="truncate text-[12px] font-semibold text-[var(--takt-text)]">
             {profile.name}
           </span>
-          <span className="rounded-[4px] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-[#9499a6]">
+          <span className="rounded-[4px] bg-white/[0.07] px-1.5 py-0.5 text-[10px] font-medium text-[var(--takt-text-2)]">
             {profile.mode}
           </span>
-          <span className="text-[11px] text-[#5e636e]">Elevation Profile</span>
+          <span className="text-[11px] text-[var(--takt-text-3)]">Elevation Profile</span>
         </div>
 
-        <div className="flex items-center gap-3 font-mono text-[10px] text-[#7a808d] tabular-nums shrink-0">
+        <div className="flex items-center gap-3 font-mono text-[10.5px] text-[var(--takt-text-2)] tabular-nums shrink-0">
           <span>
-            Grade{" "}
-            <strong className={gradeExceeded ? "text-rose-400" : "text-[#eceef2]"}>
+            Max Grade{" "}
+            <strong className={gradeExceeded ? "text-rose-400" : "text-[var(--takt-text)]"}>
               {profile.max_grade_pct.toFixed(1)}%
             </strong>
           </span>
           {isMetro && (
             <>
               <span>
-                Depth <strong className="text-[#eceef2]">-{profile.max_depth_m.toFixed(0)}m</strong>
+                Depth{" "}
+                <strong className="text-[var(--takt-text)]">
+                  -{profile.max_depth_m.toFixed(0)}m
+                </strong>
               </span>
               <span>
-                C&amp;C <strong className="text-[#c7cbd4]">{(profile.cut_and_cover_m / 1000).toFixed(2)}km</strong>
-                {" / "}TBM <strong className="text-[#c7cbd4]">{(profile.deep_tbm_m / 1000).toFixed(2)}km</strong>
+                C&amp;C{" "}
+                <strong className="text-[var(--takt-text)]">
+                  {(profile.cut_and_cover_m / 1000).toFixed(2)}km
+                </strong>
+                {" / "}TBM{" "}
+                <strong className="text-[var(--takt-text)]">
+                  {(profile.deep_tbm_m / 1000).toFixed(2)}km
+                </strong>
               </span>
             </>
           )}
-          {waterSpans.length > 0 && <span className="text-sky-300/90">River</span>}
+          {waterSpans.length > 0 && <span className="text-sky-300">Water</span>}
           <button
             type="button"
+            aria-label="Close elevation profile"
             onClick={() => void selectLineForProfile(null)}
             className="takt-btn-ghost rounded p-0.5"
             title="Close profile"
           >
-            <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+            <X className="h-3.5 w-3.5" strokeWidth={1.6} />
           </button>
         </div>
       </div>
 
-      <svg viewBox={`0 0 ${w} ${h}`} className="h-32 w-full select-none">
+      <svg viewBox={`0 0 ${w} ${h}`} className="h-[124px] w-full select-none">
         {[0, 0.5, 1].map((frac) => {
           const z = zLo + (zHi - zLo) * (1 - frac);
           const y = padT + frac * plotH;
@@ -124,16 +150,16 @@ export function CrossSectionPanel() {
                 y1={y}
                 x2={w - padR}
                 y2={y}
-                stroke="rgba(255,255,255,0.06)"
+                stroke="rgba(255,255,255,0.07)"
                 strokeDasharray="2 3"
               />
               <text
                 x={padL - 6}
                 y={y + 3}
                 textAnchor="end"
-                fill="#5e636e"
-                fontSize={9}
-                fontFamily="monospace"
+                fill="#808796"
+                fontSize={9.5}
+                fontFamily="var(--font-mono)"
               >
                 {z.toFixed(0)}m
               </text>
@@ -141,7 +167,7 @@ export function CrossSectionPanel() {
           );
         })}
 
-        <polygon points={groundPoly} fill="rgba(255, 255, 255, 0.035)" />
+        <polygon points={groundPoly} fill="rgba(255, 255, 255, 0.04)" />
 
         {waterSpans.map(([d0, d1], i) => (
           <rect
@@ -150,14 +176,14 @@ export function CrossSectionPanel() {
             y={padT}
             width={Math.max(3, xOf(d1) - xOf(d0))}
             height={plotH}
-            fill="rgba(56, 189, 248, 0.12)"
+            fill="rgba(56, 189, 248, 0.14)"
           />
         ))}
 
         {/* DEM Terrain Surface */}
         <polyline
           fill="none"
-          stroke="rgba(236, 238, 242, 0.45)"
+          stroke="rgba(238, 240, 244, 0.48)"
           strokeWidth={1.25}
           points={surfacePts}
         />
@@ -184,10 +210,29 @@ export function CrossSectionPanel() {
                 y2={yOf(s.alignment_z_m)}
                 stroke="#f59e0b"
                 strokeWidth={3}
-                strokeOpacity={0.5}
+                strokeOpacity={0.55}
               />
             );
           })}
+
+        {/* Marker showing steepest grade point */}
+        {steepestGrade >= 0.5 && (
+          <g>
+            <title>
+              Steepest grade: {profile.max_grade_pct.toFixed(1)}% at{" "}
+              {(steepestMidDist / 1000).toFixed(2)} km
+            </title>
+            <circle
+              cx={xOf(steepestMidDist)}
+              cy={yOf(steepestMidZ)}
+              r={4.2}
+              fill="none"
+              stroke={gradeExceeded ? "#fb7185" : "#eef0f4"}
+              strokeWidth={1.3}
+              strokeDasharray="2 1.5"
+            />
+          </g>
+        )}
 
         {profile.stations.map((st, idx) => {
           const sx = xOf(st.dist_m);
@@ -201,7 +246,7 @@ export function CrossSectionPanel() {
                   y1={sySurf}
                   x2={sx}
                   y2={syPlat}
-                  stroke="rgba(236,238,242,0.3)"
+                  stroke="rgba(238,240,244,0.34)"
                   strokeWidth={1.2}
                   strokeDasharray="2 2"
                 />
@@ -210,7 +255,7 @@ export function CrossSectionPanel() {
                 cx={sx}
                 cy={syPlat}
                 r={3}
-                fill="#eceef2"
+                fill="#eef0f4"
                 stroke={lineRgb}
                 strokeWidth={1.5}
               />
@@ -219,9 +264,9 @@ export function CrossSectionPanel() {
                   x={sx}
                   y={h - 5}
                   textAnchor="middle"
-                  fill="#6d7380"
-                  fontSize={8.5}
-                  fontFamily="monospace"
+                  fill="#a5abb8"
+                  fontSize={9}
+                  fontFamily="var(--font-mono)"
                 >
                   {(st.dist_m / 1000).toFixed(1)}km
                   {isMetro ? ` (-${st.depth_m.toFixed(0)}m)` : ""}

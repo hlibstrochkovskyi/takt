@@ -10,6 +10,14 @@ function formatClock(sec: number): string {
 
 const SPEEDS = [30, 120, 360, 900];
 
+const TIME_STOPS = [
+  { label: "00:00", sec: 0, pct: 0, align: "left" as const, peak: false },
+  { label: "08:00 AM", sec: 8 * 3600, pct: (8 / 24) * 100, align: "center" as const, peak: true },
+  { label: "12:30", sec: 12.5 * 3600, pct: (12.5 / 24) * 100, align: "center" as const, peak: false },
+  { label: "17:30 PM", sec: 17.5 * 3600, pct: (17.5 / 24) * 100, align: "center" as const, peak: true },
+  { label: "23:59", sec: 86340, pct: 100, align: "right" as const, peak: false },
+];
+
 export function TimelineDock() {
   const simResult = useAppStore((s) => s.simResult);
   const simTimeSec = useAppStore((s) => s.simTimeSec);
@@ -30,7 +38,12 @@ export function TimelineDock() {
       <button
         type="button"
         onClick={() => setIsPlaying(!isPlaying)}
-        className="takt-btn-primary flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px]"
+        aria-label={isPlaying ? "Pause simulation playback" : "Play simulation playback"}
+        className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] border transition-colors ${
+          isPlaying
+            ? "border-white/30 bg-[var(--takt-active)] text-[var(--takt-text)]"
+            : "takt-btn-secondary"
+        }`}
         title={isPlaying ? "Pause (Space)" : "Play (Space)"}
       >
         {isPlaying ? (
@@ -40,29 +53,30 @@ export function TimelineDock() {
         )}
       </button>
 
-      <div className="w-11 shrink-0 font-mono text-[13px] font-medium text-[#eceef2] tabular-nums">
+      <div className="w-11 shrink-0 font-mono text-[13px] font-medium text-[var(--takt-text)] tabular-nums">
         {formatClock(simTimeSec)}
       </div>
 
-      {/* Precision NLE Scrubber with subtle peak ticks */}
-      <div className="flex flex-1 flex-col justify-center gap-0.5">
+      {/* Proportionally aligned 24h NLE Scrubber */}
+      <div className="flex flex-1 flex-col justify-center">
         <div className="relative flex h-4 items-center">
-          <div className="pointer-events-none absolute inset-x-0 h-[2px] rounded-full bg-white/[0.1]" />
-          {/* 08:00 AM Peak tick & 17:30 PM Peak tick */}
+          <div className="pointer-events-none absolute inset-x-0 h-[2px] rounded-full bg-white/[0.12]" />
+          {/* 08:00 AM & 17:30 PM peak ticks */}
           <div
-            className="pointer-events-none absolute h-2 w-[1px] bg-white/30"
+            className="pointer-events-none absolute h-2 w-[1px] bg-white/40"
             style={{ left: `${(8 / 24) * 100}%` }}
           />
           <div
-            className="pointer-events-none absolute h-2 w-[1px] bg-white/30"
+            className="pointer-events-none absolute h-2 w-[1px] bg-white/40"
             style={{ left: `${(17.5 / 24) * 100}%` }}
           />
           <div
-            className="pointer-events-none absolute left-0 h-[2px] rounded-full bg-[#eceef2]"
+            className="pointer-events-none absolute left-0 h-[2px] rounded-full bg-[var(--takt-chalk)]"
             style={{ width: `${pct}%` }}
           />
           <input
             type="range"
+            aria-label="Simulation time of day"
             min={0}
             max={86399}
             step={60}
@@ -71,56 +85,49 @@ export function TimelineDock() {
             className="takt-range relative z-10 w-full"
           />
         </div>
-        <div className="flex justify-between font-mono text-[9px] text-[#5e636e] tabular-nums">
-          <button
-            type="button"
-            onClick={() => setSimTimeSec(0)}
-            className="hover:text-[#c7cbd4] transition-colors"
-          >
-            00:00
-          </button>
-          <button
-            type="button"
-            onClick={() => setSimTimeSec(8 * 3600)}
-            className="text-[#9499a6] hover:text-[#eceef2] transition-colors"
-          >
-            08:00 Peak
-          </button>
-          <button
-            type="button"
-            onClick={() => setSimTimeSec(12.5 * 3600)}
-            className="hover:text-[#c7cbd4] transition-colors"
-          >
-            12:30
-          </button>
-          <button
-            type="button"
-            onClick={() => setSimTimeSec(17.5 * 3600)}
-            className="text-[#9499a6] hover:text-[#eceef2] transition-colors"
-          >
-            17:30 Peak
-          </button>
-          <button
-            type="button"
-            onClick={() => setSimTimeSec(23 * 3600)}
-            className="hover:text-[#c7cbd4] transition-colors"
-          >
-            23:00
-          </button>
+        <div className="relative h-3.5 font-mono text-[9.5px] tabular-nums">
+          {TIME_STOPS.map((stop) => (
+            <button
+              key={stop.label}
+              type="button"
+              onClick={() => setSimTimeSec(stop.sec)}
+              style={{
+                left: `${stop.pct}%`,
+                transform:
+                  stop.align === "center"
+                    ? "translateX(-50%)"
+                    : stop.align === "right"
+                      ? "translateX(-100%)"
+                      : undefined,
+              }}
+              className={`absolute top-0 whitespace-nowrap transition-colors ${
+                stop.peak
+                  ? "text-[var(--takt-text-2)] hover:text-[var(--takt-text)]"
+                  : "text-[var(--takt-text-3)] hover:text-[var(--takt-text)]"
+              }`}
+            >
+              {stop.label}
+            </button>
+          ))}
         </div>
       </div>
 
-      {/* Speed segmented selector */}
-      <div className="flex items-center gap-0.5 border-l border-white/[0.07] pl-2.5">
+      {/* Speed selector */}
+      <div
+        role="group"
+        aria-label="Playback speed"
+        className="flex items-center gap-0.5 border-l border-white/[0.08] pl-2.5"
+      >
         {SPEEDS.map((spd) => (
           <button
             key={spd}
             type="button"
+            aria-pressed={playbackSpeed === spd}
             onClick={() => setPlaybackSpeed(spd)}
             className={`rounded-[4px] px-1.5 py-0.5 font-mono text-[10px] tabular-nums transition-colors ${
               playbackSpeed === spd
-                ? "bg-[#252830] text-[#eceef2]"
-                : "text-[#6d7380] hover:text-[#c7cbd4]"
+                ? "bg-[var(--takt-active)] text-[var(--takt-text)]"
+                : "text-[var(--takt-text-3)] hover:text-[var(--takt-text)]"
             }`}
           >
             {spd}×
@@ -128,7 +135,7 @@ export function TimelineDock() {
         ))}
       </div>
 
-      <div className="hidden sm:block w-16 text-right border-l border-white/[0.07] pl-2.5 font-mono text-[11px] text-[#9499a6] tabular-nums whitespace-nowrap">
+      <div className="hidden sm:block w-16 text-right border-l border-white/[0.08] pl-2.5 font-mono text-[11px] text-[var(--takt-text-2)] tabular-nums whitespace-nowrap">
         {hourSpeed > 0 ? `${hourSpeed.toFixed(1)} km/h` : "—"}
       </div>
     </div>
