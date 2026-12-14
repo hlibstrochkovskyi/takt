@@ -309,11 +309,13 @@ export function CityCatalogContent({
 export function CitySwitcher({
   open,
   setOpen,
-  onTriggerNoCity,
+  leftPanelOpen,
+  onOpenLauncher,
 }: {
   open: boolean;
   setOpen: (v: boolean) => void;
-  onTriggerNoCity?: () => void;
+  leftPanelOpen: boolean;
+  onOpenLauncher: () => void;
 }) {
   const activeCity = useAppStore((s) => s.activeCity);
   const isIngesting = useAppStore((s) => s.isIngesting);
@@ -342,14 +344,32 @@ export function CitySwitcher({
     };
   }, [open, setOpen]);
 
-  // If no city is loaded and the startup left launcher is already visible, don't spawn a duplicate popover
-  const handleTrigger = () => {
-    if (!activeCity && onTriggerNoCity) {
-      onTriggerNoCity();
-      return;
+  // Before any city is loaded: avoid a dead duplicate "Open City ▾" dropdown when the launcher is already visible
+  if (!activeCity) {
+    if (leftPanelOpen) {
+      return (
+        <span className="flex h-7 items-center gap-1.5 px-2 text-[12px] text-[var(--takt-text-3)] select-none">
+          No city open
+          {isIngesting && (
+            <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+          )}
+        </span>
+      );
     }
-    setOpen(!open);
-  };
+    return (
+      <button
+        type="button"
+        onClick={onOpenLauncher}
+        className="flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium text-[var(--takt-text)] transition-colors hover:bg-white/[0.06]"
+        title="Show the Open City panel"
+      >
+        Open City
+        {isIngesting && (
+          <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+        )}
+      </button>
+    );
+  }
 
   return (
     <div ref={wrapRef} className="relative">
@@ -358,17 +378,15 @@ export function CitySwitcher({
         type="button"
         aria-expanded={open}
         aria-haspopup="dialog"
-        onClick={handleTrigger}
+        onClick={() => setOpen(!open)}
         className={`flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium transition-colors ${
           open
             ? "bg-white/[0.1] text-[var(--takt-text)]"
             : "text-[var(--takt-text)] hover:bg-white/[0.06]"
         }`}
-        title={activeCity ? "Switch city or import a new OSM region" : "Open or import a city"}
+        title="Switch city or import a new OSM region"
       >
-        <span className="max-w-36 truncate">
-          {activeCity ? activeCity.meta.name : "Open City"}
-        </span>
+        <span className="max-w-36 truncate">{activeCity.meta.name}</span>
         {isIngesting && (
           <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
         )}
@@ -380,7 +398,7 @@ export function CitySwitcher({
         />
       </button>
 
-      {open && activeCity && (
+      {open && (
         <div
           role="dialog"
           aria-label="Cities and regions"

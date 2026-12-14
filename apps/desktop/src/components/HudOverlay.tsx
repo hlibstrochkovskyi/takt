@@ -476,7 +476,8 @@ export function HudOverlay() {
               setCityMenuOpen(v);
               if (v) setLayersMenuOpen(false);
             }}
-            onTriggerNoCity={() => setLeftPanelOpen(true)}
+            leftPanelOpen={leftPanelOpen}
+            onOpenLauncher={() => setLeftPanelOpen(true)}
           />
         </div>
 
