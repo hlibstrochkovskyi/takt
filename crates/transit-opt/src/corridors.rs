@@ -149,7 +149,7 @@ pub fn discover_candidate_corridors(
         }
         city_span = (gx1 - gx0).max(gy1 - gy0).max(800.0);
     }
-    let min_corridor_len = (city_span * 0.28).clamp(450.0, 900.0);
+    let min_corridor_len = (city_span * 0.30).clamp(550.0, 1300.0);
     let dedup_radius = (city_span * 0.16).clamp(220.0, 550.0);
 
     let mut raw: Vec<(MetersXY, MetersXY, f32)> = Vec::new();
@@ -355,7 +355,7 @@ pub fn discover_candidate_corridors(
         }
 
         if !major_hubs.is_empty() {
-            let feeder_min_len = (min_corridor_len * 0.75).clamp(400.0, 750.0);
+            let feeder_min_len = (city_span * 0.28).clamp(500.0, 1350.0);
             let mut by_res: Vec<usize> = (0..zones.len()).collect();
             by_res.sort_by(|&a, &b| zones[b].residents.cmp(&zones[a].residents));
 

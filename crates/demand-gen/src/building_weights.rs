@@ -67,8 +67,8 @@ pub fn estimate_realistic_population(world: &CityWorld) -> u32 {
         let gfa = (fp * (b.levels.max(1.0) as f64)).min(120_000.0);
         match b.use_type {
             BuildingUse::Residential => res_gfa_m2 += gfa,
-            BuildingUse::Mixed => res_gfa_m2 += gfa * 0.55,
-            BuildingUse::Unknown => res_gfa_m2 += gfa * 0.45,
+            BuildingUse::Mixed => res_gfa_m2 += gfa * 0.45,
+            BuildingUse::Unknown => res_gfa_m2 += gfa * 0.26,
             _ => {}
         }
     }
@@ -76,8 +76,9 @@ pub fn estimate_realistic_population(world: &CityWorld) -> u32 {
     // Coverage ratio: typical European urban fabric has 12–35% ground footprint coverage
     let coverage = (total_footprint_m2 / (area_km2 * 1_000_000.0)).clamp(0.0, 0.6);
     let gfa_confidence = ((coverage - 0.03) / 0.14).clamp(0.0, 1.0);
-    // ~38 m² residential GFA per resident (European urban average)
-    let gfa_pop = res_gfa_m2 / 38.0;
+    // ~52 m² gross residential floor area per resident (accounts for walls, circulation,
+    // ground-floor retail, and bbox-based footprint overestimation in cached bundles).
+    let gfa_pop = res_gfa_m2 / 52.0;
 
     // 2. Road-network density fallback (count ONLY nodes inside the user bbox, excluding ingest buffer)
     let mut in_bbox_nodes = 0usize;
@@ -87,12 +88,12 @@ pub fn estimate_realistic_population(world: &CityWorld) -> u32 {
         }
     }
     let nodes_per_km2 = (in_bbox_nodes as f64) / area_km2;
-    let road_density_per_km2 = (nodes_per_km2 * 8.5).clamp(2_200.0, 11_000.0);
+    let road_density_per_km2 = (nodes_per_km2 * 5.2).clamp(1_800.0, 7_500.0);
     let road_pop = road_density_per_km2 * area_km2;
 
     let blended_density = (gfa_confidence * (gfa_pop / area_km2)
         + (1.0 - gfa_confidence) * (road_pop / area_km2))
-        .clamp(1_500.0, 16_000.0);
+        .clamp(1_500.0, 9_500.0);
     let clamped = (blended_density * area_km2).clamp(5_000.0, 600_000.0);
 
     // Round cleanly to nearest 5,000 for crisp UI slider display
@@ -386,10 +387,12 @@ pub fn compute_node_weights(
                 work_weight[idx] *= m.max(0.0);
             }
             if brush.added_residents > 0.0 {
-                home_weight[idx] += (brush.added_residents as f64) * 35.0 * share;
+                // Match natural building GFA weight scale (~48 m² GFA per resident)
+                home_weight[idx] += (brush.added_residents as f64) * 48.0 * share;
             }
             if brush.added_jobs > 0.0 {
-                work_weight[idx] += (brush.added_jobs as f64) * 35.0 * share;
+                // Match workplace GFA weight scale (~40 m² GFA per job)
+                work_weight[idx] += (brush.added_jobs as f64) * 40.0 * share;
             }
         }
     }

@@ -37,6 +37,78 @@ fn min_vertex_deflection_radius_m(pts: &[MetersXY]) -> (f32, Option<MetersXY>) {
     (min_r, worst_xy)
 }
 
+/// Samples a polyline at cumulative arc-length `target_s` using binary search + linear interpolation.
+fn sample_polyline_at_s(pts: &[MetersXY], cum_s: &[f32], target_s: f32) -> MetersXY {
+    let n = pts.len();
+    if target_s <= 0.0 {
+        return pts[0];
+    }
+    if target_s >= cum_s[n - 1] {
+        return pts[n - 1];
+    }
+    let idx = match cum_s.binary_search_by(|s| s.total_cmp(&target_s)) {
+        Ok(i) => return pts[i],
+        Err(i) => i.saturating_sub(1).min(n - 2),
+    };
+    let ds = (cum_s[idx + 1] - cum_s[idx]).max(1e-5);
+    let t = ((target_s - cum_s[idx]) / ds).clamp(0.0, 1.0);
+    MetersXY::new(
+        pts[idx].x + (pts[idx + 1].x - pts[idx].x) * t,
+        pts[idx].y + (pts[idx + 1].y - pts[idx].y) * t,
+    )
+}
+
+/// Computes minimum street-alignment horizontal curve radius over a physical vehicle-scale
+/// arc-length chord window `±chord_m` using the inscribed circular tangent formula
+/// `R = (0.5 * chord_m) / tan(theta / 2)`. This equals the true radius on smooth curves,
+/// collapses cleanly toward 0m on 180° hairpins, and eliminates false-positive `2m` radii
+/// from 1–4m OSM crosswalk/intersection digitization nodes.
+pub(crate) fn min_surface_chord_radius_m(pts: &[MetersXY], chord_m: f32) -> (f32, Option<MetersXY>) {
+    if pts.len() < 3 {
+        return (f32::INFINITY, None);
+    }
+    let mut cum_s = Vec::with_capacity(pts.len());
+    cum_s.push(0.0f32);
+    for w in pts.windows(2) {
+        let d = w[0].distance_to(w[1]);
+        cum_s.push(cum_s.last().copied().unwrap_or(0.0) + d);
+    }
+    let total_s = *cum_s.last().unwrap_or(&0.0);
+    if total_s < chord_m * 2.0 + 1.0 {
+        return (f32::INFINITY, None);
+    }
+
+    let step = (chord_m * 0.25).max(4.0);
+    let mut s = chord_m;
+    let mut min_r = f32::INFINITY;
+    let mut worst_xy = None;
+    while s <= total_s - chord_m {
+        let p0 = sample_polyline_at_s(pts, &cum_s, s - chord_m);
+        let p1 = sample_polyline_at_s(pts, &cum_s, s);
+        let p2 = sample_polyline_at_s(pts, &cum_s, s + chord_m);
+        let ux = p1.x - p0.x;
+        let uy = p1.y - p0.y;
+        let vx = p2.x - p1.x;
+        let vy = p2.y - p1.y;
+        let a = (ux * ux + uy * uy).sqrt();
+        let b = (vx * vx + vy * vy).sqrt();
+        if a > 1.0 && b > 1.0 {
+            let cos_t = ((ux * vx + uy * vy) / (a * b)).clamp(-1.0, 1.0);
+            let theta = cos_t.acos();
+            if theta >= 0.04 {
+                let half_tan = (0.5 * theta).tan().max(1e-4);
+                let r = (0.5 * chord_m) / half_tan;
+                if r < min_r {
+                    min_r = r;
+                    worst_xy = Some(p1);
+                }
+            }
+        }
+        s += step;
+    }
+    (min_r, worst_xy)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum IssueSeverity {
@@ -348,7 +420,7 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
                         poly.push(pt);
                     }
                 }
-                let (min_r, worst_xy) = min_vertex_deflection_radius_m(&poly);
+                let (min_r, worst_xy) = min_surface_chord_radius_m(&poly, 30.0);
                 if min_r < spec.min_curve_radius_m {
                     issues.push(EngineeringIssue {
                         severity: IssueSeverity::Warning,

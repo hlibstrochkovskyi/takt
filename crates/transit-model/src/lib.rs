@@ -192,6 +192,32 @@ mod tests {
             "expected METRO_SHARP_CURVE on 90-deg 300m kink, got {:?}",
             krep.issues
         );
+
+        // Chord-based surface curvature ignores 2m OSM micro-kinks on a straight arterial
+        // while still catching genuine acute hairpins.
+        let micro_kink = vec![
+            MetersXY::new(0.0, 0.0),
+            MetersXY::new(40.0, 0.0),
+            MetersXY::new(42.0, 1.0),
+            MetersXY::new(44.0, 0.0),
+            MetersXY::new(90.0, 0.0),
+        ];
+        let (r_kink, _) = validator::min_surface_chord_radius_m(&micro_kink, 30.0);
+        assert!(
+            r_kink > 100.0,
+            "2m OSM micro-kink must not produce a fake tight radius, got {r_kink:.1}m"
+        );
+        let hairpin = vec![
+            MetersXY::new(0.0, 0.0),
+            MetersXY::new(50.0, 0.0),
+            MetersXY::new(50.0, 4.0),
+            MetersXY::new(0.0, 4.0),
+        ];
+        let (r_hairpin, _) = validator::min_surface_chord_radius_m(&hairpin, 30.0);
+        assert!(
+            r_hairpin < 10.0,
+            "genuine hairpin turn must be flagged (<10m), got {r_hairpin:.1}m"
+        );
     }
 
     trait Helper {

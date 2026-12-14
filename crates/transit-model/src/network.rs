@@ -552,17 +552,35 @@ pub fn route_surface_edges(
                     continue;
                 }
                 let v = g.edge_targets[e].as_usize();
+                // Hard grade constraint MUST strictly dominate soft width/class preferences so
+                // surface routing never climbs an illegal grade (> max_grade_pct) just to avoid
+                // a slightly narrower flat street!
                 let grade_pen = if g.edge_max_grade_pct[e] > spec.max_grade_pct {
-                    8.0
+                    35.0
                 } else {
                     1.0
                 };
                 let width_pen = if g.edge_width_m[e] < spec.min_road_width_m {
-                    2.5
+                    if matches!(mode, TransitMode::Tram | TransitMode::Brt) {
+                        3.2
+                    } else {
+                        2.0
+                    }
                 } else {
                     1.0
                 };
-                let step = g.edge_length_m[e] * grade_pen * width_pen;
+                let class_pen = if matches!(mode, TransitMode::Tram | TransitMode::Brt) {
+                    match g.edge_road_class[e] {
+                        core_types::RoadClass::Residential
+                        | core_types::RoadClass::LivingStreet
+                        | core_types::RoadClass::Service
+                        | core_types::RoadClass::Track => 1.6,
+                        _ => 1.0,
+                    }
+                } else {
+                    1.0
+                };
+                let step = g.edge_length_m[e] * grade_pen * width_pen * class_pen;
                 let cand = du + step;
                 let cur_v = if seen_gen[v] == gen {
                     dist[v]

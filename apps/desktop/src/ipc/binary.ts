@@ -297,6 +297,26 @@ export function sampleTrajectoryAtTime(
 }
 
 /**
+ * Extracts the complete `[x, y, z]` ENU polyline for a pre-resolved trajectory `slot`
+ * (called once per inspected agent in `useMemo`, never inside 60 FPS playback!).
+ */
+export function extractTrajectoryPath(
+  traj: DecodedTrajectories,
+  slot: number,
+  zMeters = 18,
+): [number, number, number][] | null {
+  if (slot < 0 || slot >= traj.numTrips) return null;
+  const start = traj.offsets[slot];
+  const end = traj.offsets[slot + 1];
+  if (end - start < 2) return null;
+  const out: [number, number, number][] = new Array(end - start);
+  for (let v = start; v < end; v++) {
+    out[v - start] = [traj.positions[v * 2], traj.positions[v * 2 + 1], zMeters];
+  }
+  return out;
+}
+
+/**
  * Packs decoded trajectories into binary vertex-aligned TypedArrays for `deck.gl` `TripsLayer`.
  */
 export function buildDeckTripsBinary(traj: DecodedTrajectories): DeckBinaryTripsData {

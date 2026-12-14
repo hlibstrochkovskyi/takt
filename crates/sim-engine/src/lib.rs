@@ -282,6 +282,27 @@ mod tests {
         );
         assert!(!iso_tr.hexes.is_empty());
         assert!(iso_tr.pct_buildings_30m > 50.0);
+
+        // Car isochrone must include realistic access/parking overhead (>= 4 min) so even the
+        // origin hex has travel_time_min >= 4.0 and never reports impossible 0-minute teleportation.
+        let iso_car = compute_isochrone(
+            &city,
+            Some(&net),
+            Some(&with_transit.period_road_tt),
+            MetersXY::new(0.0, 0.0),
+            8 * 3600,
+            IsochroneMode::Car,
+        );
+        assert!(!iso_car.hexes.is_empty());
+        let min_car_t = iso_car
+            .hexes
+            .iter()
+            .map(|h| h.travel_time_min)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_car_t >= 3.9,
+            "car isochrone must include realistic access+parking overhead, got min {min_car_t:.2}m"
+        );
     }
 
     #[test]

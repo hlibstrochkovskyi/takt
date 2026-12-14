@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { downloadDir, join } from "@tauri-apps/api/path";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   decodeEdgeLoadsBinary,
@@ -428,9 +429,18 @@ export async function inspectAgent(tripId: number): Promise<AgentTourDto | null>
 }
 
 export async function saveHtmlReportDialog(
-  defaultPath: string,
+  defaultFilename: string,
   html: string,
 ): Promise<boolean> {
+  let defaultPath = defaultFilename;
+  try {
+    const dl = await downloadDir();
+    if (dl) {
+      defaultPath = await join(dl, defaultFilename);
+    }
+  } catch {
+    // Fallback to bare filename if downloadDir is unavailable on this platform
+  }
   const path = await save({
     defaultPath,
     title: "Save Takt Case Study Report",

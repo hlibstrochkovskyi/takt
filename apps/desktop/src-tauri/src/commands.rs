@@ -324,6 +324,16 @@ pub fn cancel_simulation(state: State<'_, AppState>) {
     state.cancel_sim();
 }
 
+/// Computes effective simulated population = base slider population + incremental residents
+/// added by active `+Housing` / `+Mixed` demand brushes (clamped cleanly to `[5_000, 650_000]`).
+fn effective_population_with_brushes(base_pop: u32, brushes: &[DemandBrush]) -> u32 {
+    let added: u32 = brushes
+        .iter()
+        .map(|b| b.added_residents.max(0.0).round() as u32)
+        .fold(0u32, |acc, v| acc.saturating_add(v));
+    base_pop.saturating_add(added).clamp(5_000, 650_000)
+}
+
 #[tauri::command]
 pub async fn run_simulation(
     req: RunSimRequest,
@@ -353,6 +363,7 @@ pub async fn run_simulation(
     let transit_snap = state.current_transit();
     let brushes = state.current_demand_brushes();
     let demand_sig = AppState::demand_brushes_signature(&brushes);
+    let effective_pop = effective_population_with_brushes(req.population, &brushes);
     let existing_router_cache = state
         .active_router_cache
         .read()
@@ -379,7 +390,7 @@ pub async fn run_simulation(
             );
         }
         let d_cfg = DemandConfig {
-            population: req.population,
+            population: effective_pop,
             agent_scale: 0,
             external_commuter_share: req.external_commuter_share,
             max_desire_lines: 160,
@@ -1436,18 +1447,23 @@ pub async fn run_optimizer_cmd(
     } else {
         (false, 0, 0)
     };
+    let brushes = state.current_demand_brushes();
+    let effective_pop = effective_population_with_brushes(req.population, &brushes);
     let existing_snap = state.current_sim_snapshot();
     let existing_demand = existing_snap
         .as_ref()
         .filter(|s| {
-            s.demand_revision == demand_rev && s.demand.config.population == req.population
+            s.demand_revision == demand_rev && s.demand.config.population == effective_pop
         })
         .map(|s| Arc::clone(&s.demand));
     let existing_sim = existing_snap
         .as_ref()
-        .filter(|s| s.demand_revision == demand_rev && s.cordon_signature == cordon_sig)
+        .filter(|s| {
+            s.demand_revision == demand_rev
+                && s.demand.config.population == effective_pop
+                && s.cordon_signature == cordon_sig
+        })
         .map(|s| Arc::clone(&s.sim));
-    let brushes = state.current_demand_brushes();
     let base_net = state.current_transit();
     let active_policy = if req.use_rl_policy {
         state.current_policy()
@@ -1477,7 +1493,7 @@ pub async fn run_optimizer_cmd(
             Some(d) => d,
             None => {
                 let d_cfg = DemandConfig {
-                    population: req.population.clamp(5_000, 600_000),
+                    population: effective_pop,
                     agent_scale: 0,
                     external_commuter_share: 0.14,
                     max_desire_lines: 160,
@@ -1884,27 +1900,35 @@ pub fn add_demand_brush(
         "mixed" => "mixed",
         _ => "residents",
     };
+    // Scale incremental development realistically by circle area (km²) and intensity,
+    // rounded to crisp 500-person increments so the user sees exact added housing/jobs.
+    let area_km2 = std::f32::consts::PI * (radius_m / 1000.0) * (radius_m / 1000.0);
+    let raw_units = (area_km2 * 5_500.0 * intensity).clamp(1_000.0, 50_000.0);
+    let rounded_units = (raw_units / 500.0).round() * 500.0;
     let (res_mult, job_mult, added_res, added_jobs, label) = match kind_norm {
         "jobs" => (
             1.0,
-            1.0 + 1.5 * intensity,
+            1.0 + 0.8 * intensity,
             0.0,
-            150_000.0 * intensity,
-            format!("Jobs Hub (+{:.0}x)", 1.0 + 1.5 * intensity),
+            rounded_units,
+            format!("Jobs Hub (+{:.1}k jobs)", rounded_units / 1000.0),
         ),
-        "mixed" => (
-            1.0 + 1.0 * intensity,
-            1.0 + 1.0 * intensity,
-            100_000.0 * intensity,
-            100_000.0 * intensity,
-            format!("Mixed District (+{:.0}x)", 1.0 + intensity),
-        ),
+        "mixed" => {
+            let half = ((rounded_units * 0.6) / 500.0).round() * 500.0;
+            (
+                1.0 + 0.5 * intensity,
+                1.0 + 0.5 * intensity,
+                half,
+                half,
+                format!("Mixed (+{:.1}k res / +{:.1}k jobs)", half / 1000.0, half / 1000.0),
+            )
+        }
         _ => (
-            1.0 + 1.5 * intensity,
+            1.0 + 0.8 * intensity,
             1.0,
-            180_000.0 * intensity,
+            rounded_units,
             0.0,
-            format!("Residential (+{:.0}x)", 1.0 + 1.5 * intensity),
+            format!("Housing (+{:.1}k res)", rounded_units / 1000.0),
         ),
     };
 

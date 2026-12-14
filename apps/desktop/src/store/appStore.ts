@@ -106,6 +106,7 @@ interface AppStoreState {
   isochroneMode: IsochroneMode;
   isochroneResult: IsochroneResult | null;
   isochroneOriginLonLat: [number, number] | null;
+  isochroneDepS: number | null;
   gtfsStatusMessage: string | null;
 
   // Stage 4: Economics (CAPEX/OPEX/NPV), Lock & Optimize Pareto Front, A/B Scenario Diff
@@ -122,6 +123,7 @@ interface AppStoreState {
   optResult: OptimizationPayloadDto | null;
   appliedParetoId: number | null;
   pinnedBaselineName: string | null;
+  userClearedBaseline: boolean;
   scenarioDiff: ScenarioDiff | null;
   cordonEnabled: boolean;
   cordonRadiusM: number;
@@ -219,7 +221,8 @@ interface AppStoreState {
   importGtfs: () => Promise<void>;
   selectLineForProfile: (lineId: number | null) => Promise<void>;
   setIsochroneMode: (mode: IsochroneMode) => Promise<void>;
-  computeIsochroneAt: (lon: number, lat: number) => Promise<void>;
+  setIsochroneDepS: (depS: number) => Promise<void>;
+  computeIsochroneAt: (lon: number, lat: number, depSOverride?: number) => Promise<void>;
   clearIsochrone: () => void;
 
   setOptimizerOpen: (open: boolean) => void;
@@ -250,6 +253,7 @@ interface AppStoreState {
   buildLineFromSelectLink: (mode: TransitMode) => Promise<void>;
   inspectTransitStop: (stop: TransitStopDto | null) => void;
   inspectAgentByTripId: (tripId: number) => Promise<void>;
+  selectAgentLeg: (tripId: number, departureS: number) => void;
   clearInspectedAgent: () => void;
   setFollowAgent: (v: boolean) => void;
   exportCaseStudyReport: () => Promise<void>;
@@ -311,6 +315,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   isochroneMode: "Transit",
   isochroneResult: null,
   isochroneOriginLonLat: null,
+  isochroneDepS: null,
   gtfsStatusMessage: null,
 
   econParams: {
@@ -340,6 +345,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   optResult: null,
   appliedParetoId: null,
   pinnedBaselineName: null,
+  userClearedBaseline: false,
   scenarioDiff: null,
   cordonEnabled: false,
   cordonRadiusM: 1200,
@@ -433,6 +439,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         editorTool: "inspect",
         isochroneResult: null,
         isochroneOriginLonLat: null,
+        isochroneDepS: null,
         selectLinkResult: null,
         inspectedStop: null,
         inspectedAgent: null,
@@ -445,6 +452,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         optResult: null,
         appliedParetoId: null,
         pinnedBaselineName: null,
+        userClearedBaseline: false,
         scenarioDiff: null,
         simResult: null,
         simRunProvenance: null,
@@ -521,6 +529,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         editorTool: "inspect",
         isochroneResult: null,
         isochroneOriginLonLat: null,
+        isochroneDepS: null,
         selectLinkResult: null,
         inspectedStop: null,
         inspectedAgent: null,
@@ -533,6 +542,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         optResult: null,
         appliedParetoId: null,
         pinnedBaselineName: null,
+        userClearedBaseline: false,
         scenarioDiff: null,
         simResult: null,
         simRunProvenance: null,
@@ -613,6 +623,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         editorTool: "inspect",
         isochroneResult: null,
         isochroneOriginLonLat: null,
+        isochroneDepS: null,
         selectLinkResult: null,
         inspectedStop: null,
         inspectedAgent: null,
@@ -625,6 +636,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         optResult: null,
         appliedParetoId: null,
         pinnedBaselineName: null,
+        userClearedBaseline: false,
         scenarioDiff: null,
         simResult: null,
         simRunProvenance: null,
@@ -690,6 +702,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         editorTool: "inspect",
         isochroneResult: null,
         isochroneOriginLonLat: null,
+        isochroneDepS: null,
         selectLinkResult: null,
         inspectedStop: null,
         inspectedAgent: null,
@@ -702,6 +715,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         optResult: null,
         appliedParetoId: null,
         pinnedBaselineName: null,
+        userClearedBaseline: false,
         scenarioDiff: null,
         simResult: null,
         simRunProvenance: null,
@@ -797,11 +811,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const keepDelta =
         prevColorMode === "delta" && get().baselineEdgeLoads !== null;
       const inputsChangedInFlight = get().simInputEpoch !== startEpoch;
+      const brushAddedPop = demandBrushes.reduce(
+        (acc, b) => acc + Math.round(Math.max(0, b.brush.added_residents)),
+        0,
+      );
+      const effectivePopAtStart = Math.min(650_000, simPopulation + brushAddedPop);
       set({
         simResult: result,
         simRunProvenance: {
           runId: result.run_id,
-          population: simPopulation,
+          population: effectivePopAtStart,
           cordonEnabled,
           cordonTollUsd,
           cordonRadiusM,
@@ -820,6 +839,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         simTimeSec: 7.75 * 3600,
         isPlaying: true,
       });
+      // Auto-pin the first clean car-only baseline so A/B Diff & Δ A/B road map work out of the box!
+      if (
+        !get().pinnedBaselineName &&
+        !get().userClearedBaseline &&
+        (snapTransitAtStart?.lines.length ?? 0) === 0 &&
+        !cordonEnabled &&
+        brushCountAtStart === 0
+      ) {
+        await get().pinCurrentAsBaselineA();
+      }
       await Promise.all([get().refreshEconomics(), get().refreshScenarioDiff()]);
     } catch (err) {
       if (get().activeCity?.meta.id !== startCityId) {
@@ -955,6 +984,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       set((s) => ({
         transitSnapshot: snap,
         draftWaypoints: [],
+        editorTool: "inspect",
+        simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
         error: null,
       }));
@@ -1119,25 +1150,39 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setIsochroneMode: async (mode) => {
     set({ isochroneMode: mode });
-    const origin = get().isochroneOriginLonLat;
-    if (origin) {
-      await get().computeIsochroneAt(origin[0], origin[1]);
+    const { isochroneOriginLonLat, isochroneDepS } = get();
+    if (isochroneOriginLonLat) {
+      // Preserve exact departure time for strict apples-to-apples Car vs Transit comparison
+      await get().computeIsochroneAt(
+        isochroneOriginLonLat[0],
+        isochroneOriginLonLat[1],
+        isochroneDepS ?? undefined,
+      );
     }
   },
 
-  computeIsochroneAt: async (lon, lat) => {
+  setIsochroneDepS: async (depS) => {
+    const origin = get().isochroneOriginLonLat;
+    if (origin) {
+      await get().computeIsochroneAt(origin[0], origin[1], depS);
+    }
+  },
+
+  computeIsochroneAt: async (lon, lat, depSOverride) => {
     const { activeCity, isochroneMode, simTimeSec } = get();
     if (!activeCity) return;
+    const depS = Math.floor(depSOverride ?? simTimeSec);
     try {
       const res = await api.computeIsochrone({
         lon,
         lat,
-        depS: Math.floor(simTimeSec),
+        depS,
         mode: isochroneMode,
       });
       set({
         isochroneResult: res,
         isochroneOriginLonLat: [lon, lat],
+        isochroneDepS: depS,
         error: null,
       });
     } catch (err) {
@@ -1145,7 +1190,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  clearIsochrone: () => set({ isochroneResult: null, isochroneOriginLonLat: null }),
+  clearIsochrone: () =>
+    set({ isochroneResult: null, isochroneOriginLonLat: null, isochroneDepS: null }),
 
   setOptimizerOpen: (open) =>
     set((s) => ({
@@ -1318,6 +1364,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const pinned = await api.pinScenarioBaseline(label, econParams);
       set({
         pinnedBaselineName: pinned,
+        userClearedBaseline: false,
         baselineEdgeLoads: get().edgeLoads,
         scenarioDiff: null,
         error: null,
@@ -1332,6 +1379,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await api.clearScenarioBaseline();
     set((s) => ({
       pinnedBaselineName: null,
+      userClearedBaseline: true,
       baselineEdgeLoads: null,
       scenarioDiff: null,
       colorMode: s.colorMode === "delta" ? "congestion" : s.colorMode,
@@ -1488,6 +1536,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         set({ error: String(err) });
       }
     }
+  },
+  selectAgentLeg: (tripId, departureS) => {
+    set((s) => ({
+      simTimeSec: ((departureS % 86400) + 86400) % 86400,
+      inspectedAgent: s.inspectedAgent
+        ? { ...s.inspectedAgent, selected_trip_id: tripId }
+        : null,
+    }));
   },
   clearInspectedAgent: () => {
     xraySeqCounter++;

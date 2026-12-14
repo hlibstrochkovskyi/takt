@@ -13,6 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   buildDeckPathBinary,
   buildDeckTripsBinarySplit,
+  extractTrajectoryPath,
   findTrajectorySlot,
   sampleTrajectorySlotAtTime,
   type RoadColorWidthBuffers,
@@ -238,13 +239,31 @@ export function MapCanvas() {
   rawTrajectoriesRef.current = trajectories;
   const activeCityRef = useRef(activeCity);
   activeCityRef.current = activeCity;
-  // Pre-resolve followed agent's trajectory slot ONCE (O(1) per frame during 60fps follow!)
+  // Pre-resolve followed agent's trajectory slot & full route polyline ONCE (O(1) per frame during 60fps follow!)
   const followedSlot = useMemo(() => {
     if (!trajectories || !inspectedAgent) return -1;
     return findTrajectorySlot(trajectories, inspectedAgent.selected_trip_id);
   }, [trajectories, inspectedAgent]);
+  const followedPath = useMemo(() => {
+    if (!trajectories || followedSlot < 0) return null;
+    return extractTrajectoryPath(trajectories, followedSlot, 18);
+  }, [trajectories, followedSlot]);
+  const followedEndpoints = useMemo(() => {
+    if (!followedPath || followedPath.length < 2) return null;
+    return [
+      { pos: followedPath[0], color: [52, 211, 153, 255] as [number, number, number, number] },
+      {
+        pos: followedPath[followedPath.length - 1],
+        color: [251, 191, 36, 255] as [number, number, number, number],
+      },
+    ];
+  }, [followedPath]);
   const followedSlotRef = useRef(followedSlot);
   followedSlotRef.current = followedSlot;
+  const followedPathRef = useRef(followedPath);
+  followedPathRef.current = followedPath;
+  const followedEndpointsRef = useRef(followedEndpoints);
+  followedEndpointsRef.current = followedEndpoints;
 
   const followAgentRef = useRef(followAgent);
   followAgentRef.current = followAgent;
@@ -348,6 +367,59 @@ export function MapCanvas() {
             opacity: 0.98,
           }),
         );
+      }
+      // 60-FPS Agent Spotlight: full route polyline + O/D pins + live moving position halo (0 React re-renders!)
+      const fSlot = followedSlotRef.current;
+      const fPath = followedPathRef.current;
+      const fEnds = followedEndpointsRef.current;
+      if (fSlot >= 0 && rawTrajectoriesRef.current && fPath && fEnds) {
+        dynamicLayers.push(
+          new PathLayer({
+            id: "inspected-agent-path",
+            data: [{ path: fPath }],
+            coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+            coordinateOrigin: origin,
+            getPath: (d: { path: [number, number, number][] }) => d.path,
+            getColor: [56, 189, 248, 225],
+            getWidth: 5,
+            widthUnits: "pixels",
+            capRounded: true,
+            jointRounded: true,
+          }),
+          new ScatterplotLayer({
+            id: "inspected-agent-endpoints",
+            data: fEnds,
+            coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+            coordinateOrigin: origin,
+            getPosition: (d: { pos: [number, number, number] }) => [d.pos[0], d.pos[1], 21],
+            getFillColor: (d: { color: [number, number, number, number] }) => d.color,
+            getLineColor: [9, 9, 11, 255],
+            getRadius: 24,
+            radiusMinPixels: 5,
+            radiusMaxPixels: 9,
+            lineWidthMinPixels: 2,
+            stroked: true,
+          }),
+        );
+        const livePt = sampleTrajectorySlotAtTime(rawTrajectoriesRef.current, fSlot, timeSec, true);
+        if (livePt) {
+          dynamicLayers.push(
+            new ScatterplotLayer({
+              id: "inspected-agent-dot",
+              data: [livePt],
+              coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+              coordinateOrigin: origin,
+              getPosition: (d: [number, number]) => [d[0], d[1], 24],
+              getFillColor: [255, 255, 255, 255],
+              getLineColor: [56, 189, 248, 255],
+              getRadius: 38,
+              radiusMinPixels: 9,
+              radiusMaxPixels: 16,
+              lineWidthMinPixels: 3.5,
+              stroked: true,
+            }),
+          );
+        }
       }
       overlay.setProps({ layers: [...before, ...dynamicLayers, ...after] });
     } else {
@@ -813,16 +885,16 @@ export function MapCanvas() {
             getPolygon: (d) => d.ring_xy.map((p) => [p.x, p.y, 1.5]),
             getFillColor: (d) =>
               d.band === 0
-                ? [16, 185, 129, 105]
+                ? [16, 185, 129, 68]
                 : d.band === 1
-                  ? [245, 158, 11, 82]
-                  : [244, 63, 94, 62],
+                  ? [245, 158, 11, 52]
+                  : [244, 63, 94, 40],
             getLineColor: (d) =>
               d.band === 0
-                ? [52, 211, 153, 180]
+                ? [52, 211, 153, 145]
                 : d.band === 1
-                  ? [251, 191, 36, 145]
-                  : [251, 113, 133, 115],
+                  ? [251, 191, 36, 120]
+                  : [251, 113, 133, 95],
             lineWidthMinPixels: 1,
             stroked: true,
             filled: true,
@@ -859,7 +931,7 @@ export function MapCanvas() {
             widthMaxPixels: 9,
             capRounded: false,
             jointRounded: false,
-            opacity: layers.xray ? 0.5 : 0.88,
+            opacity: layers.xray ? 0.34 : 0.88,
             updateTriggers: {
               getColor: [colorMode, effectiveTimeBin, binaryPathData],
               getWidth: [colorMode, effectiveTimeBin, binaryPathData],
@@ -939,79 +1011,99 @@ export function MapCanvas() {
         }
 
         if (metroLines.length > 0) {
-          // X-Ray 3D lift: place surface reference at z=100m so underground depths render cleanly
-          // above MapLibre's terrain clipping plane at z = 100 - depth_m!
-          const xrayLift = layers.xray ? 100 : 0;
-          afterTrips.push(
-            new PathLayer<TransitLineDto>({
-              id: "transit-metro-lines",
-              data: metroLines,
-              coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
-              coordinateOrigin: origin,
-              pickable: true,
-              onHover: (info) => {
-                if (info.object) {
-                  const l = info.object;
-                  setHoveredEntity({
-                    title: `${l.name} (${l.mode})`,
-                    subtitle: `${l.length_km.toFixed(1)} km · ${l.stop_count} stops · ${Math.round(l.peak_headway_s / 60)}m headway`,
-                    detail: `Max grade ${l.max_grade_pct.toFixed(1)}% · ${l.total_fleet} veh · Click for profile`,
-                    x: info.x,
-                    y: info.y,
-                  });
-                } else {
-                  setHoveredEntity(null);
-                }
-              },
-              onClick: (info) => {
-                if (info.object) {
-                  lastDeckClickTsRef.current = performance.now();
-                  void selectLineForProfile(info.object.id);
-                }
-              },
-              getPath: (d) =>
-                d.path_xy_depth.map(
-                  ([x, y, depth]): [number, number, number] => [
-                    x,
-                    y,
-                    layers.xray ? Math.max(4, xrayLift - depth) : 9,
-                  ],
-                ),
-              getColor: (d) => [
-                d.color[0],
-                d.color[1],
-                d.color[2],
-                selectedLineId === null || selectedLineId === d.id ? 255 : 130,
-              ],
-              getWidth: (d) => (selectedLineId === d.id ? 18 : 13),
-              widthUnits: "meters",
-              widthMinPixels: 4,
-              widthMaxPixels: 16,
-              capRounded: true,
-              jointRounded: true,
-              updateTriggers: {
-                getPath: [layers.xray],
-                getColor: [selectedLineId],
-                getWidth: [selectedLineId],
-              },
-            }),
-          );
+          // True subterranean X-Ray: draw underground metro tunnels at genuine negative Z (-depth * 1.5)
+          // BELOW the z=0 street grid (inserted before translucent roads when X-Ray is ON), with
+          // vertical elevator/escalator shafts descending straight from street entrances (z=0) to platforms!
+          const metroLayer = new PathLayer<TransitLineDto>({
+            id: "transit-metro-lines",
+            data: metroLines,
+            coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+            coordinateOrigin: origin,
+            pickable: true,
+            onHover: (info) => {
+              if (info.object) {
+                const l = info.object;
+                setHoveredEntity({
+                  title: `${l.name} (${l.mode})`,
+                  subtitle: `${l.length_km.toFixed(1)} km · ${l.stop_count} stops · ${Math.round(l.peak_headway_s / 60)}m headway`,
+                  detail: `Max depth -${l.max_depth_m.toFixed(0)}m · ${l.total_fleet} veh · Click for profile`,
+                  x: info.x,
+                  y: info.y,
+                });
+              } else {
+                setHoveredEntity(null);
+              }
+            },
+            onClick: (info) => {
+              if (info.object) {
+                lastDeckClickTsRef.current = performance.now();
+                void selectLineForProfile(info.object.id);
+              }
+            },
+            getPath: (d) =>
+              d.path_xy_depth.map(
+                ([x, y, depth]): [number, number, number] => [
+                  x,
+                  y,
+                  layers.xray ? -Math.max(12, depth * 1.5) : 9,
+                ],
+              ),
+            getColor: (d) => [
+              d.color[0],
+              d.color[1],
+              d.color[2],
+              selectedLineId === null || selectedLineId === d.id ? 255 : 130,
+            ],
+            getWidth: (d) => (selectedLineId === d.id ? 18 : 13),
+            widthUnits: "meters",
+            widthMinPixels: 4,
+            widthMaxPixels: 16,
+            capRounded: true,
+            jointRounded: true,
+            updateTriggers: {
+              getPath: [layers.xray],
+              getColor: [selectedLineId],
+              getWidth: [selectedLineId],
+            },
+          });
 
-          // In X-Ray mode, draw glowing vertical elevator/escalator shafts from street level down to deep metro platforms
-          if (layers.xray && metroStops.length > 0) {
-            afterTrips.push(
-              new LineLayer<TransitStopDto>({
-                id: "transit-metro-xray-shafts",
-                data: metroStops,
-                coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
-                coordinateOrigin: origin,
-                getSourcePosition: (d) => [d.x, d.y, xrayLift],
-                getTargetPosition: (d) => [d.x, d.y, Math.max(4, xrayLift - d.depth_m)],
-                getColor: [167, 139, 250, 235],
-                getWidth: 4,
-                widthUnits: "pixels",
-              }),
-            );
+          if (layers.xray) {
+            // Render subterranean tunnel + shafts BEFORE translucent z=0 roads for true underground depth!
+            beforeTrips.unshift(metroLayer);
+            if (metroStops.length > 0) {
+              beforeTrips.unshift(
+                new LineLayer<TransitStopDto>({
+                  id: "transit-metro-xray-shafts",
+                  data: metroStops,
+                  coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+                  coordinateOrigin: origin,
+                  getSourcePosition: (d) => [d.x, d.y, 2],
+                  getTargetPosition: (d) => [d.x, d.y, -Math.max(12, d.depth_m * 1.5)],
+                  getColor: [192, 132, 252, 235],
+                  getWidth: 4,
+                  widthUnits: "pixels",
+                }),
+              );
+              // Crisp surface-level street entrance rings at z=3 directly above each underground platform
+              afterTrips.push(
+                new ScatterplotLayer<TransitStopDto>({
+                  id: "transit-metro-surface-portals",
+                  data: metroStops,
+                  coordinateSystem: COORDINATE_SYSTEM.METER_OFFSETS,
+                  coordinateOrigin: origin,
+                  getPosition: (d) => [d.x, d.y, 3],
+                  getRadius: 24,
+                  radiusMinPixels: 4,
+                  radiusMaxPixels: 7,
+                  getFillColor: [15, 23, 42, 170],
+                  getLineColor: [244, 244, 245, 220],
+                  lineWidthMinPixels: 1.5,
+                  stroked: true,
+                }),
+              );
+            }
+          } else {
+            afterTrips.push(metroLayer);
           }
         }
 
@@ -1046,7 +1138,7 @@ export function MapCanvas() {
               getPosition: (d) => [
                 d.x,
                 d.y,
-                d.mode === "Metro" && layers.xray ? Math.max(4, 100 - d.depth_m) : 11,
+                d.mode === "Metro" && layers.xray ? -Math.max(12, d.depth_m * 1.5) : 11,
               ],
               getRadius: (d) => (d.mode === "Metro" ? 34 : 20),
               radiusMinPixels: 3.5,
@@ -1317,6 +1409,8 @@ export function MapCanvas() {
     cordonTollUsd,
     selectLinkResult,
     inspectedStop,
+    followedSlot,
+    followedPath,
     editorTool,
     draftWaypoints,
     selectLineForProfile,

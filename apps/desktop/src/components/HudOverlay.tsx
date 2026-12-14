@@ -237,8 +237,10 @@ export function HudOverlay() {
     clearSelectLink,
     buildLineFromSelectLink,
     inspectTransitStop,
+    selectAgentLeg,
     clearInspectedAgent,
     setFollowAgent,
+    setIsochroneDepS,
     computeIsochroneAt,
     exportCaseStudyReport,
     loadCachedCity,
@@ -346,8 +348,10 @@ export function HudOverlay() {
       clearSelectLink: s.clearSelectLink,
       buildLineFromSelectLink: s.buildLineFromSelectLink,
       inspectTransitStop: s.inspectTransitStop,
+      selectAgentLeg: s.selectAgentLeg,
       clearInspectedAgent: s.clearInspectedAgent,
       setFollowAgent: s.setFollowAgent,
+      setIsochroneDepS: s.setIsochroneDepS,
       computeIsochroneAt: s.computeIsochroneAt,
       exportCaseStudyReport: s.exportCaseStudyReport,
       loadCachedCity: s.loadCachedCity,
@@ -529,25 +533,41 @@ export function HudOverlay() {
                 <FileDown className="h-3.5 w-3.5" />
                 Report
               </button>
-              <button
-                disabled={!simResult}
-                onClick={() =>
-                  void (pinnedBaselineName ? clearBaselineA() : pinCurrentAsBaselineA())
-                }
-                className={`flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors disabled:opacity-35 whitespace-nowrap ${
-                  pinnedBaselineName
-                    ? "bg-emerald-500/25 border border-emerald-500/50 text-emerald-200"
-                    : "bg-zinc-800/90 text-zinc-200 hover:bg-zinc-700"
-                }`}
-                title={
-                  pinnedBaselineName
-                    ? `Clear pinned baseline (${pinnedBaselineName})`
-                    : "Pin current 24h simulation as Scenario A for A/B diff"
-                }
-              >
-                <Pin className="h-3.5 w-3.5" />
-                {pinnedBaselineName ? "A Pinned" : "Pin A"}
-              </button>
+              {pinnedBaselineName ? (
+                <div className="flex items-center rounded-lg bg-emerald-500/25 border border-emerald-500/50 text-emerald-200 whitespace-nowrap">
+                  <button
+                    onClick={() => {
+                      setRightPanelOpen(true);
+                      setOptimizerOpen(false);
+                      if (baselineEdgeLoads && simResult) {
+                        setColorMode(colorMode === "delta" ? "congestion" : "delta");
+                      }
+                    }}
+                    className="flex items-center gap-1 px-2 py-1 text-xs font-medium hover:text-white transition-colors"
+                    title={`Baseline "${pinnedBaselineName}" pinned · Click to toggle Δ A/B traffic view`}
+                  >
+                    <Pin className="h-3.5 w-3.5" />
+                    A Pinned
+                  </button>
+                  <button
+                    onClick={() => void clearBaselineA()}
+                    className="border-l border-emerald-500/40 px-1.5 py-1 text-emerald-300/80 hover:bg-emerald-500/30 hover:text-white rounded-r-lg"
+                    title={`Unpin Scenario A (${pinnedBaselineName})`}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  disabled={!simResult}
+                  onClick={() => void pinCurrentAsBaselineA()}
+                  className="flex items-center gap-1 rounded-lg bg-zinc-800/90 px-2 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700 transition-colors disabled:opacity-35 whitespace-nowrap"
+                  title="Pin current 24h simulation as Scenario A for A/B diff"
+                >
+                  <Pin className="h-3.5 w-3.5" />
+                  Pin A
+                </button>
+              )}
             </>
           )}
           <button
@@ -828,6 +848,17 @@ export function HudOverlay() {
                       )}
                     <span className="font-mono text-sky-300">
                       {simPopulation.toLocaleString()}
+                      {(() => {
+                        const brushed = demandBrushes.reduce(
+                          (acc, b) => acc + Math.round(Math.max(0, b.brush.added_residents)),
+                          0,
+                        );
+                        return brushed > 0 ? (
+                          <span className="ml-1 text-amber-300" title="Additional residents added by active demand brushes">
+                            (+{(brushed / 1000).toFixed(1)}k)
+                          </span>
+                        ) : null;
+                      })()}
                     </span>
                   </div>
                 </div>
@@ -882,7 +913,7 @@ export function HudOverlay() {
                 }`}
               >
                 <Play className="h-3.5 w-3.5" />
-                {simStale ? "Re-run 24h Sim (Network Updated)" : "Run 24h Equilibrium Simulation"}
+                {simStale ? "Re-run 24h Sim (Inputs Updated)" : "Run 24h Equilibrium Simulation"}
               </button>
 
               {isSimulating && simProgress && (
@@ -1281,7 +1312,10 @@ export function HudOverlay() {
                             <div className="font-medium truncate">{c.name}</div>
                             <div className="font-mono text-[10px] text-zinc-400">
                               {c.area_km2.toFixed(1)} km² · {(c.num_edges / 1000).toFixed(1)}k edges ·{" "}
-                              {(c.file_size_bytes / (1024 * 1024)).toFixed(1)} MB
+                              {c.num_buildings >= 1000
+                                ? `${(c.num_buildings / 1000).toFixed(1)}k`
+                                : c.num_buildings}{" "}
+                              bldgs
                             </div>
                           </button>
                           <button
@@ -1445,19 +1479,30 @@ export function HudOverlay() {
           {/* Isochrone Reachability Summary */}
           {isochroneResult && (
             <div className="space-y-1.5 border-t border-zinc-800/80 pt-2">
-              <div className="flex items-center justify-between">
-                <h3 className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
-                  <Compass className="h-3 w-3" />
-                  Isochrone ({isochroneResult.mode})
+              <div className="flex items-center justify-between gap-1">
+                <h3 className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-emerald-300 truncate">
+                  <Compass className="h-3 w-3 shrink-0" />
+                  Isochrone ({isochroneResult.mode} ·{" "}
+                  {String(Math.floor(isochroneResult.dep_s / 3600) % 24).padStart(2, "0")}:
+                  {String(Math.floor((isochroneResult.dep_s % 3600) / 60)).padStart(2, "0")})
                 </h3>
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-1 shrink-0">
+                  {Math.abs(isochroneResult.dep_s - 8 * 3600) > 600 && (
+                    <button
+                      onClick={() => void setIsochroneDepS(8 * 3600)}
+                      className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[9px] text-amber-300 hover:bg-zinc-700"
+                      title="Recompute isochrone at 08:00 AM Peak congestion"
+                    >
+                      08:00
+                    </button>
+                  )}
                   <button
                     onClick={() =>
                       void setIsochroneMode(isochroneMode === "Transit" ? "Car" : "Transit")
                     }
                     className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-sky-300 hover:bg-zinc-700"
                   >
-                    Switch to {isochroneMode === "Transit" ? "Car" : "Transit"}
+                    {isochroneMode === "Transit" ? "Car" : "Transit"}
                   </button>
                   <button
                     onClick={clearIsochrone}
@@ -1958,12 +2003,15 @@ export function HudOverlay() {
                     const hh = String(Math.floor(leg.departure_s / 3600) % 24).padStart(2, "0");
                     const mm = String(Math.floor((leg.departure_s % 3600) / 60)).padStart(2, "0");
                     return (
-                      <div
+                      <button
                         key={leg.trip_id}
-                        className={`flex items-center justify-between rounded px-2 py-1 ${
+                        type="button"
+                        onClick={() => selectAgentLeg(leg.trip_id, leg.departure_s)}
+                        title="Click to jump timeline to this trip leg"
+                        className={`flex w-full items-center justify-between rounded px-2 py-1 text-left transition-colors ${
                           leg.trip_id === inspectedAgent.selected_trip_id
                             ? "bg-sky-950/60 border border-sky-500/40 text-sky-100"
-                            : "bg-zinc-900/70 text-zinc-300"
+                            : "bg-zinc-900/70 text-zinc-300 hover:bg-zinc-800/80"
                         }`}
                       >
                         <span>
@@ -1975,7 +2023,7 @@ export function HudOverlay() {
                             {leg.duration_min.toFixed(1)}m
                           </strong>
                         </span>
-                      </div>
+                      </button>
                     );
                   })}
                 </div>

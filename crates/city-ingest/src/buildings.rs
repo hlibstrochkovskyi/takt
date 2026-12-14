@@ -140,8 +140,9 @@ pub fn extract_buildings_and_pois(
             let ne = proj.to_local(ne_ll);
             let w = (ne.x - sw.x).abs();
             let h = (ne.y - sw.y).abs();
-            // Typical oriented-bbox fill ratio for urban building footprints (~0.72)
-            let est_area = (w * h * 0.72).max(16.0);
+            // Axis-aligned bbox of rotated / courtyard urban buildings overestimates true footprint;
+            // empirical European urban fill factor is ~0.56.
+            let est_area = (w * h * 0.56).max(16.0);
             (est_area, c)
         } else {
             if b.node_ids.iter().any(|id| !raw.nodes.contains_key(id)) {
