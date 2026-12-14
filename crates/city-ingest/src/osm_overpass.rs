@@ -253,16 +253,16 @@ pub fn fetch_overpass(
         }
         // Polite delay between sequential Overpass queries to avoid burst 429 rate-limits
         std::thread::sleep(Duration::from_millis(900));
-        // Compact `out bb center qt;` returns center + bbox + tags WITHOUT fetching 500k+ polygon nodes (12-15x smaller!)
+        // Compact `out tags bb qt;` returns tags + bounds WITHOUT fetching 500k+ polygon nodes (12-15x smaller!)
         let bldg_query = format!(
-            "[out:json][timeout:60][maxsize:134217728];way[\"building\"]({bb});out bb center qt;"
+            "[out:json][timeout:60][maxsize:134217728];way[\"building\"]({bb});out tags bb qt;"
         );
         match query_overpass_cached(
             &client,
             cache,
             cancel,
             &bldg_query,
-            "buildings_bb",
+            "buildings_tags_bb",
             &mirrors,
         ) {
             Ok(resp) => {
@@ -334,13 +334,16 @@ fn ingest_elements(
                 }
             }
             "way" => {
-                if el.nodes.len() < 2 {
+                let has_precomputed = el.bounds.is_some() || el.center.is_some();
+                if el.nodes.len() < 2 && !has_precomputed {
                     continue;
                 }
-                all_way_nodes.entry(el.id).or_insert_with(|| el.nodes.clone());
+                if el.nodes.len() >= 2 {
+                    all_way_nodes.entry(el.id).or_insert_with(|| el.nodes.clone());
+                }
 
                 if let Some(hw) = el.tags.get("highway") {
-                    if !seen_road_ways.insert(el.id) {
+                    if el.nodes.len() < 2 || !seen_road_ways.insert(el.id) {
                         continue;
                     }
                     let lanes = el
@@ -415,7 +418,17 @@ fn ingest_elements(
                             LonLat::new(b.minlon, b.minlat),
                             LonLat::new(b.maxlon, b.maxlat),
                         )),
-                        _ => None,
+                        (None, Some(b)) => Some((
+                            LonLat::new(0.5 * (b.minlon + b.maxlon), 0.5 * (b.minlat + b.maxlat)),
+                            LonLat::new(b.minlon, b.minlat),
+                            LonLat::new(b.maxlon, b.maxlat),
+                        )),
+                        (Some(c), None) => Some((
+                            LonLat::new(c.lon, c.lat),
+                            LonLat::new(c.lon - 0.00008, c.lat - 0.00006),
+                            LonLat::new(c.lon + 0.00008, c.lat + 0.00006),
+                        )),
+                        (None, None) => None,
                     };
                     if bldg != "no"
                         && (el.nodes.len() >= 3 || precomputed_footprint.is_some())
@@ -520,5 +533,48 @@ pub(crate) fn assemble_water_relations(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overpass_out_tags_bb_qt_buildings_parse_without_nodes() {
+        let json = br#"{
+            "elements": [
+                {
+                    "type": "way",
+                    "id": 30480230,
+                    "bounds": { "minlat": 47.3760, "minlon": 8.5380, "maxlat": 47.3762, "maxlon": 8.5383 },
+                    "tags": { "building": "commercial", "building:levels": "5" }
+                }
+            ]
+        }"#;
+        let parsed = validate_overpass_json(json, "buildings_tags_bb").unwrap();
+        let mut raw = OsmRawData::default();
+        let mut s1 = BTreeSet::new();
+        let mut s2 = BTreeSet::new();
+        let mut s3 = BTreeSet::new();
+        let mut s4 = BTreeSet::new();
+        let mut s5 = BTreeSet::new();
+        let mut ways = BTreeMap::new();
+        let mut rels = Vec::new();
+        ingest_elements(
+            &mut raw,
+            parsed.elements,
+            &mut s1,
+            &mut s2,
+            &mut s3,
+            &mut s4,
+            &mut s5,
+            &mut ways,
+            &mut rels,
+        );
+        assert_eq!(raw.building_ways.len(), 1);
+        assert_eq!(raw.building_ways[0].building, "commercial");
+        assert_eq!(raw.building_ways[0].levels, Some(5.0));
+        assert!(raw.building_ways[0].precomputed_footprint.is_some());
     }
 }

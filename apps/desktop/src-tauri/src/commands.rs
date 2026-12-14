@@ -2301,3 +2301,202 @@ pub async fn save_html_report(path: String, html: String) -> Result<(), String> 
     .await
     .map_err(|e| e.to_string())?
 }
+
+#[cfg(test)]
+mod e2e_tests {
+    use super::*;
+    use core_types::synthetic::build_grid_city;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn takt_v2_full_desktop_pipeline_end_to_end() {
+        // 1. Synthesize realistic city + estimate auto-population
+        let world = Arc::new(build_grid_city(10, 260.0));
+        let est_pop = estimate_realistic_population(&world);
+        assert!(est_pop >= 5_000 && est_pop <= 600_000);
+
+        // 2. Demand synthesis with & without interactive DemandBrush
+        let base_demand = generate_demand(
+            &world,
+            &DemandConfig {
+                population: 12_000,
+                agent_scale: 1,
+                seed: 42,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let brushed_demand = generate_demand(
+            &world,
+            &DemandConfig {
+                population: 12_000,
+                agent_scale: 1,
+                seed: 42,
+                brushes: vec![DemandBrush {
+                    center: core_types::MetersXY::new(500.0, 500.0),
+                    radius_m: 450.0,
+                    residents_multiplier: 3.5,
+                    jobs_multiplier: 1.0,
+                    added_residents: 250_000.0,
+                    added_jobs: 0.0,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(
+            base_demand.trips.origin_zone, brushed_demand.trips.origin_zone,
+            "demand brush must alter spatial trip origins"
+        );
+
+        // 3. Baseline 24h Simulation + URDS / URTL / URTR v2 binary export
+        let sim_cfg = SimConfig {
+            equilibrium_iters: 4,
+            max_visual_trips: 1_000,
+            seed: 42,
+            ..Default::default()
+        };
+        let router_cache = SimRouterCache::build(&world, sim_cfg.walk_speed_mps, sim_cfg.max_walk_dist_m);
+        let sim_base = run_meso_simulation_with_transit_and_cache(
+            &world,
+            &base_demand,
+            None,
+            &sim_cfg,
+            Some(&router_cache),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(sim_base.metrics.total_trips > 15_000);
+        assert!(!sim_base.xray.car_path_ranges.is_empty());
+
+        let urds = encode_roads_binary(&world);
+        let urtl = encode_edge_loads_binary(&world, &sim_base);
+        let urtr = encode_trajectories_binary(&world, &sim_base);
+        assert_eq!(&urds[0..4], b"URDS");
+        assert_eq!(&urtl[0..4], b"URTL");
+        assert_eq!(&urtr[0..4], b"URTR");
+        assert_eq!(u32::from_le_bytes(urtr[4..8].try_into().unwrap()), 2);
+
+        // 4. Manual crossing Metro lines -> auto grade separation + vertical transfer link
+        let mut net = TransitNetwork::default();
+        net.add_depot(
+            &world,
+            "Metro Yard".into(),
+            TransitMode::Metro,
+            core_types::MetersXY::new(-1000.0, 1000.0),
+            40,
+        );
+        net.add_line_from_waypoints(
+            &world,
+            "M1".into(),
+            TransitMode::Metro,
+            &[
+                core_types::MetersXY::new(-900.0, 0.0),
+                core_types::MetersXY::new(0.0, 0.0),
+                core_types::MetersXY::new(900.0, 0.0),
+            ],
+            false,
+            false,
+            LockState::ManualLocked,
+            None,
+        )
+        .unwrap();
+        net.add_line_from_waypoints(
+            &world,
+            "M2".into(),
+            TransitMode::Metro,
+            &[
+                core_types::MetersXY::new(0.0, -900.0),
+                core_types::MetersXY::new(0.0, 0.0),
+                core_types::MetersXY::new(0.0, 900.0),
+            ],
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        )
+        .unwrap();
+        let val = validate_transit_network(&world, &net);
+        assert!(val.is_valid, "crossing metros should auto-separate cleanly: {:?}", val.issues);
+        assert!(net.transfers.iter().any(|t| t.is_metro_interchange));
+
+        // 5. Lock & Optimize with Congestion Pricing Cordon + Live Evolution preview callback
+        let mut cordon_sim_cfg = sim_cfg.clone();
+        cordon_sim_cfg.cordon_center = Some(core_types::MetersXY::new(0.0, 0.0));
+        cordon_sim_cfg.cordon_radius_m = 700.0;
+        cordon_sim_cfg.cordon_toll_usd = 12.0;
+
+        let preview_emits = Arc::new(AtomicUsize::new(0));
+        let preview_counter = Arc::clone(&preview_emits);
+        let opt_res = optimize_transit_network_with_policy(
+            &world,
+            &base_demand,
+            &net,
+            cordon_sim_cfg.clone(),
+            Some(&sim_base.period_road_tt),
+            &OptimizerConfig {
+                max_new_lines: 4,
+                max_iterations: 16,
+                pareto_count: 4,
+                seed: 2026,
+                ..Default::default()
+            },
+            None,
+            None,
+            Some(Arc::new(move |p: OptimizerProgress| {
+                if p.preview_lines.as_ref().map(|v| !v.is_empty()).unwrap_or(false) {
+                    preview_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            })),
+        )
+        .unwrap();
+        assert!(!opt_res.alternatives.is_empty());
+        assert!(
+            preview_emits.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+            "Live Evolution must emit at least one non-empty preview snapshot"
+        );
+
+        // 6. Scenario B 24h Verification with best Pareto network + Cordon Pricing
+        let best_net = &opt_res.alternatives.last().unwrap().network;
+        let sim_b = run_meso_simulation_with_transit_and_cache(
+            &world,
+            &base_demand,
+            Some(best_net),
+            &cordon_sim_cfg,
+            Some(&router_cache),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            sim_b.metrics.transit_share_pct > 5.0,
+            "optimized network + cordon must achieve substantial PT share, got {:.1}%",
+            sim_b.metrics.transit_share_pct
+        );
+        assert!(
+            sim_b.metrics.car_share_pct < sim_base.metrics.car_share_pct,
+            "Scenario B must reduce car share vs baseline"
+        );
+
+        // 7. Verify URTR v2 contains BOTH surface trips (with valid trip_ids) AND transit capsules
+        let urtr_b = encode_trajectories_binary(&world, &sim_b);
+        let num_trips = u32::from_le_bytes(urtr_b[8..12].try_into().unwrap()) as usize;
+        let modes_off = u32::from_le_bytes(urtr_b[28..32].try_into().unwrap()) as usize;
+        let tids_off = u32::from_le_bytes(urtr_b[32..36].try_into().unwrap()) as usize;
+        let modes = &urtr_b[modes_off..modes_off + num_trips];
+        assert!(modes.iter().any(|&m| m == 0), "URTR must contain car comets");
+        assert!(modes.iter().any(|&m| m == 2), "URTR must contain PT vehicle capsules");
+
+        // Extract a real sampled car trip_id and verify its agent tour in demand + xray
+        let first_car_slot = modes.iter().position(|&m| m == 0).unwrap();
+        let sampled_tid = u32::from_le_bytes(
+            urtr_b[tids_off + first_car_slot * 4..tids_off + first_car_slot * 4 + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert!((sampled_tid as usize) < base_demand.trips.len());
+        assert_eq!(sim_b.xray.trip_mode[sampled_tid as usize], 0);
+        assert!(sim_b.xray.trip_duration_s[sampled_tid as usize] > 0.0);
+    }
+}
