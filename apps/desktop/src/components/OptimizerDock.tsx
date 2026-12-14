@@ -13,6 +13,13 @@ import {
 import type { ObjectiveWeights, ParetoAlternativeDto, TransitMode } from "../ipc/types";
 import { useAppStore } from "../store/appStore";
 
+function formatUsdM(val: number, decimals = 0, showPlus = false): string {
+  const abs = Math.abs(val).toFixed(decimals);
+  if (val < -1e-6) return `-$${abs}M`;
+  if (showPlus && val > 1e-6) return `+$${abs}M`;
+  return `$${abs}M`;
+}
+
 function ParetoFrontChart({
   alternatives,
   appliedId,
@@ -34,7 +41,9 @@ function ParetoFrontChart({
   const plotH = h - padT - padB;
 
   const xVal = (a: ParetoAlternativeDto) =>
-    Math.max(0, xAxis === "capex" ? a.economics.capex_total_m : a.economics.npv_net_cost_m);
+    xAxis === "capex"
+      ? Math.max(0, a.economics.capex_total_m)
+      : a.economics.npv_net_cost_m;
   const xs = alternatives.map(xVal);
   const shares = alternatives.map((a) => a.fast_metrics.transit_share_pct);
 
@@ -45,6 +54,7 @@ function ParetoFrontChart({
 
   const xOf = (v: number) => padL + ((v - minX) / (maxX - minX)) * plotW;
   const yOf = (v: number) => padT + ((maxSh - v) / (maxSh - minSh)) * plotH;
+  const showBreakeven = xAxis === "npv" && minX < 0 && maxX > 0;
 
   const sorted = [...alternatives].sort((a, b) => xVal(a) - xVal(b));
   const polyPts = sorted
@@ -82,6 +92,16 @@ function ParetoFrontChart({
           y2={padT + plotH}
           stroke="rgba(113,113,122,0.35)"
         />
+        {showBreakeven && (
+          <line
+            x1={xOf(0)}
+            y1={padT}
+            x2={xOf(0)}
+            y2={padT + plotH}
+            stroke="rgba(52,211,153,0.45)"
+            strokeDasharray="2 2"
+          />
+        )}
         <polyline
           fill="none"
           stroke="#a78bfa"
@@ -100,7 +120,7 @@ function ParetoFrontChart({
               className="cursor-pointer"
             >
               <title>
-                {`${a.label} · ${a.line_count} lines · CAPEX $${a.economics.capex_total_m.toFixed(0)}M · NPV $${a.economics.npv_net_cost_m.toFixed(0)}M · PT ${a.fast_metrics.transit_share_pct.toFixed(1)}% · Avg ${a.fast_metrics.avg_travel_time_min.toFixed(1)}m`}
+                {`${a.label} · ${a.line_count} lines · CAPEX ${formatUsdM(a.economics.capex_total_m)} · Net Cost ${formatUsdM(a.economics.npv_net_cost_m)} · PT ${a.fast_metrics.transit_share_pct.toFixed(1)}% · Avg ${a.fast_metrics.avg_travel_time_min.toFixed(1)}m`}
               </title>
               <circle
                 cx={cx}
@@ -136,7 +156,7 @@ function ParetoFrontChart({
           fontSize={8.5}
           fontFamily="monospace"
         >
-          ${minX.toFixed(0)}M
+          {formatUsdM(minX)}
         </text>
         <text
           x={w - padR}
@@ -146,7 +166,7 @@ function ParetoFrontChart({
           fontSize={8.5}
           fontFamily="monospace"
         >
-          ${maxX.toFixed(0)}M {xAxis === "capex" ? "CAPEX" : "NPV"}
+          {formatUsdM(maxX)} {xAxis === "capex" ? "CAPEX" : "NPV"}
         </text>
         <text
           x={padL - 4}
@@ -745,8 +765,15 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
                     >
                       {co2Text}
                     </span>
-                    <span className="text-right text-zinc-300">
-                      ${alt.economics.npv_net_cost_m.toFixed(0)}M NPV
+                    <span
+                      className={`text-right ${
+                        alt.economics.npv_net_cost_m <= 0
+                          ? "text-emerald-300"
+                          : "text-zinc-300"
+                      }`}
+                      title="Net discounted cost over horizon (negative = farebox surplus)"
+                    >
+                      {formatUsdM(alt.economics.npv_net_cost_m)} NPV
                     </span>
                   </div>
                 </div>

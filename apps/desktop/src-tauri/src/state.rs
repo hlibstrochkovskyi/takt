@@ -21,10 +21,12 @@ pub struct DemandBrushEntry {
 
 /// Pinned Scenario A baseline for A/B Scenario Diff comparison.
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct PinnedScenario {
     pub name: String,
     pub population: u32,
     pub demand_revision: u64,
+    pub demand_signature: u64,
     pub metrics: SimMetrics,
     pub economics: EconomicsSummary,
 }
@@ -49,6 +51,8 @@ pub struct SimSnapshot {
     pub city_revision: u64,
     pub network_revision: u64,
     pub demand_revision: u64,
+    /// Canonical hash of active demand brushes (`0` when empty) so add+clear stays matched with baseline.
+    pub demand_signature: u64,
     /// `(enabled, radius_m_rounded, toll_cents)` so optimizer only reuses matching road speeds.
     pub cordon_signature: (bool, i32, i32),
     pub world: Arc<CityWorld>,
@@ -125,6 +129,36 @@ impl AppState {
             .read()
             .map(|g| g.iter().map(|e| e.brush).collect())
             .unwrap_or_default()
+    }
+
+    /// Canonical order-independent hash of active demand brushes (`0` when no brushes exist).
+    pub fn demand_brushes_signature(brushes: &[DemandBrush]) -> u64 {
+        if brushes.is_empty() {
+            return 0;
+        }
+        let mut keys: Vec<[u32; 7]> = brushes
+            .iter()
+            .map(|b| {
+                [
+                    b.center.x.to_bits(),
+                    b.center.y.to_bits(),
+                    b.radius_m.to_bits(),
+                    b.residents_multiplier.to_bits(),
+                    b.jobs_multiplier.to_bits(),
+                    b.added_residents.to_bits(),
+                    b.added_jobs.to_bits(),
+                ]
+            })
+            .collect();
+        keys.sort_unstable();
+        let mut h: u64 = 0xcbf29ce484222325;
+        for k in keys {
+            for word in k {
+                h ^= word as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        if h == 0 { 1 } else { h }
     }
 
     pub fn current_revisions(&self) -> (u64, u64) {

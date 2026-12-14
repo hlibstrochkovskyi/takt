@@ -1103,7 +1103,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
     try {
       const prof = await api.getLineVerticalProfile(lineId);
-      set({ selectedLineId: lineId, selectedLineProfile: prof, error: null });
+      set({
+        selectedLineId: lineId,
+        selectedLineProfile: prof,
+        selectLinkResult: null,
+        inspectedStop: null,
+        inspectedAgent: null,
+        followAgent: false,
+        error: null,
+      });
     } catch (err) {
       set({ error: String(err) });
     }
@@ -1394,6 +1402,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         selectLinkResult: res,
         inspectedStop: null,
         inspectedAgent: null,
+        selectedLineId: null,
+        selectedLineProfile: null,
         followAgent: false,
         error: null,
       });
@@ -1440,6 +1450,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       inspectedStop: stop,
       selectLinkResult: null,
       inspectedAgent: null,
+      selectedLineId: stop ? null : get().selectedLineId,
+      selectedLineProfile: stop ? null : get().selectedLineProfile,
       followAgent: false,
     });
   },
@@ -1465,6 +1477,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           inspectedAgent: tour,
           inspectedStop: null,
           selectLinkResult: null,
+          selectedLineId: null,
+          selectedLineProfile: null,
           followAgent: false,
           error: null,
         });

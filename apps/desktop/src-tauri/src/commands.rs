@@ -352,6 +352,7 @@ pub async fn run_simulation(
     let world_bg = Arc::clone(&world);
     let transit_snap = state.current_transit();
     let brushes = state.current_demand_brushes();
+    let demand_sig = AppState::demand_brushes_signature(&brushes);
     let existing_router_cache = state
         .active_router_cache
         .read()
@@ -477,6 +478,7 @@ pub async fn run_simulation(
         city_revision: city_rev,
         network_revision: net_rev,
         demand_revision: demand_rev,
+        demand_signature: demand_sig,
         cordon_signature: cordon_sig,
         world,
         demand: Arc::new(demand),
@@ -1711,6 +1713,7 @@ pub fn pin_scenario_baseline(
             name: pinned_name.clone(),
             population: snap.demand.config.population,
             demand_revision: snap.demand_revision,
+            demand_signature: snap.demand_signature,
             metrics: sim.metrics.clone(),
             economics,
         });
@@ -1753,7 +1756,7 @@ pub async fn get_scenario_diff(
             .sum::<u32>()
             .max(snap.sim.metrics.transit_trips);
         let demand_changed = base.population != snap.demand.config.population
-            || base.demand_revision != snap.demand_revision;
+            || base.demand_signature != snap.demand_signature;
         // Reserve network-attributed VKT/CO2 savings strictly for matched demand scenarios!
         let vkt_saved = if demand_changed {
             0.0
@@ -2032,30 +2035,52 @@ pub async fn select_link_analysis(
         let demand = &snap.demand;
         let click = world.meta.proj.to_local(LonLat::new(lon, lat));
 
-        // 1. Snap click to nearest car-accessible road edge using FULL curved polyline geometry (<= 95m)
+        // 1. Snap click to nearest car-accessible road edge using FULL curved polyline geometry (<= 95m),
+        // gently preferring loaded arterials over empty residential side alleys under the cursor.
         let mut best_edge: Option<usize> = None;
-        let mut best_d2 = 95.0f32 * 95.0f32;
+        let mut best_score = f32::INFINITY;
+        let max_d2 = 95.0f32 * 95.0f32;
         for e in 0..g.num_edges() {
             if !g.edge_access[e].contains(core_types::AccessMask::CAR) {
                 continue;
             }
             let pts = world.geometry.edge_points(core_types::EdgeId::new(e as u32));
+            let mut edge_d2 = f32::INFINITY;
             if pts.len() >= 2 {
                 for w in pts.windows(2) {
                     let d2 = point_to_seg_dist2(click.x, click.y, w[0].x, w[0].y, w[1].x, w[1].y);
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best_edge = Some(e);
+                    if d2 < edge_d2 {
+                        edge_d2 = d2;
                     }
                 }
             } else {
                 let s = g.node_xy[g.edge_sources[e].as_usize()];
                 let t = g.node_xy[g.edge_targets[e].as_usize()];
-                let d2 = point_to_seg_dist2(click.x, click.y, s.x, s.y, t.x, t.y);
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best_edge = Some(e);
-                }
+                edge_d2 = point_to_seg_dist2(click.x, click.y, s.x, s.y, t.x, t.y);
+            }
+            if edge_d2 >= max_d2 {
+                continue;
+            }
+            let mut has_traffic = false;
+            let base_idx = e * sim_engine::NUM_TIME_BINS;
+            if base_idx + sim_engine::NUM_TIME_BINS <= sim.edge_congestion_x1000.len() {
+                has_traffic = sim.edge_congestion_x1000[base_idx..base_idx + sim_engine::NUM_TIME_BINS]
+                    .iter()
+                    .any(|&v| v > 0);
+            }
+            let class_bonus = match g.edge_road_class[e] {
+                core_types::RoadClass::Motorway
+                | core_types::RoadClass::Trunk
+                | core_types::RoadClass::Primary
+                | core_types::RoadClass::Secondary => 6.0f32,
+                core_types::RoadClass::Tertiary => 3.0f32,
+                _ => 0.0f32,
+            };
+            let traffic_bonus = if has_traffic { 14.0f32 } else { 0.0f32 };
+            let score = edge_d2.sqrt() - traffic_bonus - class_bonus;
+            if score < best_score {
+                best_score = score;
+                best_edge = Some(e);
             }
         }
         let Some(target_e) = best_edge else {
@@ -2498,5 +2523,28 @@ mod e2e_tests {
         assert!((sampled_tid as usize) < base_demand.trips.len());
         assert_eq!(sim_b.xray.trip_mode[sampled_tid as usize], 0);
         assert!(sim_b.xray.trip_duration_s[sampled_tid as usize] > 0.0);
+
+        // 8. Verify canonical demand_brushes_signature stays 0 when cleared and is order-independent
+        assert_eq!(AppState::demand_brushes_signature(&[]), 0);
+        let b1 = demand_gen::DemandBrush {
+            center: core_types::MetersXY::new(200.0, -150.0),
+            radius_m: 450.0,
+            residents_multiplier: 2.5,
+            jobs_multiplier: 1.0,
+            added_residents: 0.0,
+            added_jobs: 0.0,
+        };
+        let b2 = demand_gen::DemandBrush {
+            center: core_types::MetersXY::new(-300.0, 400.0),
+            radius_m: 600.0,
+            residents_multiplier: 1.0,
+            jobs_multiplier: 3.0,
+            added_residents: 0.0,
+            added_jobs: 0.0,
+        };
+        let sig_ab = AppState::demand_brushes_signature(&[b1, b2]);
+        let sig_ba = AppState::demand_brushes_signature(&[b2, b1]);
+        assert_ne!(sig_ab, 0);
+        assert_eq!(sig_ab, sig_ba);
     }
 }

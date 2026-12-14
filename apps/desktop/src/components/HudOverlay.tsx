@@ -46,6 +46,13 @@ import { CrossSectionPanel } from "./CrossSectionPanel";
 import { OptimizerDock } from "./OptimizerDock";
 import { TimelineDock } from "./TimelineDock";
 
+function formatUsdM(val: number, decimals = 1, showPlus = false): string {
+  const abs = Math.abs(val).toFixed(decimals);
+  if (val < -1e-6) return `-$${abs}M`;
+  if (showPlus && val > 1e-6) return `+$${abs}M`;
+  return `$${abs}M`;
+}
+
 const QUICK_CITIES = [
   { name: "Prague", lon: 14.42076, lat: 50.08804 },
   { name: "Zurich", lon: 8.54169, lat: 47.37688 },
@@ -381,8 +388,8 @@ export function HudOverlay() {
         </div>
       )}
 
-      {/* Top Bar — clean single-row layout fitting 1024px–4K without overflow */}
-      <div className="flex items-center justify-between gap-2">
+      {/* Top Bar — gracefully wraps on narrow/tiled windows so right-side actions never clip */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
         <div className="pointer-events-auto flex items-center gap-2 rounded-xl border border-zinc-800/90 bg-zinc-950/88 px-2.5 py-1.5 backdrop-blur-md shadow-xl min-w-0">
           <button
             onClick={() => setLeftPanelOpen(!leftPanelOpen)}
@@ -1548,11 +1555,19 @@ export function HudOverlay() {
                     {Math.round(scenarioDiff.delta_car_vkt_km).toLocaleString()} km
                   </div>
                 </div>
-                <div className="rounded bg-zinc-900/70 p-1">
-                  <div className="text-[9px] text-zinc-500">Δ Net NPV</div>
-                  <div className="text-amber-300">
-                    {scenarioDiff.delta_npv_net_m >= 0 ? "+" : ""}$
-                    {scenarioDiff.delta_npv_net_m.toFixed(0)}M
+                <div
+                  className="rounded bg-zinc-900/70 p-1"
+                  title="Net discounted transit cost change vs Scenario A (negative = farebox surplus)"
+                >
+                  <div className="text-[9px] text-zinc-500">Δ Net Cost (NPV)</div>
+                  <div
+                    className={
+                      scenarioDiff.delta_npv_net_m <= 0
+                        ? "text-emerald-300 font-semibold"
+                        : "text-amber-300"
+                    }
+                  >
+                    {formatUsdM(scenarioDiff.delta_npv_net_m, 0, true)}
                   </div>
                 </div>
               </div>
@@ -1597,12 +1612,26 @@ export function HudOverlay() {
                   </>
                 )}
                 <span className="text-zinc-500">Net Subsidy</span>
-                <span className="text-right text-sky-300">
-                  ${economicsSummary.net_annual_subsidy_m.toFixed(1)}M/yr
+                <span
+                  className={`text-right ${
+                    economicsSummary.net_annual_subsidy_m <= 0
+                      ? "text-emerald-300"
+                      : "text-sky-300"
+                  }`}
+                  title="OPEX minus farebox revenue (negative = annual operating surplus)"
+                >
+                  {formatUsdM(economicsSummary.net_annual_subsidy_m, 1)}/yr
                 </span>
-                <span className="text-zinc-500">Net {economicsSummary.horizon_years}y NPV</span>
-                <span className="text-right font-semibold text-zinc-100">
-                  ${economicsSummary.npv_net_cost_m.toFixed(1)}M
+                <span className="text-zinc-500">Net {economicsSummary.horizon_years}y Cost</span>
+                <span
+                  className={`text-right font-semibold ${
+                    economicsSummary.npv_net_cost_m <= 0
+                      ? "text-emerald-300"
+                      : "text-zinc-100"
+                  }`}
+                  title="Discounted CAPEX + net OPEX over horizon (negative = net farebox profit)"
+                >
+                  {formatUsdM(economicsSummary.npv_net_cost_m, 1)}
                 </span>
                 <span className="text-zinc-500">Annual CO₂ Δ</span>
                 <span
@@ -1978,7 +2007,9 @@ export function HudOverlay() {
             ) : (
               <span>
                 {activeCity
-                  ? "Hover map for DEM elevation · Press Space to play/pause · X for X-Ray"
+                  ? simResult
+                    ? "Click road for Bottleneck X-Ray · Click car/station to inspect · Space play · X X-Ray"
+                    : "Run 24h Sim to visualize traffic & demand · Hover map for DEM · X for X-Ray"
                   : "Load Instant Demo City or pick a city zone to start simulating"}
               </span>
             )}
@@ -2059,6 +2090,18 @@ export function HudOverlay() {
                       </span>
                     </>
                   )}
+                </>
+              )}
+              {layers.h3Hexes && simResult && (
+                <>
+                  <span className="text-zinc-700">|</span>
+                  <span className="text-zinc-500">H3:</span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-amber-500" /> Housing
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-cyan-400" /> Jobs
+                  </span>
                 </>
               )}
             </div>

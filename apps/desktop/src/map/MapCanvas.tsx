@@ -432,7 +432,7 @@ export function MapCanvas() {
       interleaved: false,
       layers: [],
       onClick: (info) => {
-        if (info.picked) return;
+        if (info.picked && info.layer?.id !== "h3-demand-hexes") return;
         if (
           selectionModeRef.current ||
           editorToolRef.current !== "inspect" ||
@@ -676,7 +676,7 @@ export function MapCanvas() {
             coordinateOrigin: origin,
             extruded: true,
             wireframe: false,
-            pickable: false,
+            pickable: true,
             onHover: (info) => {
               if (info.object) {
                 const z = info.object;

@@ -63,6 +63,13 @@ export function buildTaktCaseStudyHtml(params: {
     })
     .join("\n");
 
+function formatUsdM(val: number, decimals = 1, showPlus = false): string {
+  const abs = Math.abs(val).toFixed(decimals);
+  if (val < -1e-6) return `-$${abs}M`;
+  if (showPlus && val > 1e-6) return `+$${abs}M`;
+  return `$${abs}M`;
+}
+
   const diffSection = diff
     ? `<section class="card">
         <h2>A/B Scenario Impact vs ${esc(diff.baseline_name)}${diff.demand_changed ? ` <span class="badge" style="color:#fbbf24;margin-left:8px">DEMAND CHANGED (${esc(diff.candidate_name)})</span>` : ""}</h2>
@@ -70,7 +77,7 @@ export function buildTaktCaseStudyHtml(params: {
           <div class="kpi"><span>Δ Avg Time</span><strong class="${diff.delta_avg_travel_time_min <= 0 ? "pos" : "neg"}">${diff.delta_avg_travel_time_min >= 0 ? "+" : ""}${diff.delta_avg_travel_time_min.toFixed(2)} min</strong></div>
           <div class="kpi"><span>Δ Transit Share</span><strong class="${diff.delta_transit_share_pct >= 0 ? "pos" : "neg"}">${diff.delta_transit_share_pct >= 0 ? "+" : ""}${diff.delta_transit_share_pct.toFixed(1)} pp</strong></div>
           <div class="kpi"><span>Δ Car VKT</span><strong class="${diff.delta_car_vkt_km <= 0 ? "pos" : "neg"}">${diff.delta_car_vkt_km >= 0 ? "+" : ""}${Math.round(diff.delta_car_vkt_km).toLocaleString()} km</strong></div>
-          <div class="kpi"><span>Δ Net NPV</span><strong class="amber">${diff.delta_npv_net_m >= 0 ? "+" : ""}$${diff.delta_npv_net_m.toFixed(1)}M</strong></div>
+          <div class="kpi"><span>Δ Net Cost (NPV)</span><strong class="${diff.delta_npv_net_m <= 0 ? "pos" : "amber"}">${formatUsdM(diff.delta_npv_net_m, 1, true)}</strong></div>
         </div>
       </section>`
     : "";
@@ -80,10 +87,10 @@ export function buildTaktCaseStudyHtml(params: {
       ? `<section class="card">
           <h2>Financial Economics (${economics.horizon_years}-Year Horizon)</h2>
           <div class="grid4">
-            <div class="kpi"><span>Total CAPEX</span><strong class="amber">$${economics.capex_total_m.toFixed(1)}M</strong></div>
-            <div class="kpi"><span>Annual OPEX</span><strong>$${economics.annual_opex_m.toFixed(1)}M/yr</strong></div>
-            <div class="kpi"><span>Farebox Revenue</span><strong class="pos">-$${economics.annual_farebox_m.toFixed(1)}M/yr</strong></div>
-            <div class="kpi"><span>Net ${economics.horizon_years}y NPV</span><strong>$${economics.npv_net_cost_m.toFixed(1)}M</strong></div>
+            <div class="kpi"><span>Total CAPEX</span><strong class="amber">${formatUsdM(economics.capex_total_m, 1)}</strong></div>
+            <div class="kpi"><span>Annual OPEX</span><strong>${formatUsdM(economics.annual_opex_m, 1)}/yr</strong></div>
+            <div class="kpi"><span>Farebox Revenue</span><strong class="pos">-${formatUsdM(economics.annual_farebox_m, 1)}/yr</strong></div>
+            <div class="kpi"><span>Net ${economics.horizon_years}y Cost</span><strong class="${economics.npv_net_cost_m <= 0 ? "pos" : ""}">${formatUsdM(economics.npv_net_cost_m, 1)}</strong></div>
           </div>
         </section>`
       : "";
