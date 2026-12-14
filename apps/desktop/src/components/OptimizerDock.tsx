@@ -1,24 +1,16 @@
+import { Check, ChevronDown, ChevronRight, Play, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import {
-  CheckCircle2,
-  Coins,
-  Cpu,
-  Play,
-  ShieldAlert,
-  Sliders,
-  Sparkles,
-  X,
-} from "lucide-react";
 import type { ObjectiveWeights, ParetoAlternativeDto, TransitMode } from "../ipc/types";
 import { useAppStore } from "../store/appStore";
-
-function formatUsdM(val: number, decimals = 0, showPlus = false): string {
-  const abs = Math.abs(val).toFixed(decimals);
-  if (val < -1e-6) return `-$${abs}M`;
-  if (showPlus && val > 1e-6) return `+$${abs}M`;
-  return `$${abs}M`;
-}
+import {
+  formatUsdM,
+  MODE_DOT_COLORS,
+  PrecisionSlider,
+  SectionHeader,
+  SegmentedControl,
+  ToggleSwitch,
+} from "./ui";
 
 function ParetoFrontChart({
   alternatives,
@@ -31,12 +23,13 @@ function ParetoFrontChart({
 }) {
   const [xAxis, setXAxis] = useState<"capex" | "npv">("capex");
   if (alternatives.length === 0) return null;
-  const w = 310;
-  const h = 116;
-  const padL = 36;
-  const padR = 14;
+
+  const w = 286;
+  const h = 112;
+  const padL = 34;
+  const padR = 12;
   const padT = 14;
-  const padB = 22;
+  const padB = 20;
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
 
@@ -62,35 +55,50 @@ function ParetoFrontChart({
     .join(" ");
 
   return (
-    <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/70 p-2">
-      <div className="mb-1 flex items-center justify-between text-[10px] text-zinc-400">
-        <span>
-          Pareto ({xAxis === "capex" ? "CAPEX $M" : "Net NPV $M"} vs Transit %)
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between">
+        <span className="text-[10px] text-[#7a808d]">
+          Pareto · {xAxis === "capex" ? "CAPEX" : "Net NPV"} vs PT %
         </span>
-        <div className="flex items-center gap-1">
-          <button
-            onClick={() => setXAxis(xAxis === "capex" ? "npv" : "capex")}
-            className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[9px] text-sky-300 hover:bg-zinc-700"
-          >
-            {xAxis === "capex" ? "Show NPV" : "Show CAPEX"}
-          </button>
-          <span className="font-mono text-violet-300">{alternatives.length}</span>
+        <div className="w-24">
+          <SegmentedControl
+            size="xs"
+            value={xAxis}
+            onChange={setXAxis}
+            options={[
+              { value: "capex", label: "CAPEX" },
+              { value: "npv", label: "NPV" },
+            ]}
+          />
         </div>
       </div>
-      <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-28 select-none">
+
+      <svg
+        viewBox={`0 0 ${w} ${h}`}
+        className="h-28 w-full select-none rounded-[6px] border border-white/[0.06] bg-black/30"
+      >
+        {/* Subtle grid */}
+        <line
+          x1={padL}
+          y1={padT + plotH * 0.5}
+          x2={w - padR}
+          y2={padT + plotH * 0.5}
+          stroke="rgba(255,255,255,0.05)"
+          strokeDasharray="2 3"
+        />
         <line
           x1={padL}
           y1={padT + plotH}
           x2={w - padR}
           y2={padT + plotH}
-          stroke="rgba(113,113,122,0.35)"
+          stroke="rgba(255,255,255,0.12)"
         />
         <line
           x1={padL}
           y1={padT}
           x2={padL}
           y2={padT + plotH}
-          stroke="rgba(113,113,122,0.35)"
+          stroke="rgba(255,255,255,0.12)"
         />
         {showBreakeven && (
           <line
@@ -98,14 +106,14 @@ function ParetoFrontChart({
             y1={padT}
             x2={xOf(0)}
             y2={padT + plotH}
-            stroke="rgba(52,211,153,0.45)"
+            stroke="rgba(74,222,128,0.4)"
             strokeDasharray="2 2"
           />
         )}
         <polyline
           fill="none"
-          stroke="#a78bfa"
-          strokeWidth={1.6}
+          stroke="rgba(236,238,242,0.35)"
+          strokeWidth={1.3}
           strokeDasharray="3 2"
           points={polyPts}
         />
@@ -114,33 +122,23 @@ function ParetoFrontChart({
           const cy = yOf(a.fast_metrics.transit_share_pct);
           const isApplied = appliedId === a.id;
           return (
-            <g
-              key={a.id}
-              onClick={() => onSelect(a.id)}
-              className="cursor-pointer"
-            >
+            <g key={a.id} onClick={() => onSelect(a.id)} className="cursor-pointer">
               <title>
-                {`${a.label} · ${a.line_count} lines · CAPEX ${formatUsdM(a.economics.capex_total_m)} · Net Cost ${formatUsdM(a.economics.npv_net_cost_m)} · PT ${a.fast_metrics.transit_share_pct.toFixed(1)}% · Avg ${a.fast_metrics.avg_travel_time_min.toFixed(1)}m`}
+                {`${a.label} · ${a.line_count}L · CAPEX ${formatUsdM(a.economics.capex_total_m, 0)} · Net ${formatUsdM(a.economics.npv_net_cost_m, 0)} · PT ${a.fast_metrics.transit_share_pct.toFixed(1)}% · Avg ${a.fast_metrics.avg_travel_time_min.toFixed(1)}m`}
               </title>
               <circle
                 cx={cx}
                 cy={cy}
-                r={isApplied ? 6.5 : 5}
-                fill={
-                  isApplied
-                    ? "#34d399"
-                    : a.label.startsWith("Recommended")
-                      ? "#a78bfa"
-                      : "#38bdf8"
-                }
-                stroke="#09090b"
+                r={isApplied ? 5.5 : 4}
+                fill={isApplied ? "#eceef2" : "#7a808d"}
+                stroke="#0b0c0e"
                 strokeWidth={1.5}
               />
               <text
                 x={cx}
                 y={cy - 8}
                 textAnchor="middle"
-                fill="#e4e4e7"
+                fill={isApplied ? "#eceef2" : "#9499a6"}
                 fontSize={8.5}
                 fontFamily="monospace"
               >
@@ -149,40 +147,34 @@ function ParetoFrontChart({
             </g>
           );
         })}
-        <text
-          x={padL}
-          y={h - 5}
-          fill="#71717a"
-          fontSize={8.5}
-          fontFamily="monospace"
-        >
-          {formatUsdM(minX)}
+        <text x={padL} y={h - 5} fill="#5e636e" fontSize={8.5} fontFamily="monospace">
+          {formatUsdM(minX, 0)}
         </text>
         <text
           x={w - padR}
           y={h - 5}
           textAnchor="end"
-          fill="#71717a"
+          fill="#5e636e"
           fontSize={8.5}
           fontFamily="monospace"
         >
-          {formatUsdM(maxX)} {xAxis === "capex" ? "CAPEX" : "NPV"}
+          {formatUsdM(maxX, 0)}
         </text>
         <text
-          x={padL - 4}
-          y={padT + 5}
+          x={padL - 5}
+          y={padT + 4}
           textAnchor="end"
-          fill="#71717a"
+          fill="#5e636e"
           fontSize={8.5}
           fontFamily="monospace"
         >
           {maxSh.toFixed(0)}%
         </text>
         <text
-          x={padL - 4}
+          x={padL - 5}
           y={padT + plotH}
           textAnchor="end"
-          fill="#71717a"
+          fill="#5e636e"
           fontSize={8.5}
           fontFamily="monospace"
         >
@@ -194,6 +186,8 @@ function ParetoFrontChart({
 }
 
 export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
+  const [weightsOpen, setWeightsOpen] = useState(false);
+
   const {
     activeCity,
     optimizerOpen,
@@ -278,399 +272,317 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
 
   if (!activeCity || (!embedded && !optimizerOpen)) return null;
 
-  const lockedCount =
-    transitSnapshot?.lines.filter((l) => l.locked).length ?? 0;
+  const lockedCount = transitSnapshot?.lines.filter((l) => l.locked).length ?? 0;
 
   return (
-    <div
-      className={
-        embedded
-          ? "flex flex-col gap-2.5"
-          : "pointer-events-auto flex max-h-full w-96 flex-col gap-2.5 overflow-y-auto rounded-xl border border-violet-500/40 bg-zinc-950/94 p-3 backdrop-blur-md shadow-2xl"
-      }
-    >
-      <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
-        <div className="flex items-center gap-1.5">
-          <Sparkles className="h-4 w-4 text-violet-400" />
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-violet-200">
-            Lock &amp; Optimize Studio
-          </h2>
-          {lockedCount > 0 && (
-            <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[9px] text-amber-300">
-              {lockedCount} locked
-            </span>
-          )}
-        </div>
-        {!embedded && (
+    <div className={embedded ? "flex flex-col gap-3" : "takt-panel pointer-events-auto flex max-h-full w-[312px] flex-col gap-3 overflow-y-auto rounded-[8px] p-3"}>
+      {!embedded && (
+        <div className="flex items-center justify-between border-b border-white/[0.06] pb-2">
+          <span className="text-[12px] font-medium text-[#eceef2]">Optimizer</span>
           <button
+            type="button"
             onClick={() => setOptimizerOpen(false)}
-            className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+            className="takt-btn-ghost rounded p-0.5"
           >
-            <X className="h-4 w-4" />
+            <X className="h-3.5 w-3.5" strokeWidth={1.5} />
           </button>
-        )}
-      </div>
-
-      {/* Budget & Economics Mode */}
-      <div className="space-y-2 rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2">
-        <div className="flex items-center justify-between text-[11px]">
-          <span className="flex items-center gap-1 font-medium text-zinc-300">
-            <Coins className="h-3.5 w-3.5 text-amber-400" />
-            Fiscal Mode
-          </span>
-          <div className="flex rounded-md bg-zinc-950 p-0.5 text-[10px]">
-            <button
-              onClick={() => updateEconParams({ realistic_budget: false })}
-              className={`rounded px-2 py-0.5 font-medium ${
-                !econParams.realistic_budget
-                  ? "bg-violet-500 text-white"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              Sandbox
-            </button>
-            <button
-              onClick={() => updateEconParams({ realistic_budget: true })}
-              className={`rounded px-2 py-0.5 font-medium ${
-                econParams.realistic_budget
-                  ? "bg-amber-500 text-zinc-950"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              Budgeted
-            </button>
-          </div>
         </div>
+      )}
+
+      {/* Fiscal & Fare Controls */}
+      <div className="space-y-2.5">
+        <SectionHeader
+          title="Budget"
+          right={
+            lockedCount > 0 ? (
+              <span className="font-mono text-[10px] text-[#9499a6] tabular-nums">
+                {lockedCount} locked
+              </span>
+            ) : null
+          }
+        />
+
+        <SegmentedControl
+          size="xs"
+          value={econParams.realistic_budget ? "budgeted" : "sandbox"}
+          onChange={(v) => updateEconParams({ realistic_budget: v === "budgeted" })}
+          options={[
+            { value: "sandbox", label: "Unconstrained" },
+            { value: "budgeted", label: "Capped" },
+          ]}
+        />
 
         {econParams.realistic_budget && (
-          <div className="space-y-1.5 text-[10px]">
-            <div className="flex justify-between text-zinc-300">
-              <span>Max CAPEX Ceiling</span>
-              <span className="font-mono text-amber-300">
-                ${econParams.max_capex_m.toFixed(0)}M
-              </span>
-            </div>
-            <input
-              type="range"
+          <div className="space-y-2 pt-0.5">
+            <PrecisionSlider
+              compact
+              label="CAPEX Ceiling"
+              valueDisplay={`$${econParams.max_capex_m.toFixed(0)}M`}
+              value={econParams.max_capex_m}
               min={40}
               max={3000}
               step={20}
-              value={econParams.max_capex_m}
-              onChange={(e) =>
-                updateEconParams({ max_capex_m: Number(e.target.value) })
-              }
-              className="h-1.5 w-full accent-amber-400"
+              onChange={(v) => updateEconParams({ max_capex_m: v })}
             />
-            <div className="flex justify-between text-zinc-300">
-              <span>Max Net Annual OPEX</span>
-              <span className="font-mono text-amber-300">
-                ${econParams.max_annual_opex_m.toFixed(0)}M/yr
-              </span>
-            </div>
-            <input
-              type="range"
+            <PrecisionSlider
+              compact
+              label="Net Annual OPEX"
+              valueDisplay={`$${econParams.max_annual_opex_m.toFixed(0)}M/yr`}
+              value={econParams.max_annual_opex_m}
               min={5}
               max={250}
               step={5}
-              value={econParams.max_annual_opex_m}
-              onChange={(e) =>
-                updateEconParams({ max_annual_opex_m: Number(e.target.value) })
-              }
-              className="h-1.5 w-full accent-amber-400"
+              onChange={(v) => updateEconParams({ max_annual_opex_m: v })}
             />
           </div>
         )}
 
-        <div className="grid grid-cols-2 gap-2 text-[10px]">
-          <label className="space-y-0.5">
-            <div className="flex justify-between text-zinc-400">
-              <span>Fare ($/trip)</span>
-              <span className="font-mono text-emerald-300">
-                ${econParams.fare_per_boarding_usd.toFixed(2)}
-              </span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={5}
-              step={0.25}
-              value={econParams.fare_per_boarding_usd}
-              onChange={(e) =>
-                updateEconParams({
-                  fare_per_boarding_usd: Number(e.target.value),
-                  include_farebox_revenue: Number(e.target.value) > 0,
-                })
-              }
-              className="h-1.5 w-full accent-emerald-400"
-            />
-          </label>
-          <label className="space-y-0.5">
-            <div className="flex justify-between text-zinc-400">
-              <span>NPV Horizon</span>
-              <span className="font-mono text-sky-300">
-                {econParams.horizon_years} yrs
-              </span>
-            </div>
-            <input
-              type="range"
-              min={20}
-              max={30}
-              step={5}
-              value={econParams.horizon_years}
-              onChange={(e) =>
-                updateEconParams({ horizon_years: Number(e.target.value) })
-              }
-              className="h-1.5 w-full accent-sky-400"
-            />
-          </label>
-        </div>
-
-        {/* Congestion Pricing Cordon Policy */}
-        <div className="border-t border-zinc-800/80 pt-2 space-y-1.5">
-          <div className="flex items-center justify-between text-[10px]">
-            <span className="flex items-center gap-1 font-medium text-rose-300">
-              <ShieldAlert className="h-3 w-3" />
-              Congestion Pricing Cordon
-            </span>
-            <label className="flex items-center gap-1 cursor-pointer text-zinc-300">
-              <input
-                type="checkbox"
-                checked={cordonEnabled}
-                onChange={(e) => setCordonEnabled(e.target.checked)}
-                className="accent-rose-500"
-              />
-              {cordonEnabled ? "Active" : "Off"}
-            </label>
-          </div>
-          {cordonEnabled && (
-            <div className="grid grid-cols-2 gap-2 text-[10px]">
-              <label className="space-y-0.5">
-                <div className="flex justify-between text-zinc-400">
-                  <span>Car Toll</span>
-                  <span className="font-mono text-rose-300">
-                    ${cordonTollUsd.toFixed(0)}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={2}
-                  max={25}
-                  step={1}
-                  value={cordonTollUsd}
-                  onChange={(e) => setCordonTollUsd(Number(e.target.value))}
-                  className="h-1.5 w-full accent-rose-400"
-                />
-              </label>
-              <label className="space-y-0.5">
-                <div className="flex justify-between text-zinc-400">
-                  <span>Radius</span>
-                  <span className="font-mono text-rose-300">
-                    {(cordonRadiusM / 1000).toFixed(1)} km
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={400}
-                  max={3500}
-                  step={100}
-                  value={cordonRadiusM}
-                  onChange={(e) => setCordonRadiusM(Number(e.target.value))}
-                  className="h-1.5 w-full accent-rose-400"
-                />
-              </label>
-            </div>
-          )}
+        <div className="grid grid-cols-2 gap-3">
+          <PrecisionSlider
+            compact
+            label="Fare"
+            valueDisplay={`$${econParams.fare_per_boarding_usd.toFixed(2)}`}
+            value={econParams.fare_per_boarding_usd}
+            min={0}
+            max={5}
+            step={0.25}
+            onChange={(v) =>
+              updateEconParams({
+                fare_per_boarding_usd: v,
+                include_farebox_revenue: v > 0,
+              })
+            }
+          />
+          <PrecisionSlider
+            compact
+            label="Horizon"
+            valueDisplay={`${econParams.horizon_years}y`}
+            value={econParams.horizon_years}
+            min={20}
+            max={30}
+            step={5}
+            onChange={(v) => updateEconParams({ horizon_years: v })}
+          />
         </div>
       </div>
 
-      {/* Allowed Modes & Search Budget */}
-      <div className="space-y-2 text-[10px]">
+      {/* Congestion Pricing Cordon */}
+      <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
         <div className="flex items-center justify-between">
-          <span className="text-zinc-400 uppercase font-semibold">
-            Allowed New Modes
-          </span>
+          <div className="flex items-center gap-1.5">
+            {cordonEnabled && <span className="h-1.5 w-1.5 rounded-full bg-rose-400" />}
+            <span className="text-[11px] font-medium text-[#8b909a]">Cordon Pricing</span>
+          </div>
+          <ToggleSwitch checked={cordonEnabled} onChange={setCordonEnabled} />
         </div>
+        {cordonEnabled && (
+          <div className="grid grid-cols-2 gap-3 pt-0.5">
+            <PrecisionSlider
+              compact
+              label="Toll"
+              valueDisplay={`$${cordonTollUsd.toFixed(0)}`}
+              value={cordonTollUsd}
+              min={2}
+              max={25}
+              step={1}
+              onChange={setCordonTollUsd}
+            />
+            <PrecisionSlider
+              compact
+              label="Radius"
+              valueDisplay={`${(cordonRadiusM / 1000).toFixed(1)} km`}
+              value={cordonRadiusM}
+              min={400}
+              max={3500}
+              step={100}
+              onChange={setCordonRadiusM}
+            />
+          </div>
+        )}
+      </div>
+
+      {/* Modes & Search */}
+      <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
+        <SectionHeader title="Modes & Search" />
         <div className="grid grid-cols-4 gap-1">
           {(["Bus", "Brt", "Tram", "Metro"] as TransitMode[]).map((m) => {
             const on = optAllowedModes.includes(m);
             return (
               <button
                 key={m}
+                type="button"
                 onClick={() => toggleOptMode(m)}
-                className={`rounded-md py-1 font-medium transition-colors ${
+                className={`flex items-center justify-center gap-1.5 rounded-[5px] border py-1 text-[10px] font-medium transition-colors ${
                   on
-                    ? "bg-violet-500/25 border border-violet-500/60 text-violet-200"
-                    : "bg-zinc-900 border border-zinc-800 text-zinc-500"
+                    ? "border-white/[0.16] bg-[#252830] text-[#eceef2]"
+                    : "border-white/[0.06] bg-transparent text-[#5e636e] hover:text-[#9499a6]"
                 }`}
               >
+                <span
+                  className="h-1.5 w-1.5 rounded-full transition-opacity"
+                  style={{
+                    backgroundColor: MODE_DOT_COLORS[m],
+                    opacity: on ? 1 : 0.25,
+                  }}
+                />
                 {m === "Brt" ? "BRT" : m}
               </button>
             );
           })}
         </div>
-        <div className="grid grid-cols-2 gap-2.5 pt-0.5">
-          <label className="space-y-0.5">
-            <div className="flex justify-between text-zinc-400">
-              <span>Max New Lines</span>
-              <span className="font-mono text-violet-300">{optMaxNewLines}</span>
-            </div>
-            <input
-              type="range"
-              min={2}
-              max={10}
-              step={1}
-              value={optMaxNewLines}
-              onChange={(e) => setOptMaxNewLines(Number(e.target.value))}
-              className="h-1.5 w-full accent-violet-400"
-            />
-          </label>
-          <label className="space-y-0.5">
-            <div className="flex justify-between text-zinc-400">
-              <span>Search Iters</span>
-              <span className="font-mono text-violet-300">{optIterations}</span>
-            </div>
-            <input
-              type="range"
-              min={16}
-              max={80}
-              step={8}
-              value={optIterations}
-              onChange={(e) => setOptIterations(Number(e.target.value))}
-              className="h-1.5 w-full accent-violet-400"
-            />
-          </label>
+        <div className="grid grid-cols-2 gap-3">
+          <PrecisionSlider
+            compact
+            label="Max Lines"
+            valueDisplay={optMaxNewLines}
+            value={optMaxNewLines}
+            min={2}
+            max={10}
+            step={1}
+            onChange={setOptMaxNewLines}
+          />
+          <PrecisionSlider
+            compact
+            label="Iterations"
+            valueDisplay={optIterations}
+            value={optIterations}
+            min={16}
+            max={80}
+            step={8}
+            onChange={setOptIterations}
+          />
         </div>
       </div>
 
-      {/* Objective Weights */}
-      <div className="space-y-1 rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-2 text-[10px]">
-        <div className="flex items-center gap-1 font-semibold uppercase text-zinc-400">
-          <Sliders className="h-3 w-3 text-sky-400" />
-          Multi-Objective Weights
-        </div>
-        {(
-          [
-            ["travel_time", "Travel Time"],
-            ["transit_share", "Transit Share"],
-            ["npv_cost", "Low NPV Cost"],
-            ["equity_p90", "Spatial Equity (P90)"],
-            ["co2_reduction", "CO₂ Reduction"],
-          ] as [keyof ObjectiveWeights, string][]
-        ).map(([k, label]) => (
-          <div key={k} className="flex items-center gap-2">
-            <span className="w-28 text-zinc-400">{label}</span>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.05}
-              value={optWeights[k]}
-              onChange={(e) => setOptWeight(k, Number(e.target.value))}
-              className="h-1 flex-1 accent-sky-400"
-            />
-            <span className="w-7 text-right font-mono text-zinc-300">
-              {Math.round(optWeights[k] * 100)}
-            </span>
-          </div>
-        ))}
-      </div>
-
-      {/* RL Neural Policy Plug-in (.onnx / .json) */}
-      <div className="space-y-1.5 rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-2 text-[10px]">
-        <div className="flex items-center justify-between">
-          <span className="flex items-center gap-1 font-semibold uppercase text-cyan-300">
-            <Cpu className="h-3 w-3" />
-            RL Policy Plug-in (ONNX / JSON)
+      {/* Collapsible Objective Weights */}
+      <div className="border-t border-white/[0.06] pt-2">
+        <button
+          type="button"
+          onClick={() => setWeightsOpen(!weightsOpen)}
+          className="flex w-full items-center justify-between text-[11px] text-[#8b909a] hover:text-[#eceef2] transition-colors"
+        >
+          <span className="flex items-center gap-1 font-medium">
+            {weightsOpen ? (
+              <ChevronDown className="h-3 w-3" strokeWidth={1.5} />
+            ) : (
+              <ChevronRight className="h-3 w-3" strokeWidth={1.5} />
+            )}
+            Objective Weights
           </span>
-          <button
-            disabled={isOptimizing}
-            onClick={() => void loadPolicyFromDisk()}
-            className="rounded border border-cyan-500/40 bg-cyan-950/50 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200 hover:bg-cyan-900/60 disabled:opacity-40"
-          >
-            Load Model
-          </button>
-        </div>
-        {loadedPolicy ? (
-          <div className="flex items-center justify-between gap-2 rounded bg-zinc-950/70 px-2 py-1">
-            <label className="flex items-center gap-1.5 text-zinc-200 cursor-pointer truncate">
-              <input
-                type="checkbox"
-                disabled={isOptimizing}
-                checked={useRlPolicy}
-                onChange={(e) => setUseRlPolicy(e.target.checked)}
-                className="accent-cyan-400"
+          <span className="font-mono text-[10px] text-[#5e636e] tabular-nums">
+            {Math.round(optWeights.travel_time * 100)}/{Math.round(optWeights.transit_share * 100)}/
+            {Math.round(optWeights.npv_cost * 100)}
+          </span>
+        </button>
+
+        {weightsOpen && (
+          <div className="mt-2 space-y-1.5">
+            {(
+              [
+                ["travel_time", "Travel Time"],
+                ["transit_share", "Transit Share"],
+                ["npv_cost", "Low NPV Cost"],
+                ["equity_p90", "Equity (P90)"],
+                ["co2_reduction", "CO₂ Reduction"],
+              ] as [keyof ObjectiveWeights, string][]
+            ).map(([k, label]) => (
+              <PrecisionSlider
+                key={k}
+                compact
+                label={label}
+                valueDisplay={Math.round(optWeights[k] * 100)}
+                value={optWeights[k]}
+                min={0}
+                max={1}
+                step={0.05}
+                onChange={(v) => setOptWeight(k, v)}
               />
-              <span className="truncate font-mono">
-                {loadedPolicy.name} ({loadedPolicy.layer_dims.join("→")})
-              </span>
-            </label>
-            <button
-              disabled={isOptimizing}
-              onClick={() => void unloadPolicy()}
-              className="text-zinc-500 hover:text-rose-400 disabled:opacity-40 shrink-0"
-              title="Unload RL policy"
-            >
-              <X className="h-3 w-3" />
-            </button>
+            ))}
           </div>
-        ) : (
-          <p className="text-zinc-500">
-            Optional: load a PyTorch/Python-trained{" "}
-            <span className="font-mono text-zinc-400">.onnx</span> MLP policy for Hybrid RL + ALNS seeding.
-          </p>
         )}
       </div>
 
-      {/* Launch Button */}
+      {/* Compact 1-Row Neural Policy Slot */}
+      <div className="flex items-center justify-between gap-2 border-t border-white/[0.06] pt-2 text-[11px]">
+        <span className="text-[#8b909a] shrink-0">Policy</span>
+        {loadedPolicy ? (
+          <div className="flex min-w-0 items-center gap-1.5">
+            <ToggleSwitch
+              checked={useRlPolicy}
+              disabled={isOptimizing}
+              onChange={setUseRlPolicy}
+            />
+            <span className="truncate font-mono text-[10px] text-[#c7cbd4]">
+              {loadedPolicy.name}
+            </span>
+            <button
+              type="button"
+              disabled={isOptimizing}
+              onClick={() => void unloadPolicy()}
+              className="takt-btn-ghost rounded p-0.5 disabled:opacity-40"
+              title="Unload policy"
+            >
+              <X className="h-3 w-3" strokeWidth={1.5} />
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-[10px] text-[#5e636e]">Heuristic</span>
+            <button
+              type="button"
+              disabled={isOptimizing}
+              onClick={() => void loadPolicyFromDisk()}
+              className="takt-btn-secondary rounded-[5px] px-2 py-0.5 text-[10px] font-medium disabled:opacity-40"
+            >
+              Load .onnx
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Primary Action */}
       <button
+        type="button"
         disabled={isOptimizing || isSimulating}
         onClick={() => void runLockAndOptimize()}
-        className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-violet-500 px-3 py-2 text-xs font-semibold text-white hover:bg-violet-400 disabled:opacity-40 transition-colors shadow-lg"
+        className="takt-btn-primary flex w-full items-center justify-center gap-1.5 rounded-[6px] py-1.5 text-[12px] font-medium disabled:opacity-35"
       >
-        <Sparkles className="h-3.5 w-3.5" />
-        {lockedCount > 0
-          ? `Lock (${lockedCount}) & Optimize Pareto Front`
-          : "Optimize Network & Generate Pareto Front"}
+        {lockedCount > 0 ? `Optimize (${lockedCount} locked)` : "Optimize Network"}
       </button>
 
       {isOptimizing && optProgress && (
-        <div className="space-y-1 rounded-lg border border-violet-500/30 bg-zinc-900/90 p-2">
-          <div className="flex items-center justify-between text-[10px]">
-            <span className="text-violet-300 font-medium">
-              {optProgress.evaluated_candidates} networks evaluated
+        <div className="space-y-1.5 rounded-[6px] border border-white/[0.07] bg-black/35 p-2">
+          <div className="flex items-center justify-between text-[10px] tabular-nums">
+            <span className="text-[#eceef2] font-medium">
+              {optProgress.evaluated_candidates} evaluated
             </span>
             <button
+              type="button"
               onClick={() => void cancelCurrentOptimizer()}
-              className="text-rose-400 hover:text-rose-300 uppercase font-semibold"
+              className="text-rose-400 hover:text-rose-300 font-medium"
             >
               Cancel
             </button>
           </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+          <div className="h-[2px] w-full overflow-hidden rounded-full bg-white/[0.08]">
             <div
-              className="h-full bg-violet-400 transition-all duration-150"
+              className="h-full bg-[#eceef2] transition-all duration-150"
               style={{ width: `${Math.round(optProgress.fraction * 100)}%` }}
             />
           </div>
-          <p className="text-[10px] text-zinc-400 truncate">
-            {optProgress.message}
-          </p>
+          <p className="truncate text-[10px] text-[#7a808d]">{optProgress.message}</p>
         </div>
       )}
 
       {/* Pareto Front Results */}
       {optResult && optResult.alternatives.length > 0 && (
-        <div className="space-y-2 border-t border-zinc-800 pt-2">
-          <div className="flex items-center justify-between text-[10px] text-zinc-400">
+        <div className="space-y-2.5 border-t border-white/[0.06] pt-2.5">
+          <div className="flex items-center justify-between font-mono text-[10px] text-[#7a808d] tabular-nums">
             <span className="truncate">
-              {optResult.evaluated_candidates} tested ({optResult.feasible_candidates} feasible)
-              {optResult.policy_name && (
-                <span className="ml-1.5 rounded bg-cyan-950/70 px-1 py-0.5 font-mono text-[9px] text-cyan-300">
-                  RL: {optResult.policy_name}
-                </span>
-              )}
+              {optResult.evaluated_candidates} tested · {optResult.feasible_candidates} valid
+              {optResult.policy_name ? ` · ${optResult.policy_name}` : ""}
             </span>
-            <span className="font-mono text-emerald-300 shrink-0">
+            <span className="shrink-0 text-[#c7cbd4]">
               {(optResult.duration_ms / 1000).toFixed(2)}s
             </span>
           </div>
@@ -681,86 +593,76 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
             onSelect={(id) => void applyParetoAlt(id)}
           />
 
-          <div className="space-y-1.5">
+          <div className="divide-y divide-white/[0.05] rounded-[6px] border border-white/[0.07] bg-black/25">
             {optResult.alternatives.map((alt) => {
               const isApplied = appliedParetoId === alt.id;
               const co2SavedKt = alt.economics.annual_co2_saved_tons / 1000;
               const co2Neutral = Math.abs(co2SavedKt) < 0.05;
-              const co2Class = co2Neutral
-                ? "text-zinc-400"
-                : co2SavedKt > 0
-                  ? "text-emerald-300"
-                  : "text-rose-300";
               const co2Text = co2Neutral
                 ? "0.0kt CO₂"
                 : co2SavedKt > 0
                   ? `-${co2SavedKt.toFixed(1)}kt CO₂`
                   : `+${Math.abs(co2SavedKt).toFixed(1)}kt CO₂`;
+
               return (
                 <div
                   key={alt.id}
                   onClick={() => void applyParetoAlt(alt.id)}
-                  className={`cursor-pointer rounded-lg border p-2 text-[11px] transition-colors ${
-                    isApplied
-                      ? "border-emerald-500/75 bg-emerald-950/35 shadow-sm shadow-emerald-950/50"
-                      : "border-zinc-800 bg-zinc-900/60 hover:border-zinc-600 hover:bg-zinc-900/90"
+                  className={`cursor-pointer px-2.5 py-2 transition-colors ${
+                    isApplied ? "bg-white/[0.07]" : "hover:bg-white/[0.035]"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="font-semibold text-zinc-100 truncate">
-                      #{alt.id} {alt.label}
-                    </span>
+                  <div className="flex items-center justify-between gap-1.5">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="font-mono text-[10px] text-[#6d7380]">#{alt.id}</span>
+                      <span className="truncate text-[11px] font-medium text-[#eceef2]">
+                        {alt.label}
+                      </span>
+                    </div>
                     <div className="flex items-center gap-1 shrink-0">
                       {alt.is_feasible && alt.within_budget && (
-                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                        <Check className="h-3 w-3 text-emerald-400/80" strokeWidth={2} />
                       )}
-                      <span
-                        className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
-                          isApplied
-                            ? "bg-emerald-500 text-zinc-950"
-                            : "bg-zinc-800 text-sky-300"
-                        }`}
-                      >
-                        {isApplied ? "On Map" : "Show"}
-                      </span>
-                      {isApplied && (
+                      {isApplied ? (
                         <button
+                          type="button"
                           disabled={isSimulating}
                           onClick={(e) => {
                             e.stopPropagation();
                             void run24hSimulation();
                           }}
-                          className="flex items-center gap-0.5 rounded bg-sky-500 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-40"
-                          title="Verify this Pareto network with full 24h Meso FIFO simulation"
+                          className="takt-btn-primary flex items-center gap-1 rounded-[4px] px-1.5 py-0.5 text-[10px] font-medium disabled:opacity-40"
+                          title="Verify with full 24h Meso simulation"
                         >
-                          <Play className="h-2.5 w-2.5" />
+                          <Play className="h-2.5 w-2.5" strokeWidth={2} />
                           Verify 24h
                         </button>
+                      ) : (
+                        <span className="text-[10px] text-[#6d7380]">Show</span>
                       )}
                     </div>
                   </div>
 
-                  <div className="mt-1 grid grid-cols-3 gap-1 font-mono text-[10px]">
-                    <span className="text-violet-300">
+                  <div className="mt-1 grid grid-cols-3 gap-x-2 gap-y-0.5 font-mono text-[10px] tabular-nums">
+                    <span className="text-[#eceef2]">
                       PT {alt.fast_metrics.transit_share_pct.toFixed(1)}%
                     </span>
-                    <span className="text-sky-300">
-                      Avg {alt.fast_metrics.avg_travel_time_min.toFixed(1)}m
+                    <span className="text-[#9499a6]">
+                      {alt.fast_metrics.avg_travel_time_min.toFixed(1)} min
                     </span>
-                    <span className="text-right text-amber-300">
-                      ${alt.economics.capex_total_m.toFixed(0)}M CAP
+                    <span className="text-right text-[#c7cbd4]">
+                      {formatUsdM(alt.economics.capex_total_m, 0)} CAP
                     </span>
-                    <span className="text-zinc-400">
+                    <span className="text-[#6d7380]">
                       {alt.line_count}L / {alt.depot_count}D
                     </span>
                     <span
-                      className={co2Class}
-                      title={
+                      className={
                         co2Neutral
-                          ? "No net CO2 change"
+                          ? "text-[#6d7380]"
                           : co2SavedKt > 0
-                            ? "Net annual CO2 reduction vs baseline"
-                            : "Net annual CO2 increase vs baseline (transit fleet exceeds displaced cars)"
+                            ? "text-emerald-400/90"
+                            : "text-rose-400/90"
                       }
                     >
                       {co2Text}
@@ -768,12 +670,11 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
                     <span
                       className={`text-right ${
                         alt.economics.npv_net_cost_m <= 0
-                          ? "text-emerald-300"
-                          : "text-zinc-300"
+                          ? "text-emerald-400/90"
+                          : "text-[#9499a6]"
                       }`}
-                      title="Net discounted cost over horizon (negative = farebox surplus)"
                     >
-                      {formatUsdM(alt.economics.npv_net_cost_m)} NPV
+                      {formatUsdM(alt.economics.npv_net_cost_m, 0)} NPV
                     </span>
                   </div>
                 </div>

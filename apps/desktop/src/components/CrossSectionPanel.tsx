@@ -1,4 +1,4 @@
-import { ArrowDownToLine, Mountain, Waves, X } from "lucide-react";
+import { X } from "lucide-react";
 import { useAppStore } from "../store/appStore";
 
 export function CrossSectionPanel() {
@@ -9,11 +9,11 @@ export function CrossSectionPanel() {
 
   const isMetro = profile.mode === "Metro";
   const w = 680;
-  const h = 148;
-  const padL = 44;
-  const padR = 18;
-  const padT = 18;
-  const padB = 26;
+  const h = 136;
+  const padL = 42;
+  const padR = 16;
+  const padT = 14;
+  const padB = 22;
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
 
@@ -48,7 +48,6 @@ export function CrossSectionPanel() {
 
   const lineRgb = `rgb(${profile.color[0]}, ${profile.color[1]}, ${profile.color[2]})`;
 
-  // Collect contiguous water spans for cyan riverbed highlights
   const waterSpans: Array<[number, number]> = [];
   let wStart: number | null = null;
   for (const s of profile.samples) {
@@ -63,76 +62,58 @@ export function CrossSectionPanel() {
     waterSpans.push([wStart, totalLen]);
   }
 
+  const gradeExceeded =
+    (isMetro && profile.max_grade_pct > 4.05) ||
+    (profile.mode === "Tram" && profile.max_grade_pct > 7.5);
+
   return (
-    <div className="pointer-events-auto mx-auto w-full max-w-3xl rounded-xl border border-zinc-800/90 bg-zinc-950/92 px-3.5 py-2.5 backdrop-blur-md shadow-2xl">
+    <div className="takt-panel pointer-events-auto mx-auto w-full max-w-[680px] rounded-[8px] px-3.5 py-2.5">
       <div className="mb-1.5 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           <span
-            className="h-2.5 w-2.5 rounded-full"
+            className="h-2 w-2 shrink-0 rounded-full"
             style={{ backgroundColor: lineRgb }}
           />
-          <span className="text-xs font-semibold text-zinc-100">
-            {profile.name} — Longitudinal Engineering Profile
+          <span className="truncate text-[12px] font-medium text-[#eceef2]">
+            {profile.name}
           </span>
-          <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+          <span className="rounded-[4px] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-[#9499a6]">
             {profile.mode}
           </span>
+          <span className="text-[11px] text-[#5e636e]">Elevation Profile</span>
         </div>
 
-        <div className="flex items-center gap-3 font-mono text-[10px] text-zinc-400">
-          <span className="flex items-center gap-1">
-            <Mountain className="h-3 w-3 text-emerald-400" />
-            Max Grade{" "}
-            <strong
-              className={
-                (isMetro && profile.max_grade_pct > 4.05) ||
-                (profile.mode === "Tram" && profile.max_grade_pct > 7.5)
-                  ? "text-rose-400"
-                  : "text-zinc-200"
-              }
-            >
+        <div className="flex items-center gap-3 font-mono text-[10px] text-[#7a808d] tabular-nums shrink-0">
+          <span>
+            Grade{" "}
+            <strong className={gradeExceeded ? "text-rose-400" : "text-[#eceef2]"}>
               {profile.max_grade_pct.toFixed(1)}%
             </strong>
           </span>
           {isMetro && (
             <>
-              <span className="flex items-center gap-1">
-                <ArrowDownToLine className="h-3 w-3 text-violet-400" />
-                Max Depth{" "}
-                <strong className="text-violet-300">
-                  -{profile.max_depth_m.toFixed(0)}m
-                </strong>
+              <span>
+                Depth <strong className="text-[#eceef2]">-{profile.max_depth_m.toFixed(0)}m</strong>
               </span>
               <span>
-                C&amp;C{" "}
-                <strong className="text-sky-300">
-                  {(profile.cut_and_cover_m / 1000).toFixed(2)}km
-                </strong>{" "}
-                / TBM{" "}
-                <strong className="text-amber-300">
-                  {(profile.deep_tbm_m / 1000).toFixed(2)}km
-                </strong>
+                C&amp;C <strong className="text-[#c7cbd4]">{(profile.cut_and_cover_m / 1000).toFixed(2)}km</strong>
+                {" / "}TBM <strong className="text-[#c7cbd4]">{(profile.deep_tbm_m / 1000).toFixed(2)}km</strong>
               </span>
             </>
           )}
-          {waterSpans.length > 0 && (
-            <span className="flex items-center gap-1 text-cyan-300">
-              <Waves className="h-3 w-3" />
-              River Crossing
-            </span>
-          )}
+          {waterSpans.length > 0 && <span className="text-sky-300/90">River</span>}
           <button
+            type="button"
             onClick={() => void selectLineForProfile(null)}
-            className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
-            title="Close cross-section"
+            className="takt-btn-ghost rounded p-0.5"
+            title="Close profile"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-3.5 w-3.5" strokeWidth={1.5} />
           </button>
         </div>
       </div>
 
-      <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-36 select-none">
-        {/* Horizontal elevation gridlines */}
+      <svg viewBox={`0 0 ${w} ${h}`} className="h-32 w-full select-none">
         {[0, 0.5, 1].map((frac) => {
           const z = zLo + (zHi - zLo) * (1 - frac);
           const y = padT + frac * plotH;
@@ -143,14 +124,14 @@ export function CrossSectionPanel() {
                 y1={y}
                 x2={w - padR}
                 y2={y}
-                stroke="rgba(113,113,122,0.22)"
-                strokeDasharray="3 3"
+                stroke="rgba(255,255,255,0.06)"
+                strokeDasharray="2 3"
               />
               <text
-                x={padL - 5}
+                x={padL - 6}
                 y={y + 3}
                 textAnchor="end"
-                fill="#71717a"
+                fill="#5e636e"
                 fontSize={9}
                 fontFamily="monospace"
               >
@@ -160,10 +141,8 @@ export function CrossSectionPanel() {
           );
         })}
 
-        {/* Subsurface earth fill */}
-        <polygon points={groundPoly} fill="rgba(39, 39, 42, 0.55)" />
+        <polygon points={groundPoly} fill="rgba(255, 255, 255, 0.035)" />
 
-        {/* Water crossing overlays */}
         {waterSpans.map(([d0, d1], i) => (
           <rect
             key={i}
@@ -171,27 +150,27 @@ export function CrossSectionPanel() {
             y={padT}
             width={Math.max(3, xOf(d1) - xOf(d0))}
             height={plotH}
-            fill="rgba(6, 182, 212, 0.14)"
+            fill="rgba(56, 189, 248, 0.12)"
           />
         ))}
 
         {/* DEM Terrain Surface */}
         <polyline
           fill="none"
-          stroke="#34d399"
-          strokeWidth={1.6}
+          stroke="rgba(236, 238, 242, 0.45)"
+          strokeWidth={1.25}
           points={surfacePts}
         />
 
-        {/* Alignment Curve (underground tunnel or surface track) */}
+        {/* Alignment Curve */}
         <polyline
           fill="none"
           stroke={lineRgb}
-          strokeWidth={isMetro ? 2.6 : 2.2}
+          strokeWidth={isMetro ? 2.4 : 2.0}
           points={alignmentPts}
         />
 
-        {/* Deep TBM segments highlighted in subtle amber overlay */}
+        {/* Deep TBM segments */}
         {isMetro &&
           profile.samples.slice(1).map((s, idx) => {
             const prev = profile.samples[idx];
@@ -204,13 +183,12 @@ export function CrossSectionPanel() {
                 x2={xOf(s.dist_m)}
                 y2={yOf(s.alignment_z_m)}
                 stroke="#f59e0b"
-                strokeWidth={3.2}
-                strokeOpacity={0.65}
+                strokeWidth={3}
+                strokeOpacity={0.5}
               />
             );
           })}
 
-        {/* Vertical station shafts + depth labels */}
         {profile.stations.map((st, idx) => {
           const sx = xOf(st.dist_m);
           const sySurf = yOf(st.surface_z_m);
@@ -223,25 +201,25 @@ export function CrossSectionPanel() {
                   y1={sySurf}
                   x2={sx}
                   y2={syPlat}
-                  stroke="#a78bfa"
-                  strokeWidth={1.5}
+                  stroke="rgba(236,238,242,0.3)"
+                  strokeWidth={1.2}
                   strokeDasharray="2 2"
                 />
               )}
               <circle
                 cx={sx}
                 cy={syPlat}
-                r={3.5}
-                fill="#fafafa"
+                r={3}
+                fill="#eceef2"
                 stroke={lineRgb}
-                strokeWidth={1.6}
+                strokeWidth={1.5}
               />
               {idx % Math.max(1, Math.ceil(profile.stations.length / 8)) === 0 && (
                 <text
                   x={sx}
-                  y={h - 6}
+                  y={h - 5}
                   textAnchor="middle"
-                  fill="#a1a1aa"
+                  fill="#6d7380"
                   fontSize={8.5}
                   fontFamily="monospace"
                 >
