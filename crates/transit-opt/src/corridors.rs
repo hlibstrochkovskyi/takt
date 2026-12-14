@@ -41,7 +41,10 @@ impl CandidateCorridor {
         let mut pts = Vec::with_capacity(self.hub_points.len() + 2);
         pts.push(self.start_xy);
         for &hp in &self.hub_points {
-            if pts.last().map(|p| p.distance_to(hp) >= 220.0).unwrap_or(true)
+            if pts
+                .last()
+                .map(|p| p.distance_to(hp) >= 220.0)
+                .unwrap_or(true)
                 && hp.distance_to(self.end_xy) >= 220.0
             {
                 pts.push(hp);
@@ -105,8 +108,9 @@ pub struct CorridorRouteCache {
     pub city_span_m: f32,
     /// `templates[corridor_idx][mode as usize]`
     pub templates: Vec<[Option<PrecomputedLineTemplate>; 4]>,
-    /// Sorted unique forward edge IDs per `(corridor_idx, mode)` for O(E) edge-overlap penalty.
-    pub sorted_edges: Vec<[Vec<u32>; 4]>,
+    /// Sorted unique undirected street segments `((u_min, v_max), length_m)` built from
+    /// `forward_edges ∪ reverse_edges` for direction- and segmentation-invariant overlap calculation.
+    pub street_segments: Vec<[Vec<((u32, u32), f32)>; 4]>,
     /// H3 zone indices within 520m of each corridor's stops (for instant O(1) demand-guided repair!).
     pub zone_coverage: Vec<Vec<u16>>,
 }
@@ -128,81 +132,95 @@ impl CorridorRouteCache {
         let needs_mode = |m: TransitMode| allowed_modes.contains(&m);
 
         // Pre-route every (corridor, allowed_mode) in parallel via Rayon!
-        let per_corr: Vec<([Option<PrecomputedLineTemplate>; 4], [Vec<u32>; 4], Vec<u16>)> =
-            corridors
-                .par_iter()
-                .map(|corr| {
-                    let anchors = corr.anchors();
-                    let mut tpls: [Option<PrecomputedLineTemplate>; 4] = Default::default();
-                    let mut edge_sets: [Vec<u32>; 4] = Default::default();
+        let per_corr: Vec<(
+            [Option<PrecomputedLineTemplate>; 4],
+            [Vec<((u32, u32), f32)>; 4],
+            Vec<u16>,
+        )> = corridors
+            .par_iter()
+            .map(|corr| {
+                let anchors = corr.anchors();
+                let mut tpls: [Option<PrecomputedLineTemplate>; 4] = Default::default();
+                let mut seg_sets: [Vec<((u32, u32), f32)>; 4] = Default::default();
+                let g = &world.graph;
 
-                    for &mode in &[
-                        TransitMode::Bus,
-                        TransitMode::Brt,
-                        TransitMode::Tram,
-                        TransitMode::Metro,
-                    ] {
-                        if !needs_mode(mode) {
-                            continue;
-                        }
-                        if !corridor_role_allows_mode(corr.role, mode) {
-                            continue;
-                        }
-                        let Some(tpl) = precompute_auto_spaced_line(
-                            world,
-                            mode,
-                            &anchors,
-                            Some(&scc_mask),
-                            Some(&node_catchment),
-                        ) else {
-                            continue;
-                        };
-                        // Enforce realistic minimum corridor lengths on full-size cities so we NEVER
-                        // build 2 km BRT/Tram stubs or 1.5 km Metro micro-lines!
-                        if !length_valid_for_mode(tpl.length_m, mode, city_span_m) {
-                            continue;
-                        }
-                        // Require clean hard grade & curvature envelopes for Tram/Metro
-                        if matches!(mode, TransitMode::Tram | TransitMode::Metro)
-                            && !tpl.geometry_clean
-                        {
-                            continue;
-                        }
-                        let mut es: Vec<u32> = tpl.forward_edges.iter().map(|e| e.0).collect();
-                        es.sort_unstable();
-                        es.dedup();
-                        edge_sets[mode as usize] = es;
-                        tpls[mode as usize] = Some(tpl);
+                for &mode in &[
+                    TransitMode::Bus,
+                    TransitMode::Brt,
+                    TransitMode::Tram,
+                    TransitMode::Metro,
+                ] {
+                    if !needs_mode(mode) {
+                        continue;
                     }
 
-                    // Determine H3 zones covered within 520m of the corridor's stops (preferring Bus/Tram/BRT/Metro)
-                    let rep_stops: Option<&[MetersXY]> = tpls[TransitMode::Bus as usize]
-                        .as_ref()
-                        .or_else(|| tpls[TransitMode::Tram as usize].as_ref())
-                        .or_else(|| tpls[TransitMode::Brt as usize].as_ref())
-                        .or_else(|| tpls[TransitMode::Metro as usize].as_ref())
-                        .map(|t| t.stop_xy.as_slice());
+                    if !corridor_role_allows_mode(corr.role, mode) {
+                        continue;
+                    }
+                    let Some(tpl) = precompute_auto_spaced_line(
+                        world,
+                        mode,
+                        &anchors,
+                        Some(&scc_mask),
+                        Some(&node_catchment),
+                    ) else {
+                        continue;
+                    };
+                    // Enforce realistic minimum corridor lengths on full-size cities so we NEVER
+                    // build 2 km BRT/Tram stubs or 1.5 km Metro micro-lines!
+                    if !length_valid_for_mode(tpl.length_m, mode, city_span_m) {
+                        continue;
+                    }
+                    // Require clean hard grade & curvature envelopes for Tram/Metro
+                    if matches!(mode, TransitMode::Tram | TransitMode::Metro) && !tpl.geometry_clean
+                    {
+                        continue;
+                    }
+                    let mut segments: Vec<_> = tpl
+                        .forward_edges
+                        .iter()
+                        .chain(&tpl.reverse_edges)
+                        .map(|edge| {
+                            let i = edge.as_usize();
+                            let a = g.edge_sources[i].0;
+                            let b = g.edge_targets[i].0;
+                            ((a.min(b), a.max(b)), g.edge_length_m[i])
+                        })
+                        .collect();
+                    segments.sort_unstable_by_key(|s| s.0);
+                    segments.dedup_by_key(|s| s.0);
+                    seg_sets[mode as usize] = segments;
+                    tpls[mode as usize] = Some(tpl);
+                }
 
-                    let mut cov_zones: Vec<u16> = Vec::new();
-                    if let Some(stops) = rep_stops {
-                        let r2 = 520.0f32 * 520.0f32;
-                        for (zi, z) in zones.iter().enumerate() {
-                            if stops.iter().any(|s| s.distance_sq(z.center_xy) <= r2) {
-                                cov_zones.push(zi as u16);
-                            }
+                // Determine H3 zones covered within 520m of the corridor's stops (preferring Bus/Tram/BRT/Metro)
+                let rep_stops: Option<&[MetersXY]> = tpls[TransitMode::Bus as usize]
+                    .as_ref()
+                    .or_else(|| tpls[TransitMode::Tram as usize].as_ref())
+                    .or_else(|| tpls[TransitMode::Brt as usize].as_ref())
+                    .or_else(|| tpls[TransitMode::Metro as usize].as_ref())
+                    .map(|t| t.stop_xy.as_slice());
+
+                let mut cov_zones: Vec<u16> = Vec::new();
+                if let Some(stops) = rep_stops {
+                    let r2 = 520.0f32 * 520.0f32;
+                    for (zi, z) in zones.iter().enumerate() {
+                        if stops.iter().any(|s| s.distance_sq(z.center_xy) <= r2) {
+                            cov_zones.push(zi as u16);
                         }
                     }
+                }
 
-                    (tpls, edge_sets, cov_zones)
-                })
-                .collect();
+                (tpls, seg_sets, cov_zones)
+            })
+            .collect();
 
         let mut templates = Vec::with_capacity(per_corr.len());
-        let mut sorted_edges = Vec::with_capacity(per_corr.len());
+        let mut street_segments = Vec::with_capacity(per_corr.len());
         let mut zone_coverage = Vec::with_capacity(per_corr.len());
-        for (t, e, z) in per_corr {
+        for (t, s, z) in per_corr {
             templates.push(t);
-            sorted_edges.push(e);
+            street_segments.push(s);
             zone_coverage.push(z);
         }
 
@@ -210,7 +228,7 @@ impl CorridorRouteCache {
             primary_hub_xy,
             city_span_m,
             templates,
-            sorted_edges,
+            street_segments,
             zone_coverage,
         }
     }
@@ -227,8 +245,8 @@ impl CorridorRouteCache {
         self.get(corridor_idx, mode).is_some()
     }
 
-    /// Fraction `[0, 1]` of shared street edges between two surface corridors (used to prevent
-    /// redundant parallel lines while allowing healthy trunk convergence inside the central hub!).
+    /// Length-weighted undirected street overlap `[0, 1]` between two surface corridors (built from
+    /// `forward_edges ∪ reverse_edges`, invariant to travel direction and OSM way subdivision!).
     pub fn surface_edge_overlap_ratio(
         &self,
         c1: usize,
@@ -239,24 +257,30 @@ impl CorridorRouteCache {
         if m1 == TransitMode::Metro || m2 == TransitMode::Metro {
             return 0.0;
         }
-        let a = match self.sorted_edges.get(c1) {
+        let a = match self.street_segments.get(c1) {
             Some(arr) => &arr[m1 as usize],
             None => return 0.0,
         };
-        let b = match self.sorted_edges.get(c2) {
+        let b = match self.street_segments.get(c2) {
             Some(arr) => &arr[m2 as usize],
             None => return 0.0,
         };
         if a.is_empty() || b.is_empty() {
             return 0.0;
         }
+        let len_a: f32 = a.iter().map(|(_, l)| *l).sum();
+        let len_b: f32 = b.iter().map(|(_, l)| *l).sum();
+        let denom = len_a.min(len_b);
+        if denom <= 1.0 {
+            return 0.0;
+        }
         let mut i = 0usize;
         let mut j = 0usize;
-        let mut shared = 0usize;
+        let mut shared_len = 0.0f32;
         while i < a.len() && j < b.len() {
-            match a[i].cmp(&b[j]) {
+            match a[i].0.cmp(&b[j].0) {
                 std::cmp::Ordering::Equal => {
-                    shared += 1;
+                    shared_len += a[i].1.min(b[j].1);
                     i += 1;
                     j += 1;
                 }
@@ -264,7 +288,7 @@ impl CorridorRouteCache {
                 std::cmp::Ordering::Greater => j += 1,
             }
         }
-        (shared as f32) / (a.len().min(b.len()) as f32)
+        (shared_len / denom).clamp(0.0, 1.0)
     }
 
     /// Scores how much unmet car demand (`unmet_car_by_zone`) a corridor directly captures!
@@ -423,10 +447,12 @@ pub fn discover_major_hubs(
                 RoadClass::Tertiary => 1.0,
                 _ => 0.45,
             };
+            // Length-weight flow deposition so densely subdivided OSM ways do not artificially inflate hubs!
+            let len_w = g.edge_length_m[ei] / 100.0;
             let xy = g.node_xy[g.edge_targets[ei].as_usize()];
             let key = ((xy.x * inv).floor() as i32, (xy.y * inv).floor() as i32);
             let e = flow_grid.entry(key).or_insert(0.0);
-            *e += f * arterial_bonus;
+            *e += f * arterial_bonus * len_w;
             if *e > max_flow {
                 max_flow = *e;
             }
@@ -507,7 +533,9 @@ pub fn discover_candidate_corridors_with_flows(
     let desires = &demand.patterns.top_desire_lines;
     let city_span = compute_city_span(zones);
 
-    let min_corridor_len = (city_span * 0.28).clamp(400.0, 1200.0).min(city_span * 0.45);
+    let min_corridor_len = (city_span * 0.28)
+        .clamp(400.0, 1200.0)
+        .min(city_span * 0.45);
     let dedup_radius = (city_span * 0.14).clamp(220.0, 520.0);
 
     let hubs = discover_major_hubs(world, demand, arterial_edge_flows);
@@ -625,9 +653,7 @@ pub fn discover_candidate_corridors_with_flows(
             let opp_bin = (((opposite_ang + std::f32::consts::PI) / std::f32::consts::TAU) * 8.0)
                 .floor()
                 .rem_euclid(8.0) as usize;
-            let end_pt = sector_anchors[opp_bin]
-                .map(|(_, xy)| xy)
-                .unwrap_or(hub0);
+            let end_pt = sector_anchors[opp_bin].map(|(_, xy)| xy).unwrap_or(hub0);
             let (a, b, mid_hubs) = if end_pt.distance_to(hub0) >= 400.0 {
                 (sec_hub, end_pt, vec![hub0])
             } else {
@@ -738,30 +764,106 @@ pub fn discover_candidate_corridors_with_flows(
     }
 
     // -----------------------------------------------------------------------
-    // 4. Tangential / Orbital Ring Corridors (connect adjacent outer sector anchors!)
+    // 4. Tangential / Orbital Ring Corridors (true angular separation 60°..135° around Hub 0!)
     // -----------------------------------------------------------------------
     let ring_budget = if max_corridors >= 24 { 8 } else { 2 };
     let mut added_rings = 0usize;
-    let present_sectors: Vec<(usize, MetersXY)> = sector_anchors
-        .iter()
-        .enumerate()
-        .filter_map(|(i, opt)| opt.map(|(_, xy)| (i, xy)))
-        .collect();
-    if present_sectors.len() >= 3 && selected.len() < max_corridors {
-        // Connect outer anchors separated by 2 sectors (~90°) for smooth orbital chords!
-        for idx_p in 0..present_sectors.len() {
+    let present_sectors: Vec<(usize, f32, MetersXY)> = if let Some(hub0) = core_hub {
+        sector_anchors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, opt)| {
+                opt.map(|(_, xy)| {
+                    let ang = (xy.y - hub0.y).atan2(xy.x - hub0.x);
+                    (i, ang, xy)
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if let (Some(hub0), true) = (
+        core_hub,
+        present_sectors.len() >= 2 && selected.len() < max_corridors,
+    ) {
+        let ang_diff = |a: f32, b: f32| -> f32 {
+            let mut d = (b - a).rem_euclid(std::f32::consts::TAU);
+            if d > std::f32::consts::PI {
+                d = std::f32::consts::TAU - d;
+            }
+            d
+        };
+        let mut ring_candidates: Vec<(f32, MetersXY, Option<MetersXY>, MetersXY)> = Vec::new();
+        for i in 0..present_sectors.len() {
+            for j in (i + 1)..present_sectors.len() {
+                let (_, ang_a, a) = present_sectors[i];
+                let (_, ang_b, b) = present_sectors[j];
+                let dtheta = ang_diff(ang_a, ang_b);
+                // Strictly tangential/orbital arcs (60°..135°), never cross-core diameters or coastal wraps!
+                if !(60.0_f32.to_radians()..=135.0_f32.to_radians()).contains(&dtheta) {
+                    continue;
+                }
+                // Pick an intermediate outer sector anchor if one lies cleanly inside the shorter arc (a..b)
+                let mid_opt = present_sectors
+                    .iter()
+                    .enumerate()
+                    .filter(|&(k, _)| k != i && k != j)
+                    .filter_map(|(_, &(_, ang_m, m_xy))| {
+                        let da = ang_diff(ang_a, ang_m);
+                        let db = ang_diff(ang_m, ang_b);
+                        if (da + db - dtheta).abs() < 0.15 && da > 0.25 && db > 0.25 {
+                            Some(((da - db).abs(), m_xy))
+                        } else {
+                            None
+                        }
+                    })
+                    .min_by(|x, y| x.0.total_cmp(&y.0))
+                    .map(|(_, m_xy)| m_xy);
+
+                // Ensure the direct chord (when no mid anchor exists) stays outside the central hub
+                if mid_opt.is_none() {
+                    let dx = b.x - a.x;
+                    let dy = b.y - a.y;
+                    let l2 = (dx * dx + dy * dy).max(1.0);
+                    let t = (((hub0.x - a.x) * dx + (hub0.y - a.y) * dy) / l2).clamp(0.0, 1.0);
+                    let proj = MetersXY::new(a.x + t * dx, a.y + t * dy);
+                    if proj.distance_to(hub0) < city_span * 0.12 {
+                        continue;
+                    }
+                }
+                let len = match mid_opt {
+                    Some(m) => a.distance_to(m) + m.distance_to(b),
+                    None => a.distance_to(b),
+                };
+                if len >= min_corridor_len {
+                    // Favor ~90° (1.57 rad) orbital arcs with an intermediate outer anchor
+                    let score = 1.0 - (dtheta - std::f32::consts::FRAC_PI_2).abs()
+                        + if mid_opt.is_some() { 0.35 } else { 0.0 };
+                    ring_candidates.push((score, a, mid_opt, b));
+                }
+            }
+        }
+        ring_candidates.sort_by(|x, y| y.0.total_cmp(&x.0));
+        for (_, a, mid_opt, b) in ring_candidates {
             if selected.len() >= max_corridors || added_rings >= ring_budget {
                 break;
             }
-            let a = present_sectors[idx_p].1;
-            let b = present_sectors[(idx_p + 2) % present_sectors.len()].1;
-            let mid = present_sectors[(idx_p + 1) % present_sectors.len()].1;
-            let len = a.distance_to(mid) + mid.distance_to(b);
-            if len < min_corridor_len || is_duplicate(&selected, a, b, dedup_radius) {
+            if is_duplicate(&selected, a, b, dedup_radius) {
                 continue;
             }
-            let grade = estimate_corridor_grade(world, a, mid)
-                .max(estimate_corridor_grade(world, mid, b));
+            let (len, grade, mid_hubs) = match mid_opt {
+                Some(mid) => (
+                    a.distance_to(mid) + mid.distance_to(b),
+                    estimate_corridor_grade(world, a, mid)
+                        .max(estimate_corridor_grade(world, mid, b)),
+                    vec![mid],
+                ),
+                None => (
+                    a.distance_to(b),
+                    estimate_corridor_grade(world, a, b),
+                    Vec::new(),
+                ),
+            };
             let id = selected.len();
             selected.push(CandidateCorridor {
                 id,
@@ -772,7 +874,7 @@ pub fn discover_candidate_corridors_with_flows(
                 length_m: len,
                 daily_demand_score: base_desire_score * 0.55,
                 approx_max_grade_pct: grade,
-                hub_points: vec![mid],
+                hub_points: mid_hubs,
             });
             added_rings += 1;
         }
@@ -797,10 +899,10 @@ pub fn discover_candidate_corridors_with_flows(
             if z.residents < 80 || is_in_water(world, z.center_xy) {
                 continue;
             }
-            let Some(&hub) = hubs
-                .iter()
-                .min_by(|a, b| a.distance_to(z.center_xy).total_cmp(&b.distance_to(z.center_xy)))
-            else {
+            let Some(&hub) = hubs.iter().min_by(|a, b| {
+                a.distance_to(z.center_xy)
+                    .total_cmp(&b.distance_to(z.center_xy))
+            }) else {
                 continue;
             };
             let len = z.center_xy.distance_to(hub);
@@ -830,6 +932,26 @@ pub fn discover_candidate_corridors_with_flows(
     (selected, hubs)
 }
 
+/// Import may run before demand generation. Sample road nodes and fall back to
+/// a full scan for the first dry node if all sampled nodes are in water.
+pub fn road_depot_sites(world: &CityWorld) -> Vec<(f32, MetersXY)> {
+    let nodes = &world.graph.node_xy;
+    let step = (nodes.len() / 128).max(1);
+    let mut sites: Vec<_> = nodes
+        .iter()
+        .step_by(step)
+        .copied()
+        .filter(|&xy| !is_in_water(world, xy))
+        .map(|xy| (estimate_depot_land_multiplier(world, xy), xy))
+        .collect();
+    if sites.is_empty() && step > 1 {
+        if let Some(&xy) = nodes.iter().find(|&&xy| !is_in_water(world, xy)) {
+            sites.push((estimate_depot_land_multiplier(world, xy), xy));
+        }
+    }
+    sites
+}
+
 /// Precomputes ranked dry, low-land-cost peripheral depot candidate sites ONCE per optimization run.
 pub fn precompute_depot_sites(world: &CityWorld, demand: &DemandModel) -> Vec<(f32, MetersXY)> {
     let mut candidates: Vec<(f32, MetersXY)> = Vec::new();
@@ -841,14 +963,7 @@ pub fn precompute_depot_sites(world: &CityWorld, demand: &DemandModel) -> Vec<(f
         candidates.push((mult, z.center_xy));
     }
     if candidates.is_empty() {
-        let n = world.graph.num_nodes();
-        for u in (0..n).step_by((n / 32).max(1)) {
-            let xy = world.graph.node_xy[u];
-            if !is_in_water(world, xy) {
-                let mult = estimate_depot_land_multiplier(world, xy);
-                candidates.push((mult, xy));
-            }
-        }
+        candidates = road_depot_sites(world);
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
     candidates.truncate(16);

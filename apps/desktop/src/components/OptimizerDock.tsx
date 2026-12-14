@@ -227,6 +227,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
     optIterations,
     optWeights,
     isOptimizing,
+    isImportingOsm,
     isSimulating,
     optProgress,
     optResult,
@@ -268,6 +269,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
       optIterations: s.optIterations,
       optWeights: s.optWeights,
       isOptimizing: s.isOptimizing,
+      isImportingOsm: s.isImportingOsm,
       isSimulating: s.isSimulating,
       optProgress: s.optProgress,
       optResult: s.optResult,
@@ -513,14 +515,14 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
           <ToggleSwitch
             label="Bike+Ride"
             checked={bikeAccessEnabled}
-            disabled={isOptimizing || isSimulating}
-            onChange={(v) => void setTransitAccess(v, parkAndRideEnabled)}
+            disabled={isOptimizing || isSimulating || isImportingOsm}
+            onChange={(v) => void setTransitAccess({ bike: v })}
           />
           <ToggleSwitch
             label="Park & Ride"
             checked={parkAndRideEnabled}
-            disabled={isOptimizing || isSimulating}
-            onChange={(v) => void setTransitAccess(bikeAccessEnabled, v)}
+            disabled={isOptimizing || isSimulating || isImportingOsm}
+            onChange={(v) => void setTransitAccess({ pnr: v })}
           />
         </div>
       </div>
@@ -617,7 +619,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
       {/* Primary Action */}
       <button
         type="button"
-        disabled={isOptimizing || isSimulating}
+        disabled={isOptimizing || isSimulating || isImportingOsm}
         onClick={() => void runLockAndOptimize()}
         className="takt-btn-primary flex w-full items-center justify-center gap-1.5 rounded-[6px] py-1.5 text-[12px] font-semibold disabled:opacity-35"
       >

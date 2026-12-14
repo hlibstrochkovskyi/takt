@@ -697,4 +697,27 @@ mod tests {
         let trip_ids_off = u32::from_le_bytes(urtr[32..36].try_into().unwrap()) as usize;
         assert!(trip_ids_off + num_trips * 4 <= urtr.len());
     }
+
+    #[test]
+    fn regression_surrogate_empty_network_reports_zero_vkt_savings() {
+        let city = build_grid_city(8, 350.0);
+        let demand = generate_demand(
+            &city,
+            &DemandConfig {
+                population: 8_000,
+                agent_scale: 4,
+                seed: 77,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ctx = FastEvalContext::build(&city, &demand, SimConfig::default(), None);
+        let empty = transit_model::TransitNetwork::default();
+        let surr = ctx.evaluate_surrogate(&city, &empty);
+        assert!(
+            surr.car_vkt_saved_km.abs() < 1e-3,
+            "empty network surrogate must report ~0.0 km VKT saved, got {:.3} km",
+            surr.car_vkt_saved_km
+        );
+    }
 }

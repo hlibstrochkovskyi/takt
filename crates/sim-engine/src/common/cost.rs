@@ -6,7 +6,8 @@ use transit_model::TransitMode;
 
 /// Spatial 250m grid of local building floor-area density (m²/km²) used to model realistic
 /// destination parking search + egress + tariff friction symmetrically in BOTH Meso and FastEval!
-/// On synthetic grids with zero buildings, falls back smoothly to flat `cfg.car_parking_overhead_s`.
+/// Active whenever `world.buildings` is non-empty; falls back smoothly to flat `cfg.car_parking_overhead_s`
+/// only when the city has zero building footprints.
 #[derive(Debug, Clone, Default)]
 pub struct ParkingDensityGrid {
     cell_gfa_m2: HashMap<(i32, i32), f32>,
@@ -36,10 +37,11 @@ impl ParkingDensityGrid {
     }
 
     /// Returns destination-specific car parking/access overhead in seconds.
-    /// - Empty/synthetic world: exact `base_s`
-    /// - Low-density suburb (<= 120k m²/km²): `0.85 * base_s` (~3.4 min)
-    /// - Medium urban district (~350k m²/km²): `1.10 * base_s` (~4.4 min)
-    /// - Dense European CBD core (>= 1.2M m²/km²): `1.85 * base_s` (~7.4 min, search + walk + meter equiv)
+    /// - Zero-building world: exact `base_s` (default 240s)
+    /// - Low-density suburb (<= 120k m²/km²): `0.85 * base_s` (~204s / 3.4 min)
+    /// - Medium urban district (~350k m²/km²): `0.97 * base_s` (~232s / 3.9 min)
+    /// - Dense urban district (~660k m²/km²): `1.35 * base_s` (~324s / 5.4 min)
+    /// - Dense European CBD core (>= 1.2M m²/km²): `1.85 * base_s` (~444s / 7.4 min, search + walk + meter equiv)
     #[inline]
     pub fn overhead_s(&self, dest_xy: MetersXY, base_s: f32) -> f32 {
         if !self.has_buildings {

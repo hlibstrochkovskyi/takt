@@ -147,8 +147,9 @@ pub fn evaluate_economics(
             LockState::ExistingLocked | LockState::ExistingEditable
         );
         let one_way_len_km = (line.one_way_length_m(world, &net.stops) as f64) / 1000.0;
-        let one_way_s = line.free_flow_one_way_time_s(world, &net.stops);
-        let (_, total_fleet) = line.fleet_requirement(one_way_s);
+        let round_trip_len_km = (line.round_trip_length_m(world, &net.stops) as f64) / 1000.0;
+        let round_trip_s = line.round_trip_free_flow_time_s(world, &net.stops);
+        let (_, total_fleet) = line.fleet_requirement_from_round_trip(round_trip_s);
         let num_stops = line.forward_stops.len() as f64;
 
         let (infra_m, stations_m, fleet_m) = if is_existing {
@@ -194,9 +195,9 @@ pub fn evaluate_economics(
                     (infra * reg, st_cost * reg, fleet)
                 }
                 TransitMode::Tram => {
-                    // Calibrated to Central European modern LRT/tramway benchmarks (e.g. German VDV / Stadler TINA):
-                    // ~$18M/km dedicated green-track double track, ~$11M/km street-running, ~$0.65M/platform, ~$3.2M/tram.
-                    let track_rate = if line.dedicated_lane { 18.0 } else { 11.0 };
+                    // Planning assumptions for a modern Central European tramway in USD:
+                    // ~$20M/km dedicated double track, ~$13M/km street-running, ~$0.9M per paired stop, ~$3.8M/tram.
+                    let track_rate = if line.dedicated_lane { 20.0 } else { 13.0 };
                     let tsp_cost = if line.tsp_enabled {
                         one_way_len_km * 0.30
                     } else {
@@ -204,8 +205,8 @@ pub fn evaluate_economics(
                     };
                     let turnback = if line.has_turnback_sidings { 2.0 } else { 0.0 };
                     let infra = (one_way_len_km * track_rate + tsp_cost + turnback) * reg;
-                    let stations = num_stops * 0.65 * reg;
-                    let fleet = (total_fleet as f64) * 3.2; // Low-floor articulated tram (e.g. Stadler TINA)
+                    let stations = num_stops * 0.90 * reg;
+                    let fleet = (total_fleet as f64) * 3.8; // Low-floor articulated tram
                     (infra, stations, fleet)
                 }
                 TransitMode::Brt => {
@@ -241,10 +242,8 @@ pub fn evaluate_economics(
             }
         }
 
-        // Annualized 24h vehicle-km (both directions unless loop)
-        let dir_mult = if line.is_loop { 1.0 } else { 2.0 };
-        let daily_veh_km =
-            (line.service.daily_departures_per_dir() as f64) * dir_mult * one_way_len_km;
+        // Annualized 24h vehicle-km using TRUE directional round-trip distance (forward + reverse)!
+        let daily_veh_km = (line.service.daily_departures_per_dir() as f64) * round_trip_len_km;
         let annual_veh_km = daily_veh_km * ANNUAL_EQUIVALENT_DAYS;
 
         // Operating cost per veh-km (crew + traction energy + rolling stock maint) + fixed infra/station maint.

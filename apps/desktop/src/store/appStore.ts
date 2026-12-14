@@ -226,7 +226,7 @@ interface AppStoreState {
   parkAndRideEnabled: boolean;
   importGtfs: () => Promise<void>;
   importOsmTransit: () => Promise<void>;
-  setTransitAccess: (bike: boolean, pnr: boolean) => Promise<void>;
+  setTransitAccess: (patch: { bike?: boolean; pnr?: boolean }) => Promise<void>;
   selectLineForProfile: (lineId: number | null) => Promise<void>;
   setIsochroneMode: (mode: IsochroneMode) => Promise<void>;
   setIsochroneDepS: (depS: number) => Promise<void>;
@@ -279,6 +279,9 @@ interface AppStoreState {
   clearError: () => void;
   jumpTo: (lon: number, lat: number, zoom?: number) => void;
 }
+
+let transitAccessSeqCounter = 0;
+let accessWrites = Promise.resolve();
 
 export function estimateBboxAreaKm2(b: BBox): number {
   const midLatRad = (((b.min_lat + b.max_lat) * 0.5) * Math.PI) / 180;
@@ -474,8 +477,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           6,
           Math.min(20, Math.round(Math.sqrt(Math.max(1, payload.meta.area_km2)) * 2.1)),
         ),
-        bikeAccessEnabled: false,
-        parkAndRideEnabled: false,
+        bikeAccessEnabled: transitSnapshot.bike_access_enabled,
+        parkAndRideEnabled: transitSnapshot.park_and_ride_enabled,
         demandBrushes: [],
         edgeLoads: null,
         baselineEdgeLoads: null,
@@ -570,8 +573,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           6,
           Math.min(20, Math.round(Math.sqrt(Math.max(1, payload.meta.area_km2)) * 2.1)),
         ),
-        bikeAccessEnabled: false,
-        parkAndRideEnabled: false,
+        bikeAccessEnabled: transitSnapshot.bike_access_enabled,
+        parkAndRideEnabled: transitSnapshot.park_and_ride_enabled,
         demandBrushes: [],
         edgeLoads: null,
         baselineEdgeLoads: null,
@@ -670,8 +673,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           6,
           Math.min(20, Math.round(Math.sqrt(Math.max(1, payload.meta.area_km2)) * 2.1)),
         ),
-        bikeAccessEnabled: false,
-        parkAndRideEnabled: false,
+        bikeAccessEnabled: transitSnapshot.bike_access_enabled,
+        parkAndRideEnabled: transitSnapshot.park_and_ride_enabled,
         demandBrushes: [],
         edgeLoads: null,
         baselineEdgeLoads: null,
@@ -755,8 +758,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           6,
           Math.min(20, Math.round(Math.sqrt(Math.max(1, payload.meta.area_km2)) * 2.1)),
         ),
-        bikeAccessEnabled: false,
-        parkAndRideEnabled: false,
+        bikeAccessEnabled: transitSnapshot.bike_access_enabled,
+        parkAndRideEnabled: transitSnapshot.park_and_ride_enabled,
         demandBrushes: [],
         edgeLoads: null,
         baselineEdgeLoads: null,
@@ -1132,8 +1135,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   clearTransitNetwork: async () => {
     try {
       const snap = await api.clearTransit();
+      transitAccessSeqCounter++;
       set((s) => ({
         transitSnapshot: snap,
+        bikeAccessEnabled: snap.bike_access_enabled,
+        parkAndRideEnabled: snap.park_and_ride_enabled,
         selectedLineId: null,
         selectedLineProfile: null,
         gtfsStatusMessage: null,
@@ -1147,17 +1153,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   importGtfs: async () => {
-    const { activeCity } = get();
-    if (!activeCity) {
-      set({ error: "Load or ingest a city before importing GTFS." });
+    const { activeCity, isOptimizing } = get();
+    if (!activeCity || isOptimizing) {
+      if (!activeCity) set({ error: "Load or ingest a city before importing GTFS." });
       return;
     }
     const path = await api.pickGtfsFile();
-    if (!path) return;
+    if (!path || get().activeCity !== activeCity || get().isOptimizing || get().isImportingOsm) return;
     try {
       const res = await api.importGtfsZip(path);
+      if (get().activeCity !== activeCity) return;
+      transitAccessSeqCounter++;
       set((s) => ({
         transitSnapshot: res.snapshot,
+        bikeAccessEnabled: res.snapshot.bike_access_enabled,
+        parkAndRideEnabled: res.snapshot.park_and_ride_enabled,
         selectedLineId: null,
         selectedLineProfile: null,
         simInputEpoch: s.simInputEpoch + 1,
@@ -1172,16 +1182,23 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   importOsmTransit: async () => {
-    const { activeCity, isImportingOsm } = get();
-    if (!activeCity || isImportingOsm) {
+    const { activeCity, isImportingOsm, isOptimizing } = get();
+    if (!activeCity || isImportingOsm || isOptimizing) {
       if (!activeCity) set({ error: "Load or ingest a city before importing OSM transit." });
       return;
     }
     set({ isImportingOsm: true, error: null, gtfsStatusMessage: "Fetching existing OSM tram/rail routes..." });
     try {
       const res = await api.importOsmTransit();
+      if (get().activeCity !== activeCity) {
+        set({ isImportingOsm: false });
+        return;
+      }
+      transitAccessSeqCounter++;
       set((s) => ({
         transitSnapshot: res.snapshot,
+        bikeAccessEnabled: res.snapshot.bike_access_enabled,
+        parkAndRideEnabled: res.snapshot.park_and_ride_enabled,
         selectedLineId: null,
         selectedLineProfile: null,
         appliedParetoId: null,
@@ -1197,20 +1214,43 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  setTransitAccess: async (bike, pnr) => {
-    if (!get().activeCity) return;
+  setTransitAccess: async (patch) => {
+    const cur = get();
+    if (!cur.activeCity) return;
+    const nextBike = patch.bike ?? cur.bikeAccessEnabled;
+    const nextPnr = patch.pnr ?? cur.parkAndRideEnabled;
+    const seq = ++transitAccessSeqCounter;
+    // Optimistically update local flags immediately so rapid double-toggles read fresh state!
+    set({ bikeAccessEnabled: nextBike, parkAndRideEnabled: nextPnr });
     try {
-      const snapshot = await api.setTransitAccessOptions(bike, pnr);
+      // Serialize backend writes too. Ignoring stale responses alone could leave
+      // the backend with the older flags if the requests finished out of order.
+      const write = accessWrites.then(() => {
+        if (seq !== transitAccessSeqCounter || get().activeCity !== cur.activeCity) return null;
+        return api.setTransitAccessOptions(nextBike, nextPnr);
+      });
+      accessWrites = write.then(() => undefined, () => undefined);
+      const snapshot = await write;
+      if (!snapshot || seq !== transitAccessSeqCounter || get().activeCity !== cur.activeCity) return;
       set((s) => ({
-        bikeAccessEnabled: bike,
-        parkAndRideEnabled: pnr,
+        bikeAccessEnabled: snapshot.bike_access_enabled,
+        parkAndRideEnabled: snapshot.park_and_ride_enabled,
         transitSnapshot: snapshot,
         simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
         error: null,
       }));
     } catch (err) {
-      set({ error: String(err) });
+      if (seq === transitAccessSeqCounter && get().activeCity === cur.activeCity) {
+        const snap = await api.getTransitNetwork().catch(() => get().transitSnapshot);
+        if (seq !== transitAccessSeqCounter || get().activeCity !== cur.activeCity) return;
+        set({
+          transitSnapshot: snap,
+          bikeAccessEnabled: snap?.bike_access_enabled ?? cur.bikeAccessEnabled,
+          parkAndRideEnabled: snap?.park_and_ride_enabled ?? cur.parkAndRideEnabled,
+          error: String(err),
+        });
+      }
     }
   },
 
@@ -1357,6 +1397,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   runLockAndOptimize: async () => {
+    if (get().isImportingOsm || get().isOptimizing) return;
     const {
       activeCity,
       simPopulation,
@@ -1426,8 +1467,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   applyParetoAlt: async (solutionId) => {
     try {
       const res = await api.applyParetoSolution(solutionId);
+      transitAccessSeqCounter++;
       set((s) => ({
         transitSnapshot: res.snapshot,
+        bikeAccessEnabled: res.snapshot.bike_access_enabled,
+        parkAndRideEnabled: res.snapshot.park_and_ride_enabled,
         economicsSummary: res.economics,
         appliedParetoId: solutionId,
         selectedLineId: null,
@@ -1445,8 +1489,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   restorePreOptimizerNetwork: async () => {
     try {
       const snapshot = await api.restorePreOptimizerNetwork();
+      transitAccessSeqCounter++;
       set((s) => ({
         transitSnapshot: snapshot,
+        bikeAccessEnabled: snapshot.bike_access_enabled,
+        parkAndRideEnabled: snapshot.park_and_ride_enabled,
         appliedParetoId: null,
         selectedLineId: null,
         selectedLineProfile: null,

@@ -453,8 +453,8 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
         }
 
         // Fleet & Depot stabling capacity check (match by depot.id AND compatible mode!)
-        let one_way_s = line.free_flow_one_way_time_s(world, &net.stops);
-        let (_, total_fleet) = line.fleet_requirement(one_way_s);
+        let round_trip_s = line.round_trip_free_flow_time_s(world, &net.stops);
+        let (_, total_fleet) = line.fleet_requirement_from_round_trip(round_trip_s);
         match line
             .depot_id
             .and_then(|did| net.depots.iter().find(|d| d.id == did))

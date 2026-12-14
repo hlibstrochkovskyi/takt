@@ -232,6 +232,200 @@ mod tests {
         );
     }
 
+    #[test]
+    fn regression_precomputed_metro_parallel_clearance_and_mismatched_template_guard() {
+        let grid = build_grid_city(12, 300.0);
+        let tpl_a = precompute_auto_spaced_line(
+            &grid,
+            TransitMode::Metro,
+            &[MetersXY::new(-1200.0, 0.0), MetersXY::new(1200.0, 0.0)],
+            None,
+            None,
+        )
+        .expect("metro template A");
+        let tpl_b = precompute_auto_spaced_line(
+            &grid,
+            TransitMode::Metro,
+            &[MetersXY::new(-800.0, 5.0), MetersXY::new(800.0, 5.0)],
+            None,
+            None,
+        )
+        .expect("metro template B");
+
+        let mut net = TransitNetwork::default();
+        assert!(net
+            .add_precomputed_line(
+                &grid,
+                "M1".into(),
+                &tpl_a,
+                false,
+                false,
+                LockState::Proposed,
+                None,
+                None,
+            )
+            .is_some());
+        assert!(net
+            .add_precomputed_line(
+                &grid,
+                "M2".into(),
+                &tpl_b,
+                false,
+                false,
+                LockState::Proposed,
+                None,
+                None,
+            )
+            .is_some());
+        // Stagger the stations by 400 m so only the parallel-tunnel guard can
+        // supply clearance. The crossing validator cannot detect parallel lines.
+        let upper = net.lines[0].metro_profile.as_ref().unwrap();
+        let lower = net.lines[1].metro_profile.as_ref().unwrap();
+        assert!(!lower.samples.is_empty());
+        for sample in &lower.samples {
+            let nearest = upper
+                .samples
+                .iter()
+                .min_by(|a, b| (a.x - sample.x).abs().total_cmp(&(b.x - sample.x).abs()))
+                .unwrap();
+            assert!(nearest.tunnel_z_m - sample.tunnel_z_m >= 8.49);
+        }
+
+        // Mismatched template arrays must fail BEFORE mutating stops or lines
+        let stops_before = net.stops.len();
+        let lines_before = net.lines.len();
+        let mut bad_tpl = tpl_a.clone();
+        bad_tpl.stop_nodes.pop();
+        assert!(net
+            .add_precomputed_line(
+                &grid,
+                "M-Bad".into(),
+                &bad_tpl,
+                false,
+                false,
+                LockState::Proposed,
+                None,
+                None,
+            )
+            .is_none());
+        assert_eq!(net.stops.len(), stops_before);
+        assert_eq!(net.lines.len(), lines_before);
+    }
+
+    #[test]
+    fn regression_round_trip_metrics_and_oneway_reverse_circuity_rejection() {
+        let mut city = build_grid_city(6, 400.0);
+        let g = &mut city.graph;
+        // A westbound bus on row 0 has to detour through row 1.
+        let min_y = g.node_xy.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        for ei in 0..g.num_edges() {
+            let u = g.edge_sources[ei].as_usize();
+            let v = g.edge_targets[ei].as_usize();
+            if (g.node_xy[u].y - min_y).abs() < 1.0
+                && (g.node_xy[v].y - min_y).abs() < 1.0
+                && g.node_xy[v].x < g.node_xy[u].x
+            {
+                g.edge_access[ei] = core_types::AccessMask::WALK;
+            }
+        }
+        let anchors = [MetersXY::new(-1000.0, min_y), MetersXY::new(1000.0, min_y)];
+        assert!(
+            precompute_auto_spaced_line(&city, TransitMode::Bus, &anchors, None, None).is_none()
+        );
+        // Manual lines are allowed, but must pay for the actual return trip.
+        let mut net = TransitNetwork::default();
+        net.add_line_from_waypoints(
+            &city,
+            "B1".into(),
+            TransitMode::Bus,
+            &anchors,
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        )
+        .unwrap();
+        let line = &mut net.lines[0];
+        line.service.peak_headway_s = 90;
+        assert_eq!(line.one_way_length_m(&city, &net.stops), 2000.0);
+        assert_eq!(line.round_trip_length_m(&city, &net.stops), 4800.0);
+        let rt = line.round_trip_free_flow_time_s(&city, &net.stops);
+        let doubled = 2.0 * line.free_flow_one_way_time_s(&city, &net.stops);
+        assert!(rt > doubled);
+        let fleet = line.fleet_requirement_from_round_trip(rt).1;
+        assert!(fleet > line.fleet_requirement_from_round_trip(doubled).1);
+        let depot = net.add_depot_raw(
+            &city,
+            "Depot".into(),
+            TransitMode::Bus,
+            anchors[0],
+            fleet - 1,
+            true,
+        );
+        net.lines[0].depot_id = Some(depot);
+        assert!(validate_transit_network(&city, &net)
+            .issues
+            .iter()
+            .any(|e| e.code == "DEPOT_OVER_CAPACITY"));
+        net.depots[0].capacity_vehicles = fleet;
+        assert!(!validate_transit_network(&city, &net)
+            .issues
+            .iter()
+            .any(|e| e.code == "DEPOT_OVER_CAPACITY"));
+    }
+
+    #[test]
+    fn park_and_ride_is_consistent_for_manual_and_cached_termini() {
+        let city = build_grid_city(11, 400.0);
+        let pts = [
+            MetersXY::new(0.0, 0.0),
+            MetersXY::new(1600.0, 0.0),
+            MetersXY::new(2000.0, 0.0),
+        ];
+        let mut net = TransitNetwork {
+            park_and_ride_enabled: true,
+            ..Default::default()
+        };
+        net.add_line_from_waypoints(
+            &city,
+            "M1".into(),
+            TransitMode::Metro,
+            &pts,
+            false,
+            false,
+            LockState::ManualLocked,
+            None,
+        )
+        .unwrap();
+        let tpl = precompute_auto_spaced_line(&city, TransitMode::Metro, &pts, None, None).unwrap();
+        net.add_precomputed_line(
+            &city,
+            "M2".into(),
+            &tpl,
+            false,
+            false,
+            LockState::Proposed,
+            None,
+            None,
+        )
+        .unwrap();
+        let flags = |net: &TransitNetwork| {
+            net.stops
+                .iter()
+                .map(|s| s.is_park_and_ride)
+                .collect::<Vec<_>>()
+        };
+        let original = flags(&net);
+        assert_eq!(&original[..3], &[false, false, true]);
+        assert_eq!(original.iter().filter(|&&b| b).count(), 2);
+        net.park_and_ride_enabled = false;
+        net.sync_park_and_ride_stops(pts[0]);
+        assert!(flags(&net).iter().all(|&b| !b));
+        net.park_and_ride_enabled = true;
+        net.sync_park_and_ride_stops(pts[0]);
+        assert_eq!(flags(&net), original);
+    }
+
     trait Helper {
         fn transfers_or_ic_ok(&self, net: &TransitNetwork) -> bool;
     }

@@ -158,6 +158,32 @@ pub struct TransitLine {
 }
 
 impl TransitLine {
+    /// Estimates travel time in seconds along a directed surface edge list (including dwells).
+    fn surface_edges_time_s(&self, world: &CityWorld, edges: &[EdgeId], num_stops: usize) -> f32 {
+        let spec = self.mode.spec();
+        let mut total = 0.0f32;
+        let num_e = world.graph.num_edges();
+        for &e in edges {
+            let ei = e.as_usize();
+            if ei >= num_e {
+                continue;
+            }
+            let road_v = world.graph.edge_max_speed_mps[ei].min(spec.cruise_speed_mps);
+            let green = if self.tsp_enabled {
+                (world.graph.edge_green_ratio[ei] + 0.35).min(1.0)
+            } else {
+                world.graph.edge_green_ratio[ei]
+            };
+            let signal_delay = if green < 0.99 {
+                (1.0 - green) * 14.0
+            } else {
+                0.0
+            };
+            total += world.graph.edge_length_m[ei] / road_v.max(2.0) + signal_delay;
+        }
+        total + (num_stops.saturating_sub(1) as f32) * spec.dwell_time_s
+    }
+
     /// Estimates one-way run time in seconds under free-flow conditions (including dwells).
     pub fn free_flow_one_way_time_s(&self, world: &CityWorld, stops: &[Station]) -> f32 {
         let spec = self.mode.spec();
@@ -174,23 +200,7 @@ impl TransitLine {
             }
             total
         } else if !self.forward_edges.is_empty() {
-            let mut total = 0.0f32;
-            let num_e = world.graph.num_edges();
-            for &e in &self.forward_edges {
-                let ei = e.as_usize();
-                if ei >= num_e {
-                    continue;
-                }
-                let road_v = world.graph.edge_max_speed_mps[ei].min(spec.cruise_speed_mps);
-                let green = if self.tsp_enabled {
-                    (world.graph.edge_green_ratio[ei] + 0.35).min(1.0)
-                } else {
-                    world.graph.edge_green_ratio[ei]
-                };
-                let signal_delay = if green < 0.99 { (1.0 - green) * 14.0 } else { 0.0 };
-                total += world.graph.edge_length_m[ei] / road_v.max(2.0) + signal_delay;
-            }
-            total + (self.forward_stops.len().saturating_sub(1) as f32) * spec.dwell_time_s
+            self.surface_edges_time_s(world, &self.forward_edges, self.forward_stops.len())
         } else {
             // Fallback straight-line kinematic estimate
             let mut total = 0.0f32;
@@ -207,20 +217,32 @@ impl TransitLine {
         }
     }
 
+    /// True directional round-trip free-flow running time (seconds) accounting for actual
+    /// `forward_edges + reverse_edges` rather than blindly doubling the forward direction!
+    pub fn round_trip_free_flow_time_s(&self, world: &CityWorld, stops: &[Station]) -> f32 {
+        let fwd_s = self.free_flow_one_way_time_s(world, stops);
+        if self.is_loop {
+            return fwd_s;
+        }
+        if self.mode != TransitMode::Metro && !self.reverse_edges.is_empty() {
+            let rev_s =
+                self.surface_edges_time_s(world, &self.reverse_edges, self.reverse_stops.len());
+            fwd_s + rev_s
+        } else {
+            2.0 * fwd_s
+        }
+    }
+
     /// One-way physical route length in meters.
     pub fn one_way_length_m(&self, world: &CityWorld, stops: &[Station]) -> f32 {
         if let Some(ref prof) = self.metro_profile {
             return prof.total_length_m;
         }
         if !self.forward_edges.is_empty() {
-            let num_e = world.graph.num_edges();
             return self
                 .forward_edges
                 .iter()
-                .filter_map(|e| {
-                    let ei = e.as_usize();
-                    (ei < num_e).then_some(world.graph.edge_length_m[ei])
-                })
+                .filter_map(|e| world.graph.edge_length_m.get(e.as_usize()))
                 .sum();
         }
         self.forward_stops
@@ -233,19 +255,44 @@ impl TransitLine {
             .sum()
     }
 
-    /// Computes `(peak_active_vehicles, total_fleet_including_spares)` accounting for
-    /// 12% terminal layover recovery and maintenance spare ratio!
-    pub fn fleet_requirement(&self, one_way_time_s: f32) -> (u32, u32) {
-        let spec = self.mode.spec();
-        let cycle_s = if self.is_loop {
-            one_way_time_s * (1.0 + spec.recovery_ratio)
+    /// True directional round-trip operating length in meters (`forward + reverse` for surface modes).
+    pub fn round_trip_length_m(&self, world: &CityWorld, stops: &[Station]) -> f32 {
+        let fwd = self.one_way_length_m(world, stops);
+        if self.is_loop {
+            return fwd;
+        }
+        if self.mode != TransitMode::Metro && !self.reverse_edges.is_empty() {
+            let rev: f32 = self
+                .reverse_edges
+                .iter()
+                .filter_map(|e| world.graph.edge_length_m.get(e.as_usize()))
+                .sum();
+            fwd + rev
         } else {
-            2.0 * one_way_time_s * (1.0 + spec.recovery_ratio)
-        };
+            2.0 * fwd
+        }
+    }
+
+    /// Computes `(peak_active_vehicles, total_fleet_including_spares)` from a round-trip cycle time
+    /// accounting for 12% terminal layover recovery and maintenance spare ratio!
+    pub fn fleet_requirement_from_round_trip(&self, round_trip_time_s: f32) -> (u32, u32) {
+        let spec = self.mode.spec();
+        let cycle_s = round_trip_time_s * (1.0 + spec.recovery_ratio);
         let peak_h = self.service.peak_headway_s.max(spec.min_headway_s) as f32;
         let peak_veh = (cycle_s / peak_h).ceil().max(1.0) as u32;
         let total_fleet = ((peak_veh as f32) * (1.0 + spec.spare_fleet_ratio)).ceil() as u32;
         (peak_veh, total_fleet)
+    }
+
+    /// Computes `(peak_active_vehicles, total_fleet_including_spares)` accounting for
+    /// 12% terminal layover recovery and maintenance spare ratio!
+    pub fn fleet_requirement(&self, one_way_time_s: f32) -> (u32, u32) {
+        let rt = if self.is_loop {
+            one_way_time_s
+        } else {
+            2.0 * one_way_time_s
+        };
+        self.fleet_requirement_from_round_trip(rt)
     }
 }
 
@@ -821,8 +868,24 @@ pub fn precompute_auto_spaced_line(
         let catch = node_catchment
             .and_then(|c| c.get(u).copied())
             .unwrap_or(0.0);
-        let deg = g.outgoing_edge_range(nid).len() as f32;
-        catch + deg * 25.0
+        // Strongly prefer bidirectional intersections so reverse-direction routing avoids one-way detours!
+        let mut car_outs = 0u32;
+        let mut has_bidir = false;
+        for e in g.outgoing_edge_range(nid) {
+            if g.edge_access[e].intersects(snap_mask) {
+                car_outs += 1;
+                let v = g.edge_targets[e];
+                if !has_bidir {
+                    for e2 in g.outgoing_edge_range(v) {
+                        if g.edge_targets[e2] == nid && g.edge_access[e2].intersects(snap_mask) {
+                            has_bidir = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        catch + (car_outs as f32) * 30.0 + if has_bidir { 600.0 } else { 0.0 }
     };
 
     for seg in anchor_positions.windows(2) {
@@ -889,8 +952,15 @@ pub fn precompute_auto_spaced_line(
     if reverse_edges.is_empty() {
         return None;
     }
+    let mut reverse_length_m = 0.0f32;
     for &e in &reverse_edges {
-        max_grade = max_grade.max(g.edge_max_grade_pct[e.as_usize()]);
+        let ei = e.as_usize();
+        reverse_length_m += g.edge_length_m[ei];
+        max_grade = max_grade.max(g.edge_max_grade_pct[ei]);
+    }
+    // Reject extreme one-way loop detours (e.g., 1.8km forward vs 34km reverse on one-way perimeters!)
+    if reverse_length_m > cum_d * 1.45 {
+        return None;
     }
 
     // Check surface chord curvature on the actual forward street polyline (Warning only, matches validator.rs!)
@@ -993,6 +1063,108 @@ impl TransitNetwork {
         Ok(())
     }
 
+    /// Shared Metro vertical-profile solver enforcing >= 8.5m vertical separation against ALL
+    /// existing Metro stations, mid-span 2D crossings, AND close parallel/collinear approaches (<= 18m)!
+    /// Used identically by BOTH manual `add_line_from_waypoints_opts` and cached `add_precomputed_line`.
+    fn solve_metro_profile_against_existing(
+        &self,
+        world: &CityWorld,
+        waypoints: &[MetersXY],
+    ) -> (MetroVerticalProfile, Vec<f32>) {
+        let mut station_depths = vec![0.0f32; waypoints.len()];
+        let mut min_depths = vec![9.0f32; waypoints.len()];
+        for (wi, &wxy) in waypoints.iter().enumerate() {
+            for existing_stop in &self.stops {
+                if existing_stop.mode == TransitMode::Metro
+                    && existing_stop.xy.distance_to(wxy) < 130.0
+                {
+                    min_depths[wi] = min_depths[wi].max(existing_stop.depth_m() + 8.5);
+                }
+            }
+        }
+
+        let mut crossing_ceilings: Vec<(f32, f32)> = Vec::new();
+        let mut cum_d = 0.0f32;
+        for seg in 0..(waypoints.len().saturating_sub(1)) {
+            let a0 = waypoints[seg];
+            let a1 = waypoints[seg + 1];
+            let seg_len = a0.distance_to(a1).max(1.0);
+            let dx = a1.x - a0.x;
+            let dy = a1.y - a0.y;
+            let len2 = (dx * dx + dy * dy).max(1.0);
+            for existing in &self.lines {
+                if existing.mode != TransitMode::Metro {
+                    continue;
+                }
+                let Some(ref ex_prof) = existing.metro_profile else {
+                    continue;
+                };
+                for w in ex_prof.samples.windows(2) {
+                    let b0 = MetersXY::new(w[0].x, w[0].y);
+                    let b1 = MetersXY::new(w[1].x, w[1].y);
+                    if let Some((ta, tb, _)) = segment_intersection_2d(a0, a1, b0, b1) {
+                        let cross_dist = cum_d + ta * seg_len;
+                        let ex_z = w[0].tunnel_z_m + tb * (w[1].tunnel_z_m - w[0].tunnel_z_m);
+                        crossing_ceilings.push((cross_dist, ex_z - 8.5));
+                    } else {
+                        // Guard against tight twin-bore/collinear/parallel approaches (< 18m)
+                        for &(pt, ex_z) in &[(b0, w[0].tunnel_z_m), (b1, w[1].tunnel_z_m)] {
+                            let t_proj =
+                                (((pt.x - a0.x) * dx + (pt.y - a0.y) * dy) / len2).clamp(0.0, 1.0);
+                            let px = a0.x + t_proj * dx;
+                            let py = a0.y + t_proj * dy;
+                            let d2 = (pt.x - px) * (pt.x - px) + (pt.y - py) * (pt.y - py);
+                            if d2 <= 18.0 * 18.0 {
+                                crossing_ceilings.push((cum_d + t_proj * seg_len, ex_z - 8.5));
+                            }
+                        }
+                    }
+                }
+            }
+            cum_d += seg_len;
+        }
+
+        let prof = solve_metro_vertical_profile_with_crossings(
+            world,
+            waypoints,
+            Some(&min_depths),
+            &crossing_ceilings,
+        );
+        for sp in &prof.stations {
+            if sp.station_idx < station_depths.len() {
+                station_depths[sp.station_idx] = sp.depth_m;
+            }
+        }
+        (prof, station_depths)
+    }
+
+    fn park_and_ride_eligible(mode: TransitMode, xy: MetersXY, center: MetersXY) -> bool {
+        matches!(
+            mode,
+            TransitMode::Metro | TransitMode::Tram | TransitMode::Brt
+        ) && xy.distance_to(center) >= 1500.0
+    }
+
+    /// Recompute terminal access when the user changes Park & Ride.
+    pub fn sync_park_and_ride_stops(&mut self, center: MetersXY) {
+        for stop in &mut self.stops {
+            stop.is_park_and_ride = false;
+        }
+        if self.park_and_ride_enabled {
+            for line in &self.lines {
+                for id in [line.forward_stops.first(), line.forward_stops.last()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(stop) = self.stops.get_mut(id.as_usize()) {
+                        stop.is_park_and_ride |=
+                            Self::park_and_ride_eligible(line.mode, stop.xy, center);
+                    }
+                }
+            }
+        }
+    }
+
     /// Adds a transit line from waypoints, optionally deferring `rebuild_transfers` for batch import.
     #[allow(clippy::too_many_arguments)]
     pub fn add_line_from_waypoints_opts(
@@ -1019,79 +1191,12 @@ impl TransitNetwork {
             .unwrap_or(0);
         let line_id = LineId::new(next_raw_id);
 
-        // For Metro, detect near-station interchanges, mid-span tunnel crossings, AND close
-        // parallel/hub approaches against all existing Metro profiles to enforce >= 8.5m vertical separation!
-        let mut metro_profile = None;
-        let mut station_depths = vec![0.0f32; waypoints.len()];
-        if mode == TransitMode::Metro {
-            let mut min_depths = vec![9.0f32; waypoints.len()];
-            for (wi, &wxy) in waypoints.iter().enumerate() {
-                for existing_stop in &self.stops {
-                    if existing_stop.mode == TransitMode::Metro
-                        && existing_stop.xy.distance_to(wxy) < 130.0
-                    {
-                        min_depths[wi] = min_depths[wi].max(existing_stop.depth_m() + 8.5);
-                    }
-                }
-            }
-
-            // Detect mid-span 2D segment crossings AND close parallel approaches with existing Metro tunnels
-            let mut crossing_ceilings: Vec<(f32, f32)> = Vec::new();
-            let mut cum_d = 0.0f32;
-            for seg in 0..(waypoints.len() - 1) {
-                let a0 = waypoints[seg];
-                let a1 = waypoints[seg + 1];
-                let seg_len = a0.distance_to(a1).max(1.0);
-                let dx = a1.x - a0.x;
-                let dy = a1.y - a0.y;
-                let len2 = (dx * dx + dy * dy).max(1.0);
-                for existing in &self.lines {
-                    if existing.mode != TransitMode::Metro {
-                        continue;
-                    }
-                    let Some(ref ex_prof) = existing.metro_profile else {
-                        continue;
-                    };
-                    for w in ex_prof.samples.windows(2) {
-                        let b0 = MetersXY::new(w[0].x, w[0].y);
-                        let b1 = MetersXY::new(w[1].x, w[1].y);
-                        if let Some((ta, tb, _)) = segment_intersection_2d(a0, a1, b0, b1) {
-                            let cross_dist = cum_d + ta * seg_len;
-                            let ex_z = w[0].tunnel_z_m + tb * (w[1].tunnel_z_m - w[0].tunnel_z_m);
-                            // Route new tunnel at least 8.5m below the existing tunnel elevation
-                            crossing_ceilings.push((cross_dist, ex_z - 8.5));
-                        } else {
-                            // Guard against tight twin-bore/collinear approaches (< 18m) including segment endpoints!
-                            for &(pt, ex_z) in &[(b0, w[0].tunnel_z_m), (b1, w[1].tunnel_z_m)] {
-                                let t_proj = (((pt.x - a0.x) * dx + (pt.y - a0.y) * dy) / len2)
-                                    .clamp(0.0, 1.0);
-                                let px = a0.x + t_proj * dx;
-                                let py = a0.y + t_proj * dy;
-                                let d2 = (pt.x - px) * (pt.x - px) + (pt.y - py) * (pt.y - py);
-                                if d2 <= 18.0 * 18.0 {
-                                    crossing_ceilings
-                                        .push((cum_d + t_proj * seg_len, ex_z - 8.5));
-                                }
-                            }
-                        }
-                    }
-                }
-                cum_d += seg_len;
-            }
-
-            let prof = solve_metro_vertical_profile_with_crossings(
-                world,
-                waypoints,
-                Some(&min_depths),
-                &crossing_ceilings,
-            );
-            for sp in &prof.stations {
-                if sp.station_idx < station_depths.len() {
-                    station_depths[sp.station_idx] = sp.depth_m;
-                }
-            }
-            metro_profile = Some(prof);
-        }
+        let (metro_profile, station_depths) = if mode == TransitMode::Metro {
+            let (prof, depths) = self.solve_metro_profile_against_existing(world, waypoints);
+            (Some(prof), depths)
+        } else {
+            (None, vec![0.0f32; waypoints.len()])
+        };
 
         let snap_mask = if mode == TransitMode::Metro {
             AccessMask::WALK | AccessMask::CAR
@@ -1138,7 +1243,9 @@ impl TransitNetwork {
                 snapped_node,
                 mode,
                 vertical_access_s,
-                is_park_and_ride: false,
+                is_park_and_ride: self.park_and_ride_enabled
+                    && (idx == 0 || idx + 1 == waypoints.len())
+                    && Self::park_and_ride_eligible(mode, xy, MetersXY::new(0.0, 0.0)),
             });
             forward_stops.push(stop_id);
         }
@@ -1189,7 +1296,21 @@ impl TransitNetwork {
         color: Option<[u8; 3]>,
         core_hub_xy: Option<MetersXY>,
     ) -> Option<LineId> {
-        if tpl.stop_xy.len() < 2 {
+        let num_nodes = world.graph.num_nodes();
+        let num_edges = world.graph.num_edges();
+        if tpl.stop_xy.len() < 2
+            || tpl.stop_xy.len() != tpl.stop_nodes.len()
+            || tpl
+                .stop_xy
+                .iter()
+                .any(|p| !p.x.is_finite() || !p.y.is_finite())
+            || (num_nodes > 0 && tpl.stop_nodes.iter().any(|n| n.as_usize() >= num_nodes))
+            || tpl
+                .forward_edges
+                .iter()
+                .chain(tpl.reverse_edges.iter())
+                .any(|e| e.as_usize() >= num_edges)
+        {
             return None;
         }
         let mode = tpl.mode;
@@ -1201,59 +1322,15 @@ impl TransitNetwork {
             .unwrap_or(0);
         let line_id = LineId::new(next_raw_id);
 
-        let mut metro_profile = None;
-        let mut station_depths = vec![0.0f32; tpl.stop_xy.len()];
-        if mode == TransitMode::Metro {
-            let mut min_depths = vec![9.0f32; tpl.stop_xy.len()];
-            for (wi, &wxy) in tpl.stop_xy.iter().enumerate() {
-                for existing_stop in &self.stops {
-                    if existing_stop.mode == TransitMode::Metro
-                        && existing_stop.xy.distance_to(wxy) < 130.0
-                    {
-                        min_depths[wi] = min_depths[wi].max(existing_stop.depth_m() + 8.5);
-                    }
-                }
-            }
-            let mut crossing_ceilings: Vec<(f32, f32)> = Vec::new();
-            let mut cum_d = 0.0f32;
-            for seg in 0..(tpl.stop_xy.len() - 1) {
-                let a0 = tpl.stop_xy[seg];
-                let a1 = tpl.stop_xy[seg + 1];
-                let seg_len = a0.distance_to(a1).max(1.0);
-                for existing in &self.lines {
-                    if existing.mode != TransitMode::Metro {
-                        continue;
-                    }
-                    let Some(ref ex_prof) = existing.metro_profile else {
-                        continue;
-                    };
-                    for w in ex_prof.samples.windows(2) {
-                        let b0 = MetersXY::new(w[0].x, w[0].y);
-                        let b1 = MetersXY::new(w[1].x, w[1].y);
-                        if let Some((ta, tb, _)) = segment_intersection_2d(a0, a1, b0, b1) {
-                            let cross_dist = cum_d + ta * seg_len;
-                            let ex_z = w[0].tunnel_z_m + tb * (w[1].tunnel_z_m - w[0].tunnel_z_m);
-                            crossing_ceilings.push((cross_dist, ex_z - 8.5));
-                        }
-                    }
-                }
-                cum_d += seg_len;
-            }
-            let prof = solve_metro_vertical_profile_with_crossings(
-                world,
-                &tpl.stop_xy,
-                Some(&min_depths),
-                &crossing_ceilings,
-            );
-            for sp in &prof.stations {
-                if sp.station_idx < station_depths.len() {
-                    station_depths[sp.station_idx] = sp.depth_m;
-                }
-            }
-            metro_profile = Some(prof);
-        }
+        let (metro_profile, station_depths) = if mode == TransitMode::Metro {
+            let (prof, depths) = self.solve_metro_profile_against_existing(world, &tpl.stop_xy);
+            (Some(prof), depths)
+        } else {
+            (None, vec![0.0f32; tpl.stop_xy.len()])
+        };
 
         let last_idx = tpl.stop_xy.len() - 1;
+        let ref_xy = core_hub_xy.unwrap_or_else(|| MetersXY::new(0.0, 0.0));
         let mut forward_stops = Vec::with_capacity(tpl.stop_xy.len());
         for (idx, &xy) in tpl.stop_xy.iter().enumerate() {
             let stop_id = StopId::new(self.stops.len() as u32);
@@ -1265,10 +1342,7 @@ impl TransitNetwork {
             let is_terminus = idx == 0 || idx == last_idx;
             let is_park_and_ride = self.park_and_ride_enabled
                 && is_terminus
-                && matches!(mode, TransitMode::Metro | TransitMode::Tram | TransitMode::Brt)
-                && core_hub_xy
-                    .map(|c| xy.distance_to(c) >= 1600.0)
-                    .unwrap_or(true);
+                && Self::park_and_ride_eligible(mode, xy, ref_xy);
 
             self.stops.push(Station {
                 id: stop_id,
@@ -1356,7 +1430,11 @@ impl TransitNetwork {
             name,
             mode,
             xy,
-            capacity_vehicles: capacity_vehicles.max(5),
+            capacity_vehicles: if is_existing {
+                capacity_vehicles
+            } else {
+                capacity_vehicles.max(5)
+            },
             land_cost_mult,
             is_existing,
         });

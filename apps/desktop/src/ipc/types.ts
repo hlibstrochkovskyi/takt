@@ -258,6 +258,8 @@ export interface TransitNetworkSnapshotDto {
   stops: TransitStopDto[];
   depots: DepotDto[];
   validation: ValidationReport;
+  bike_access_enabled: boolean;
+  park_and_ride_enabled: boolean;
 }
 
 export interface GtfsImportDto {

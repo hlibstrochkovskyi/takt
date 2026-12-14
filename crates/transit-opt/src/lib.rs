@@ -617,4 +617,169 @@ mod tests {
         );
         assert!(parse_onnx_mlp(&trans_a_bytes, "transa.onnx".into()).is_err());
     }
+
+    #[test]
+    fn regression_opposite_direction_overlap_and_mohring_capacity_guard() {
+        let city = build_grid_city(10, 350.0);
+        let demand = generate_demand(
+            &city,
+            &DemandConfig {
+                population: 12_000,
+                seed: 11,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Two corridors covering the EXACT same street in opposite directions (feeder vs diameter half)
+        let corr_a = CandidateCorridor {
+            id: 0,
+            label: "Eastbound".into(),
+            role: CorridorRole::Trunk,
+            start_xy: MetersXY::new(-1200.0, 0.0),
+            end_xy: MetersXY::new(1200.0, 0.0),
+            length_m: 2400.0,
+            daily_demand_score: 1000.0,
+            approx_max_grade_pct: 1.0,
+            hub_points: Vec::new(),
+        };
+        let corr_b = CandidateCorridor {
+            id: 1,
+            label: "Westbound".into(),
+            role: CorridorRole::Feeder,
+            start_xy: MetersXY::new(1200.0, 0.0),
+            end_xy: MetersXY::new(-1200.0, 0.0),
+            length_m: 2400.0,
+            daily_demand_score: 900.0,
+            approx_max_grade_pct: 1.0,
+            hub_points: Vec::new(),
+        };
+        let cache =
+            CorridorRouteCache::build(&city, &demand, &[corr_a, corr_b], &[TransitMode::Bus], None);
+        let ov = cache.surface_edge_overlap_ratio(0, TransitMode::Bus, 1, TransitMode::Bus);
+        assert!(
+            ov > 0.90,
+            "opposite-direction routes on the same street must report >0.90 undirected overlap, got {ov:.3}"
+        );
+
+        // Mohring capacity guard: a 0.80-loaded Bus at 300s headway with modest daily boardings
+        // must NEVER be relaxed to 450s (which would push peak load to 1.20!).
+        let mut net = TransitNetwork::default();
+        net.add_line_from_waypoints(
+            &city,
+            "B1".into(),
+            TransitMode::Bus,
+            &[MetersXY::new(-1000.0, 0.0), MetersXY::new(1000.0, 0.0)],
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        )
+        .unwrap();
+        let line_id = net.lines[0].id;
+        let mut eval = crate::pareto::EvaluatedCandidate {
+            network: net,
+            fast_metrics: sim_engine::FastEvalMetrics {
+                line_ridership: vec![sim_engine::LineRidershipSummary {
+                    line_id,
+                    name: "B1".into(),
+                    mode: "Bus".into(),
+                    daily_boardings: 1200,
+                    peak_load_factor: 0.80,
+                    denied_boardings: 0,
+                }],
+                ..Default::default()
+            },
+            economics: econ_model::EconomicsSummary::default(),
+            validation: transit_model::ValidationReport::default(),
+            is_feasible: true,
+            within_budget: true,
+            score: 10.0,
+        };
+        let mut specs = vec![crate::solver::UnlockedLineSpec {
+            corridor_idx: 0,
+            mode: TransitMode::Bus,
+            dedicated_lane: false,
+            tsp_enabled: false,
+            peak_headway_s: 300,
+        }];
+        crate::solver::apply_mohring_headways(&city, &mut specs, &[Some(0)], &eval, false);
+        assert!(
+            specs[0].peak_headway_s <= 318,
+            "Mohring headway update must NEVER relax a 0.80-loaded 300s bus into overload (got {}s)",
+            specs[0].peak_headway_s
+        );
+
+        // The unrounded ceiling is 645.6 s. Nearest rounding would exceed it at 660 s.
+        eval.fast_metrics.line_ridership[0].peak_load_factor = 0.395;
+        eval.fast_metrics.line_ridership[0].daily_boardings = 10;
+        specs[0].peak_headway_s = 300;
+        crate::solver::apply_mohring_headways(&city, &mut specs, &[Some(0)], &eval, true);
+        assert!(specs[0].peak_headway_s <= 630);
+    }
+
+    #[test]
+    fn verification_reserves_baseline_budget_boundary_and_all_five_objectives() {
+        let config = EconConfig {
+            budget_mode: BudgetMode::RealisticBudget {
+                max_capex_m: 100.0,
+                max_annual_opex_m: 5.0,
+            },
+            ..Default::default()
+        };
+        let mut pool: Vec<_> = (0..40)
+            .map(|i| {
+                let genome = if i == 0 {
+                    Vec::new()
+                } else {
+                    vec![crate::solver::UnlockedLineSpec {
+                        corridor_idx: i,
+                        mode: TransitMode::Bus,
+                        dedicated_lane: false,
+                        tsp_enabled: false,
+                        peak_headway_s: 300,
+                    }]
+                };
+                (
+                    genome,
+                    crate::pareto::EvaluatedCandidate {
+                        network: TransitNetwork::default(),
+                        fast_metrics: sim_engine::FastEvalMetrics {
+                            avg_travel_time_min: 20.0,
+                            p90_travel_time_min: 40.0,
+                            ..Default::default()
+                        },
+                        economics: econ_model::EconomicsSummary::default(),
+                        validation: transit_model::ValidationReport::default(),
+                        is_feasible: true,
+                        within_budget: true,
+                        score: i as f64,
+                    },
+                )
+            })
+            .collect();
+        pool[1].1.economics.npv_net_cost_m = -1.0;
+        pool[2].1.fast_metrics.avg_travel_time_min = 10.0;
+        pool[3].1.fast_metrics.transit_share_pct = 30.0;
+        pool[4].1.fast_metrics.p90_travel_time_min = 20.0;
+        pool[5].1.economics.annual_co2_saved_tons = 20.0;
+        for i in 6..10 {
+            pool[i].1.within_budget = false;
+            pool[i].1.economics.net_annual_subsidy_m = 5.0 + i as f64 / 100.0;
+        }
+        pool[6].1.economics.capex_total_m = 105.0;
+        let selected = crate::solver::select_verification_indices(&pool, &config);
+        assert_eq!(selected.len(), 24);
+        assert_eq!(
+            selected
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            24
+        );
+        for i in [0, 1, 2, 3, 4, 5, 7, 8, 39] {
+            assert!(selected.contains(&i), "missing candidate {i}");
+        }
+        assert!(!selected.contains(&6) && !selected.contains(&9));
+    }
 }

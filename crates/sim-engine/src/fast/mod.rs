@@ -133,6 +133,8 @@ pub struct FastEvalContext {
     pub baseline_period_tt: Vec<Vec<f32>>,
     pub baseline_car_vkt_km: f64,
     pub baseline_avg_time_min: f32,
+    pub surrogate_baseline_car_vkt_km: f64,
+    pub surrogate_baseline_avg_time_min: f32,
     pub total_trips: f64,
     pub num_zones: usize,
     /// Generalized time penalty (minutes) added to transit trips to reflect fare elasticity.
@@ -307,9 +309,11 @@ impl FastEvalContext {
             })
             .collect();
 
-        // Aggregate trips by `(oz, dz, period, tolled)` classifying cordon exposure from exact road nodes!
+        // Use the same destination node as Meso. Cache its density lookup across trips.
+        let parking_grid = ParkingDensityGrid::build(world);
+        let mut parking_by_node = vec![None; num_nodes];
         let scale = demand.trips.agent_scale.max(1) as f32;
-        let mut od_counts: BTreeMap<(u16, u16, usize, bool), f32> = BTreeMap::new();
+        let mut od_counts: BTreeMap<(u16, u16, usize, bool), (f32, f64)> = BTreeMap::new();
         let mut origin_dests: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
         let mut total_trips = 0.0f64;
         let toll_min_if_crossed = if sim_config.cordon_toll_usd > 0.0
@@ -324,14 +328,20 @@ impl FastEvalContext {
             let oz = demand.trips.origin_zone[ti];
             let dz = demand.trips.dest_zone[ti];
             let p = routing_period(demand.trips.departure_s[ti]);
+            let dest = demand.trips.dest_node[ti].as_usize();
+            let d_xy = world.graph.node_xy[dest];
             let tolled = if toll_min_if_crossed > 0.0 {
                 let o_xy = world.graph.node_xy[demand.trips.origin_node[ti].as_usize()];
-                let d_xy = world.graph.node_xy[demand.trips.dest_node[ti].as_usize()];
                 car_cordon_toll_min(o_xy, d_xy, &sim_config) > 0.0
             } else {
                 false
             };
-            *od_counts.entry((oz, dz, p, tolled)).or_insert(0.0) += scale;
+            let trip_park_s = *parking_by_node[dest].get_or_insert_with(|| {
+                parking_grid.overhead_s(d_xy, sim_config.car_parking_overhead_s)
+            });
+            let entry = od_counts.entry((oz, dz, p, tolled)).or_insert((0.0, 0.0));
+            entry.0 += scale;
+            entry.1 += (trip_park_s as f64) * (scale as f64);
             origin_dests.entry(oz).or_default().push(dz);
             total_trips += scale as f64;
         }
@@ -418,9 +428,8 @@ impl FastEvalContext {
             .collect();
 
         // Build `(oz, period)` buckets using period-specific road times (measured Meso OR BPR baseline!)
-        let parking_grid = ParkingDensityGrid::build(world);
         let mut grouped: BTreeMap<(u16, usize), Vec<OdEntry>> = BTreeMap::new();
-        for ((oz, dz, p, tolled), reps) in od_counts {
+        for ((oz, dz, p, tolled), (reps, park_sum_s)) in od_counts {
             let o_xy = zone_centers[oz as usize];
             let d_xy = zone_centers[dz as usize];
             let straight = o_xy.distance_to(d_xy);
@@ -449,7 +458,11 @@ impl FastEvalContext {
                     None => (None, None, straight * 1.25, Arc::clone(&empty_car_edges)),
                 };
 
-            let parking_overhead_s = parking_grid.overhead_s(d_xy, sim_config.car_parking_overhead_s);
+            let parking_overhead_s = if reps > 0.0 {
+                (park_sum_s / (reps as f64)) as f32
+            } else {
+                parking_grid.overhead_s(d_xy, sim_config.car_parking_overhead_s)
+            };
             grouped.entry((oz, p)).or_default().push(OdEntry {
                 dest_zone: dz,
                 dest_xy: d_xy,
@@ -474,11 +487,12 @@ impl FastEvalContext {
             })
             .collect();
 
-        // Precompute fast 2-period surrogate bucket subset (AM Peak + Midday) for rapid ALNS exploration!
+        // Precompute balanced 3-period surrogate bucket subset (AM Peak + Midday + PM Peak)
+        // so both inbound and return peak directions and crowding surges are represented!
         let mut surrogate_bucket_indices: Vec<usize> = Vec::new();
         let mut surr_trips = 0.0f64;
         for (bi, b) in buckets.iter().enumerate() {
-            if b.period == 1 || b.period == 2 {
+            if matches!(b.period, 1..=3) {
                 surrogate_bucket_indices.push(bi);
                 for e in &b.entries {
                     surr_trips += e.represented_trips as f64;
@@ -486,7 +500,7 @@ impl FastEvalContext {
             }
         }
         let (surrogate_bucket_indices, surrogate_trip_scale) =
-            if !surrogate_bucket_indices.is_empty() && surr_trips >= total_trips * 0.20 {
+            if !surrogate_bucket_indices.is_empty() && surr_trips >= total_trips * 0.25 {
                 (
                     surrogate_bucket_indices,
                     (total_trips / surr_trips.max(1.0)) as f32,
@@ -506,6 +520,8 @@ impl FastEvalContext {
             baseline_period_tt,
             baseline_car_vkt_km: 0.0,
             baseline_avg_time_min: 0.0,
+            surrogate_baseline_car_vkt_km: 0.0,
+            surrogate_baseline_avg_time_min: 0.0,
             total_trips,
             num_zones: zone_centers.len(),
             transit_fare_equiv_min,
@@ -517,6 +533,9 @@ impl FastEvalContext {
         let base = ctx.evaluate(world, &empty);
         ctx.baseline_car_vkt_km = base.car_vkt_km;
         ctx.baseline_avg_time_min = base.avg_travel_time_min;
+        let base_surr = ctx.evaluate_surrogate(world, &empty);
+        ctx.surrogate_baseline_car_vkt_km = base_surr.car_vkt_km;
+        ctx.surrogate_baseline_avg_time_min = base_surr.avg_travel_time_min;
         Some(ctx)
     }
 
@@ -548,10 +567,14 @@ impl FastEvalContext {
         self.evaluate_internal(world, transit, false, false).0
     }
 
-    /// Fast 2-period (AM Peak + Midday) surrogate evaluation for high-throughput batch-parallel ALNS!
-    /// Uses identical generalized cost & crowding physics; final Pareto candidates are ALWAYS re-verified
-    /// with full 6-period `evaluate()`.
-    pub fn evaluate_surrogate(&self, world: &CityWorld, transit: &TransitNetwork) -> FastEvalMetrics {
+    /// Fast 3-period (AM Peak + Midday + PM Peak) surrogate evaluation for high-throughput batch-parallel ALNS!
+    /// Uses identical generalized cost & crowding physics and a matched surrogate baseline VKT;
+    /// final Pareto candidates are ALWAYS re-verified with full 6-period `evaluate()`.
+    pub fn evaluate_surrogate(
+        &self,
+        world: &CityWorld,
+        transit: &TransitNetwork,
+    ) -> FastEvalMetrics {
         self.evaluate_internal(world, transit, true, false).0
     }
 
@@ -946,9 +969,14 @@ impl FastEvalContext {
             }
 
             let car_vkt_km = tot_vkt_m / 1000.0;
+            let base_vkt_km = if surrogate_only {
+                self.surrogate_baseline_car_vkt_km
+            } else {
+                self.baseline_car_vkt_km
+            };
             for p in 0..NUM_ROUTING_PERIODS {
-                if period_tot_flow[p] > 1.0 && self.baseline_car_vkt_km > 1.0 {
-                    let global_r = (car_vkt_km / self.baseline_car_vkt_km) as f32;
+                if period_tot_flow[p] > 1.0 && base_vkt_km > 1.0 {
+                    let global_r = (car_vkt_km / base_vkt_km) as f32;
                     let p_car_frac = (period_car_flow[p] / period_tot_flow[p]) as f32;
                     period_car_relief[p] = (0.5 * global_r + 0.5 * (p_car_frac / 0.70).min(1.1))
                         .clamp(0.45, 1.15);
@@ -1017,6 +1045,10 @@ impl FastEvalContext {
             // Exact conditional Pass-2 RAPTOR skip: if NO segment exceeded 75% load, RAPTOR weights are unchanged!
             if pass == 0 {
                 needs_raptor_pass2 = peak_crowding > 0.75;
+                if needs_raptor_pass2 {
+                    // Release Pass-0 journey cache immediately when Pass 1 will recompute RAPTOR.
+                    cached_pass0_journeys = Vec::new();
+                }
             }
 
             if is_last_pass {
@@ -1053,7 +1085,7 @@ impl FastEvalContext {
 
                 let transit_riders = tot_tr.round() as u32;
                 let served_transit_riders = transit_riders.saturating_sub(total_denied);
-                let vkt_saved = self.baseline_car_vkt_km - car_vkt_km;
+                let vkt_saved = base_vkt_km - car_vkt_km;
 
                 final_metrics = FastEvalMetrics {
                     total_trips: self.total_trips,
@@ -1082,4 +1114,49 @@ impl FastEvalContext {
 
         (final_metrics, unmet_car_by_zone)
     }
+}
+
+#[test]
+fn surrogate_includes_pm_and_averages_parking_at_destination_nodes() {
+    use demand_gen::{generate_demand, DemandConfig};
+    let mut city = core_types::synthetic::build_grid_city(8, 350.0);
+    let mut demand = generate_demand(
+        &city,
+        &DemandConfig {
+            population: 8000,
+            agent_scale: 4,
+            seed: 77,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Two PM destinations in one bucket, only one of them in a dense cell.
+    city.buildings.truncate(1);
+    city.buildings[0].centroid = city.graph.node_xy[0];
+    city.buildings[0].footprint_area_m2 = 100_000.0;
+    city.buildings[0].levels = 10.0;
+    let trips = &mut demand.trips;
+    trips.origin_node = vec![NodeId::new(1); 5];
+    trips.dest_node = vec![NodeId::new(63); 5];
+    trips.dest_node[2] = NodeId::new(0);
+    trips.origin_zone = vec![0; 5];
+    trips.dest_zone = vec![1; 5];
+    trips.agent_id.truncate(5);
+    trips.kind.truncate(5);
+    trips.departure_s = vec![8, 12, 16, 17, 22]
+        .into_iter()
+        .map(|h| h * 3600)
+        .collect();
+    let config = SimConfig::default();
+    let base = config.car_parking_overhead_s;
+    let ctx = FastEvalContext::build(&city, &demand, config, None);
+    let periods: Vec<_> = ctx
+        .surrogate_bucket_indices
+        .iter()
+        .map(|&i| ctx.buckets[i].period)
+        .collect();
+    assert_eq!(periods, [1, 2, 3]);
+    let pm = &ctx.buckets[ctx.surrogate_bucket_indices[2]];
+    assert_eq!(pm.entries.len(), 1);
+    assert!((pm.entries[0].parking_overhead_s - 1.35 * base).abs() < 0.01);
 }

@@ -13,7 +13,7 @@ use demand_gen::{DemandModel, SplitMix64};
 use econ_model::evaluate_economics;
 use rayon::prelude::*;
 use sim_engine::{FastEvalContext, SimConfig};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -104,8 +104,8 @@ fn finalize_depots_and_transfers(
         .collect();
     for line in &net.lines[..base_line_count] {
         if let Some(did) = line.depot_id {
-            let ow = line.free_flow_one_way_time_s(world, &net.stops);
-            let (_, tf) = line.fleet_requirement(ow);
+            let rt = line.round_trip_free_flow_time_s(world, &net.stops);
+            let (_, tf) = line.fleet_requirement_from_round_trip(rt);
             if let Some(r) = rem_cap.get_mut(&did.0) {
                 *r = r.saturating_sub(tf);
             }
@@ -115,8 +115,8 @@ fn finalize_depots_and_transfers(
     let mut overflow_by_mode: [Vec<(usize, u32)>; 4] = Default::default();
     for idx in base_line_count..net.lines.len() {
         let mode = net.lines[idx].mode;
-        let ow = net.lines[idx].free_flow_one_way_time_s(world, &net.stops);
-        let (_, tf) = net.lines[idx].fleet_requirement(ow);
+        let rt = net.lines[idx].round_trip_free_flow_time_s(world, &net.stops);
+        let (_, tf) = net.lines[idx].fleet_requirement_from_round_trip(rt);
 
         let fitting = net
             .depots
@@ -215,7 +215,7 @@ pub(crate) fn materialize_network_cached(
                 tsp,
                 LockState::Proposed,
                 None,
-                route_cache.primary_hub_xy,
+                None, // Use the same city origin as manual lines and access toggles.
             )
             .is_some()
         {
@@ -371,7 +371,11 @@ fn eval_network_mode(
         &economics,
         &validation,
         config.weights,
-        fast_ctx.baseline_avg_time_min,
+        if surrogate_only {
+            fast_ctx.surrogate_baseline_avg_time_min
+        } else {
+            fast_ctx.baseline_avg_time_min
+        },
     ) - overlap_penalty;
     EvaluatedCandidate {
         network: net,
@@ -406,9 +410,19 @@ fn compute_genome_overlap_penalty(
     pen
 }
 
-/// Analytically tunes headways across ALL unlocked lines simultaneously using Mohring's
-/// Square-Root Law (`f_i ∝ sqrt(boardings_i / cost_per_dep_i)`) while preventing crowding (`load <= 0.88`)!
-fn apply_mohring_headways(
+/// Bound the projected load at unchanged demand, subject to the mode's minimum headway.
+fn capacity_headway_s(current: u32, minimum: u32, load: f32) -> u32 {
+    let bound = if load > 0.0 {
+        (current as f32 * (0.85 / load)).floor() as u32
+    } else {
+        900
+    };
+    (bound.min(900) / 30 * 30).max(minimum)
+}
+
+/// Tune unlocked lines using Mohring's square-root rule and round to 30-second intervals.
+pub(crate) fn apply_mohring_headways(
+    world: &CityWorld,
     specs: &mut [UnlockedLineSpec],
     spec_lines: &[Option<usize>],
     eval: &EvaluatedCandidate,
@@ -425,26 +439,41 @@ fn apply_mohring_headways(
         let min_hw = sp.mode.spec().min_headway_s;
         let cur_hw = sp.peak_headway_s.max(min_hw);
 
-        // Capacity target: if overloaded (>0.88), tighten headway proportionally; if sparse, relax!
-        let desired_hw = if lr.peak_load_factor > 0.88 {
-            ((cur_hw as f32) * (0.82 / lr.peak_load_factor)).round() as u32
-        } else if lr.daily_boardings < 350 {
+        let max_cap_hw = capacity_headway_s(cur_hw, min_hw, lr.peak_load_factor);
+        let rt_min = eval
+            .network
+            .lines
+            .get(li)
+            .map(|l| {
+                (l.round_trip_free_flow_time_s(world, &eval.network.stops) / 60.0)
+                    .clamp(10.0, 180.0)
+            })
+            .unwrap_or(45.0);
+
+        let raw_hw = if lr.peak_load_factor > 0.88 {
+            ((cur_hw as f32) * (0.82 / lr.peak_load_factor)).floor() as u32
+        } else if lr.daily_boardings < 350 && lr.peak_load_factor < 0.35 {
             900
         } else {
-            // Mohring square-root scaling anchored around 600s at ~2,500 daily boardings
+            // Mohring square-root scaling incorporating actual line round-trip cycle time
+            // (`cost_per_departure ∝ round_trip_time * mode_cost_factor`)!
             let mode_cost_factor: f32 = match sp.mode {
                 TransitMode::Bus => 0.85,
                 TransitMode::Brt => 1.0,
                 TransitMode::Tram => 1.15,
                 TransitMode::Metro => 1.35,
             };
+            let cycle_factor = (rt_min / 45.0).sqrt().clamp(0.60, 1.85);
             let budget_mult = if over_budget { 1.25 } else { 1.0 };
-            let raw = 540.0 * mode_cost_factor * budget_mult / ((lr.daily_boardings as f32) / 2500.0).sqrt().clamp(0.45, 3.0);
+            let raw = 540.0 * mode_cost_factor * cycle_factor * budget_mult
+                / ((lr.daily_boardings as f32) / 2500.0)
+                    .sqrt()
+                    .clamp(0.45, 3.0);
             raw.round() as u32
         };
 
-        // Quantize cleanly to 30-second Swiss Takt increments (e.g. 180s, 240s, 300s, 360s, 420s, 480s, 600s, 720s, 900s)
-        let quantized = (((desired_hw + 15) / 30) * 30).clamp(min_hw, 900);
+        // Round the target to the nearest 30 s, but always round the capacity limit down.
+        let quantized = (((raw_hw + 15) / 30) * 30).min(max_cap_hw).max(min_hw);
         if quantized != cur_hw {
             sp.peak_headway_s = quantized;
             changed = true;
@@ -526,7 +555,7 @@ pub fn optimize_transit_network(
 /// 2. Pre-routes & validates ALL `(corridor, mode)` geometries ONCE in parallel (zero A* in ALNS!)
 /// 3. Synthesizes rich European Tram/Bus/BRT/Metro pulse-hub seed portfolios (+ optional ONNX RL seeds)
 /// 4. Runs Batch-Parallel Rayon ALNS with Demand-Guided Add, Mohring Headways, Capacity-Driven Modes,
-///    and Edge-Overlap Control on a fast 2-period surrogate
+///    and Edge-Overlap Control on a fast 3-period surrogate
 /// 5. Re-verifies Top-24 diverse elite networks on the exact full-day 6-period `FastEval` before
 ///    NSGA-II 5-objective Pareto extraction!
 #[allow(clippy::too_many_arguments)]
@@ -943,6 +972,7 @@ pub fn optimize_transit_network_with_policy(
     }
 
     // Stage A+: Hybrid RL Policy Rollouts (trunk-only 0..6 view stays 100% invariant!)
+    let rl_seed_start_idx = seed_genomes.len();
     if let Some(pol) = policy {
         if max_new > 0 && !trunk_corridors.is_empty() {
             if is_cancelled() {
@@ -973,10 +1003,11 @@ pub fn optimize_transit_network_with_policy(
         }
     }
 
+    // Preserve line ordering in GenomeKey because Metro vertical grade separation and greedy depot
+    // bin-packing depend on line materialization order!
     type GenomeKey = Vec<(usize, u8, bool, bool, u32)>;
     let genome_key = |g: &[UnlockedLineSpec]| -> GenomeKey {
-        let mut k: GenomeKey = g
-            .iter()
+        g.iter()
             .map(|l| {
                 (
                     l.corridor_idx,
@@ -986,9 +1017,7 @@ pub fn optimize_transit_network_with_policy(
                     l.peak_headway_s,
                 )
             })
-            .collect();
-        k.sort_unstable();
-        k
+            .collect()
     };
 
     #[derive(Clone)]
@@ -1000,9 +1029,8 @@ pub fn optimize_transit_network_with_policy(
 
     // Pool of exact-verified candidates AND surrogate-evaluated archive candidates
     let mut exact_archive: Vec<EvaluatedCandidate> = Vec::new();
-    let mut surrogate_pool: Vec<(GenomeKey, Vec<UnlockedLineSpec>, EvaluatedCandidate)> = Vec::new();
-    let mut seen_keys: BTreeMap<GenomeKey, (Vec<Option<usize>>, EvaluatedCandidate)> =
-        BTreeMap::new();
+    let mut surrogate_pool: Vec<(Vec<UnlockedLineSpec>, EvaluatedCandidate)> = Vec::new();
+    let mut seen_keys: BTreeSet<GenomeKey> = BTreeSet::new();
 
     if base_network
         .lines
@@ -1054,16 +1082,19 @@ pub fn optimize_transit_network_with_policy(
         return Err(OptError::Cancelled);
     }
 
+    let mut dropped_rl_seeds = 0usize;
     for (idx, item) in seed_results.into_iter().enumerate() {
         let Some((genome, spec_lines, ev)) = item else {
+            if idx >= rl_seed_start_idx {
+                dropped_rl_seeds += 1;
+            }
             continue;
         };
         let key = genome_key(&genome);
-        if seen_keys.contains_key(&key) {
+        if !seen_keys.insert(key) {
             continue;
         }
         evaluated_count += 1;
-        seen_keys.insert(key.clone(), (spec_lines.clone(), ev.clone()));
         let is_best = best_state
             .as_ref()
             .map(|b| ev.score > b.eval.score)
@@ -1077,7 +1108,7 @@ pub fn optimize_transit_network_with_policy(
             best_state = Some(st.clone());
             cur_state = Some(st);
         }
-        surrogate_pool.push((key, genome, ev));
+        surrogate_pool.push((genome, ev));
         let best_sc = best_state.as_ref().map(|b| b.eval.score).unwrap_or(0.0);
         emit(
             0,
@@ -1087,6 +1118,20 @@ pub fn optimize_transit_network_with_policy(
             best_sc,
             format!("Synthesized seed portfolio {idx}..."),
             best_state.as_ref().map(|b| &b.eval.network),
+        );
+    }
+    if dropped_rl_seeds > 0 {
+        let best_sc = best_state.as_ref().map(|b| b.eval.score).unwrap_or(0.0);
+        emit(
+            0,
+            config.max_iterations,
+            evaluated_count,
+            surrogate_pool.len().min(config.pareto_count),
+            best_sc,
+            format!(
+                "Note: {dropped_rl_seeds} neural policy seed(s) skipped (outside corridor route cache)."
+            ),
+            None,
         );
     }
 
@@ -1117,16 +1162,16 @@ pub fn optimize_transit_network_with_policy(
             return Err(OptError::Cancelled);
         }
 
+        // Synchronized SA restart onto best incumbent FIRST so unmet-demand refresh reflects the active state!
+        if iter % 12 == 0 {
+            if let Some(ref best) = best_state {
+                cur_state = Some(best.clone());
+            }
+        }
         // Refresh unmet-demand map every 6 iterations on the incumbent so Demand-Guided Add stays razor-sharp!
         if iter % 6 == 0 {
             if let Some(ref cur) = cur_state {
                 unmet_zones = fast_ctx.evaluate_with_unmet(world, &cur.eval.network).1;
-            }
-        }
-        // Synchronized SA restart onto best incumbent
-        if iter % 12 == 0 {
-            if let Some(ref best) = best_state {
-                cur_state = Some(best.clone());
             }
         }
         let Some(cur) = cur_state.as_ref() else {
@@ -1317,15 +1362,26 @@ pub fn optimize_transit_network_with_policy(
                 }
                 // 4: Mohring Square-Root Analytical Headway Re-Optimization across ALL lines!
                 4 if !cand.is_empty() => {
-                    if apply_mohring_headways(&mut cand, cur_spec_lines, cur_eval, !cur_eval.within_budget) {
+                    if apply_mohring_headways(
+                        world,
+                        &mut cand,
+                        cur_spec_lines,
+                        cur_eval,
+                        !cur_eval.within_budget,
+                    ) {
                         executed_op = Some(4);
                     } else {
                         // Fine-tune one random line ±60s if already at Mohring optimum
                         let idx = rng_index(&mut rng, cand.len());
                         let min_hw = cand[idx].mode.spec().min_headway_s;
                         let step = if rng.next_f32() < 0.5 { -60i32 } else { 60i32 };
-                        let next_hw = (cand[idx].peak_headway_s as i32 + step)
-                            .clamp(min_hw as i32, 900) as u32;
+                        let current = cand[idx].peak_headway_s;
+                        let ceiling = cur_spec_lines[idx]
+                            .and_then(|li| cur_eval.fast_metrics.line_ridership.get(li))
+                            .map(|lr| capacity_headway_s(current, min_hw, lr.peak_load_factor))
+                            .unwrap_or(900);
+                        let next_hw =
+                            (current as i32 + step).clamp(min_hw as i32, ceiling as i32) as u32;
                         if next_hw != cand[idx].peak_headway_s {
                             cand[idx].peak_headway_s = next_hw;
                             executed_op = Some(4);
@@ -1433,7 +1489,7 @@ pub fn optimize_transit_network_with_policy(
                 continue;
             };
             let key = genome_key(&cand);
-            if seen_keys.contains_key(&key) || batch_keys.contains(&key) {
+            if seen_keys.contains(&key) || batch_keys.contains(&key) {
                 continue;
             }
             batch_keys.push(key);
@@ -1444,7 +1500,7 @@ pub fn optimize_transit_network_with_policy(
             continue;
         }
 
-        // Evaluate the entire mutation batch IN PARALLEL across CPU cores using cached templates + 2-period surrogate!
+        // Evaluate the entire mutation batch IN PARALLEL across CPU cores using cached templates + 3-period surrogate!
         let batch_results: Vec<
             Option<(usize, Vec<UnlockedLineSpec>, Vec<Option<usize>>, EvaluatedCandidate)>,
         > = batch_proposals
@@ -1471,54 +1527,69 @@ pub fn optimize_transit_network_with_policy(
 
         let temp = (14.0 * (1.0 - (iter as f64 / (total_iters as f64 + 1.0)))).max(0.5);
         let mut any_improved_best = false;
+        // Evaluate every proposal in the batch against the FROZEN parent `batch_parent_score`,
+        // then advance `cur_state` to the single highest-scoring accepted proposal from this batch!
+        let batch_parent_score = cur_state
+            .as_ref()
+            .map(|c| c.eval.score)
+            .unwrap_or(f64::NEG_INFINITY);
+        let mut best_accepted: Option<SearchState> = None;
 
         for item in batch_results {
             let Some((actual_op, cand, spec_lines, ev)) = item else {
                 continue;
             };
             let key = genome_key(&cand);
+            if !seen_keys.insert(key) {
+                continue;
+            }
             evaluated_count += 1;
-            seen_keys.insert(key.clone(), (spec_lines.clone(), ev.clone()));
 
-            let cur_score = cur_state
-                .as_ref()
-                .map(|c| c.eval.score)
-                .unwrap_or(f64::NEG_INFINITY);
             let best_score = best_state
                 .as_ref()
                 .map(|b| b.eval.score)
                 .unwrap_or(f64::NEG_INFINITY);
 
-            let accept = ev.score >= cur_score
-                || ((ev.score - cur_score) / temp).exp() > (rng.next_f32() as f64);
+            let accept = ev.score >= batch_parent_score
+                || ((ev.score - batch_parent_score) / temp).exp() > (rng.next_f32() as f64);
 
             if ev.score > best_score {
-                best_state = Some(SearchState {
+                let st = SearchState {
                     genome: cand.clone(),
                     spec_lines: spec_lines.clone(),
                     eval: ev.clone(),
-                });
-                cur_state = best_state.clone();
+                };
+                best_state = Some(st.clone());
+                best_accepted = Some(st);
                 op_weights[actual_op] = (op_weights[actual_op] + 0.65).min(6.0);
                 any_improved_best = true;
             } else if accept {
-                cur_state = Some(SearchState {
-                    genome: cand.clone(),
-                    spec_lines,
-                    eval: ev.clone(),
-                });
+                let take = best_accepted
+                    .as_ref()
+                    .map(|ba| ev.score > ba.eval.score)
+                    .unwrap_or(true);
+                if take {
+                    best_accepted = Some(SearchState {
+                        genome: cand.clone(),
+                        spec_lines,
+                        eval: ev.clone(),
+                    });
+                }
                 op_weights[actual_op] = (op_weights[actual_op] + 0.14).min(6.0);
             } else {
                 op_weights[actual_op] = (op_weights[actual_op] * 0.96).max(0.25);
             }
-            surrogate_pool.push((key, cand, ev));
+            surrogate_pool.push((cand, ev));
+        }
+        if let Some(next_st) = best_accepted {
+            cur_state = Some(next_st);
         }
 
         if any_improved_best || iter % 3 == 0 || iter == total_iters {
             let bs = best_state.as_ref().map(|b| b.eval.score).unwrap_or(0.0);
             let feas_so_far = surrogate_pool
                 .iter()
-                .filter(|(_, _, c)| c.is_feasible && c.within_budget)
+                .filter(|(_, c)| c.is_feasible && c.within_budget)
                 .count();
             emit(
                 iter,
@@ -1527,7 +1598,7 @@ pub fn optimize_transit_network_with_policy(
                 feas_so_far.min(config.pareto_count),
                 bs,
                 format!(
-                    "ALNS {iter}/{total_iters} · {evaluated_count} tested ({feas_so_far} feasible) · best {bs:.1}"
+                    "ALNS {iter}/{total_iters} · {evaluated_count} tested ({feas_so_far} provisionally feasible) · best {bs:.1}"
                 ),
                 best_state.as_ref().map(|b| &b.eval.network),
             );
@@ -1552,72 +1623,14 @@ pub fn optimize_transit_network_with_policy(
         best_state.as_ref().map(|b| &b.eval.network),
     );
 
-    let mut elite_indices: Vec<usize> = Vec::new();
-    let feas_indices: Vec<usize> = surrogate_pool
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, _, c))| c.is_feasible && c.within_budget)
-        .map(|(i, _)| i)
-        .collect();
-    let source_indices: Vec<usize> = if feas_indices.is_empty() {
-        (0..surrogate_pool.len()).collect()
-    } else {
-        feas_indices
-    };
-
-    let push_top = |out: &mut Vec<usize>, mut sorted: Vec<usize>, k: usize| {
-        for idx in sorted.drain(..).take(k) {
-            if !out.contains(&idx) && out.len() < 24 {
-                out.push(idx);
-            }
-        }
-    };
-
-    // 1. Top 8 by composite weighted score
-    let mut by_score = source_indices.clone();
-    by_score.sort_by(|&a, &b| surrogate_pool[b].2.score.total_cmp(&surrogate_pool[a].2.score));
-    push_top(&mut elite_indices, by_score, 8);
-
-    // 2. Top 6 by highest Transit Share (captures full-coverage high-ridership networks!)
-    let mut by_pt = source_indices.clone();
-    by_pt.sort_by(|&a, &b| {
-        surrogate_pool[b]
-            .2
-            .fast_metrics
-            .transit_share_pct
-            .total_cmp(&surrogate_pool[a].2.fast_metrics.transit_share_pct)
-    });
-    push_top(&mut elite_indices, by_pt, 6);
-
-    // 3. Top 5 by lowest Net NPV cost (low-CAPEX / high-ROI front anchor!)
-    let mut by_npv = source_indices.clone();
-    by_npv.sort_by(|&a, &b| {
-        surrogate_pool[a]
-            .2
-            .economics
-            .npv_net_cost_m
-            .total_cmp(&surrogate_pool[b].2.economics.npv_net_cost_m)
-    });
-    push_top(&mut elite_indices, by_npv, 5);
-
-    // 4. Top 5 by lowest Average Travel Time & highest CO2 saved
-    let mut by_time = source_indices.clone();
-    by_time.sort_by(|&a, &b| {
-        surrogate_pool[a]
-            .2
-            .fast_metrics
-            .avg_travel_time_min
-            .total_cmp(&surrogate_pool[b].2.fast_metrics.avg_travel_time_min)
-    });
-    push_top(&mut elite_indices, by_time, 5);
-
+    let elite_indices = select_verification_indices(&surrogate_pool, &config.econ);
     let verified_elites: Vec<EvaluatedCandidate> = elite_indices
         .into_par_iter()
         .filter_map(|idx| {
             if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
                 return None;
             }
-            let (_, ref genome, ref surr_ev) = surrogate_pool[idx];
+            let (ref genome, ref surr_ev) = surrogate_pool[idx];
             let ov_pen = compute_genome_overlap_penalty(genome, &route_cache);
             Some(eval_network_mode(
                 world,
@@ -1636,19 +1649,11 @@ pub fn optimize_transit_network_with_policy(
 
     exact_archive.extend(verified_elites);
 
-    let exact_feasible = exact_archive
+    // Report ONLY honestly exact-verified feasible candidates (never mixing surrogate counts!).
+    let feasible_candidates = exact_archive
         .iter()
         .filter(|c| c.is_feasible && c.within_budget)
         .count() as u32;
-    let surrogate_feasible = surrogate_pool
-        .iter()
-        .filter(|(_, _, c)| c.is_feasible && c.within_budget)
-        .count() as u32;
-    let feasible_candidates = if exact_feasible == 0 {
-        0
-    } else {
-        surrogate_feasible.max(exact_feasible)
-    };
 
     if feasible_candidates == 0 {
         let min_capex = exact_archive
@@ -1703,4 +1708,76 @@ pub fn optimize_transit_network_with_policy(
         baseline_car_vkt_km: fast_ctx.baseline_car_vkt_km,
         alternatives,
     })
+}
+
+/// Keep the baseline, candidates close to the operating budget, and a diverse
+/// set of finalists for full-day verification. Each genome occurs only once.
+pub(crate) fn select_verification_indices(
+    pool: &[(Vec<UnlockedLineSpec>, EvaluatedCandidate)],
+    econ: &econ_model::EconConfig,
+) -> Vec<usize> {
+    const LIMIT: usize = 24;
+    let mut selected = Vec::with_capacity(LIMIT);
+    if let Some(i) = pool.iter().position(|(genome, _)| genome.is_empty()) {
+        selected.push(i);
+    }
+
+    let mut eligible = Vec::new();
+    let mut borderline = Vec::new();
+    for (i, (_, candidate)) in pool.iter().enumerate() {
+        if !candidate.is_feasible {
+            continue;
+        }
+        if candidate.within_budget {
+            eligible.push(i);
+        } else if let econ_model::BudgetMode::RealisticBudget {
+            max_capex_m,
+            max_annual_opex_m,
+        } = econ.budget_mode
+        {
+            // Only fare revenue can move a fixed network across a budget limit.
+            if econ.include_farebox_revenue
+                && econ.fare_per_boarding_usd > 0.0
+                && max_annual_opex_m.is_finite()
+                && candidate.economics.capex_total_m <= max_capex_m.max(0.0) + 1e-6
+            {
+                borderline.push(i);
+            }
+        }
+    }
+    let take_unique = |out: &mut Vec<usize>, order: &[usize], count: usize| {
+        let target = (out.len() + count).min(LIMIT);
+        for &idx in order {
+            if out.len() == target {
+                break;
+            }
+            if !out.contains(&idx) {
+                out.push(idx);
+            }
+        }
+    };
+    borderline.sort_by(|&a, &b| {
+        pool[a]
+            .1
+            .economics
+            .net_annual_subsidy_m
+            .total_cmp(&pool[b].1.economics.net_annual_subsidy_m)
+    });
+    take_unique(&mut selected, &borderline, 2);
+
+    let mut ranking = eligible.clone();
+    ranking.sort_by(|&a, &b| pool[b].1.score.total_cmp(&pool[a].1.score));
+    let score_quota = 7 - selected.len();
+    take_unique(&mut selected, &ranking, score_quota);
+    // NPV, mean travel time, transit share, P90, CO2 savings.
+    for (objective, quota) in [4, 3, 4, 3, 3].into_iter().enumerate() {
+        ranking.clone_from(&eligible);
+        ranking.sort_by(|&a, &b| {
+            pool[a].1.pareto_objectives()[objective]
+                .total_cmp(&pool[b].1.pareto_objectives()[objective])
+        });
+        take_unique(&mut selected, &ranking, quota);
+    }
+    take_unique(&mut selected, &borderline, LIMIT);
+    selected
 }

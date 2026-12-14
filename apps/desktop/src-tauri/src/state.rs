@@ -98,7 +98,11 @@ impl AppState {
             .build_global();
 
         let store = CityStore::open_default().map_err(|e| e.to_string())?;
-        Ok(Self {
+        Ok(Self::with_store(store))
+    }
+
+    fn with_store(store: CityStore) -> Self {
+        Self {
             store,
             active_world: RwLock::new(None),
             active_sim_snapshot: RwLock::new(None),
@@ -116,7 +120,7 @@ impl AppState {
             demand_revision: Arc::new(AtomicU64::new(0)),
             active_sim_run_id: Arc::new(AtomicU64::new(0)),
             active_opt_run_id: Arc::new(AtomicU64::new(0)),
-        })
+        }
     }
 
     pub fn current_demand_revision(&self) -> u64 {
@@ -173,6 +177,23 @@ impl AppState {
 
     pub fn bump_network_revision(&self) -> u64 {
         self.network_revision.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Publish an asynchronously prepared edit only if its source network is still active.
+    pub fn replace_transit_if_current(
+        &self,
+        expected: (u64, u64),
+        network: TransitNetwork,
+    ) -> Result<u64, String> {
+        let mut guard = self
+            .active_transit
+            .write()
+            .map_err(|_| "transit lock poisoned")?;
+        if self.current_revisions() != expected {
+            return Err("The city or transit network changed. No changes were applied.".into());
+        }
+        *guard = network;
+        Ok(self.bump_network_revision())
     }
 
     pub fn next_sim_run_id(&self) -> u64 {
@@ -232,15 +253,18 @@ impl AppState {
         // Cancel any in-flight sim/opt and bump revisions so stale runs cannot publish into the new city!
         self.cancel_sim();
         self.cancel_opt();
-        self.city_revision.fetch_add(1, Ordering::SeqCst);
-        self.network_revision.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.active_world.write() {
+            if let Ok(mut transit) = self.active_transit.write() {
+                self.city_revision.fetch_add(1, Ordering::SeqCst);
+                self.bump_network_revision();
+                *guard = Some(world);
+                *transit = TransitNetwork::default();
+            }
+        }
         self.demand_revision.fetch_add(1, Ordering::SeqCst);
         self.active_sim_run_id.fetch_add(1, Ordering::SeqCst);
         self.active_opt_run_id.fetch_add(1, Ordering::SeqCst);
 
-        if let Ok(mut guard) = self.active_world.write() {
-            *guard = Some(world);
-        }
         // Clear stale demand/sim/router/transit/optimizer/baseline snapshots when switching cities
         if let Ok(mut g) = self.active_sim_snapshot.write() {
             *g = None;
@@ -250,9 +274,6 @@ impl AppState {
         }
         if let Ok(mut g) = self.demand_brushes.write() {
             g.clear();
-        }
-        if let Ok(mut g) = self.active_transit.write() {
-            *g = TransitNetwork::default();
         }
         if let Ok(mut g) = self.active_pareto.write() {
             *g = ParetoArchive::default();
@@ -324,4 +345,28 @@ impl AppState {
             }
         }
     }
+}
+
+#[test]
+fn stale_import_cannot_replace_a_newer_edit_or_city() {
+    let dir = std::env::temp_dir().join(format!("takt-state-{}", uuid::Uuid::new_v4()));
+    let state = AppState::with_store(CityStore::open(&dir).unwrap());
+    let initial = state.current_revisions();
+    let edited = TransitNetwork {
+        bike_access_enabled: true,
+        ..Default::default()
+    };
+    state.replace_transit_if_current(initial, edited).unwrap();
+    let after_edit = state.current_revisions();
+    assert!(state
+        .replace_transit_if_current(initial, TransitNetwork::default())
+        .is_err());
+    assert!(state.current_transit().bike_access_enabled);
+    assert_eq!(state.current_revisions(), after_edit);
+    state.set_world(Arc::new(core_types::synthetic::build_river_city()));
+    assert!(state
+        .replace_transit_if_current(after_edit, TransitNetwork::default())
+        .is_err());
+    drop(state);
+    std::fs::remove_dir_all(dir).unwrap();
 }
