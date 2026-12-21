@@ -820,6 +820,8 @@ mod tests {
         let cache = crate::corridors::CorridorRouteCache {
             primary_hub_xy: Some(MetersXY::new(0.0, 0.0)),
             city_span_m: 5000.0,
+            scc_mask: Vec::new(),
+            node_catchment: Vec::new(),
             templates: vec![
                 [None, None, None, Some(ns)],
                 [None, None, None, Some(ew)],
@@ -857,6 +859,8 @@ mod tests {
         let sym_cache = crate::corridors::CorridorRouteCache {
             primary_hub_xy: Some(MetersXY::new(0.0, 0.0)),
             city_span_m: 4000.0,
+            scc_mask: Vec::new(),
+            node_catchment: Vec::new(),
             templates: vec![
                 [None, None, None, Some(a_sym)],
                 [None, None, None, Some(b_sym)],
@@ -1001,6 +1005,89 @@ mod tests {
         assert!(
             cyc_ded > cyc_plain,
             "dedicated BRT sharing a 2-lane street must increase mixed-traffic bus planning cycle: {cyc_plain:.1}s vs {cyc_ded:.1}s"
+        );
+    }
+
+    #[test]
+    fn tndp_column_generation_and_tail_trimming_synthesize_valid_corridors() {
+        let city = build_grid_city(10, 450.0);
+        let demand = generate_demand(
+            &city,
+            &DemandConfig {
+                population: 8_000,
+                agent_scale: 4,
+                seed: 2026,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let allowed = vec![TransitMode::Bus, TransitMode::Tram];
+        let (mut corridors, hubs) =
+            crate::corridors::discover_candidate_corridors_with_flows(&city, &demand, None, 12);
+        let orig_len = corridors.len();
+        let mut cache = crate::corridors::CorridorRouteCache::build(
+            &city,
+            &demand,
+            &corridors,
+            &allowed,
+            hubs.first().copied(),
+        );
+
+        // 1) Column-generation synthesis from unmet OD pairs preserves existing IDs and routes cleanly
+        let fast_ctx = sim_engine::FastEvalContext::build(&city, &demand, SimConfig::default(), None);
+        let (base_m, _) = fast_ctx.evaluate_with_unmet(&city, &TransitNetwork::default());
+        assert!(!base_m.top_unmet_od.is_empty());
+        let dyn_corrs = crate::corridors::synthesize_dynamic_corridors_from_unmet_od(
+            &corridors,
+            &demand,
+            &hubs,
+            &base_m.top_unmet_od,
+            cache.city_span_m,
+            6,
+        );
+        if !dyn_corrs.is_empty() {
+            let new_ids = cache.append_dynamic_corridors(&city, &demand, &dyn_corrs, &allowed);
+            assert_eq!(new_ids[0], orig_len);
+            corridors.extend(dyn_corrs);
+            assert_eq!(cache.templates.len(), corridors.len());
+        }
+
+        // 2) Empty-tail trimming shortens a corridor whose outer segments carry < 8% of peak load
+        let base_cid = (0..corridors.len())
+            .find(|&cid| {
+                cache
+                    .get(cid, TransitMode::Bus)
+                    .map(|t| t.stop_xy.len() >= 8 && t.length_m >= 2600.0)
+                    .unwrap_or(false)
+            })
+            .expect("need >= 8-stop Bus corridor on 10x10 grid");
+        let base_tpl = cache.get(base_cid, TransitMode::Bus).unwrap().clone();
+        let n_segs = base_tpl.stop_xy.len() - 1;
+        let mut fake_loads = vec![100.0f32; n_segs];
+        fake_loads[0] = 2.0; // dead leading tail (< 8%)
+        fake_loads[n_segs - 1] = 1.0; // dead trailing tail (< 8%)
+        if n_segs >= 8 {
+            fake_loads[n_segs - 2] = 3.0;
+        }
+        let trimmed_cid = cache.trim_corridor_from_segment_loads(
+            &city,
+            &demand,
+            &mut corridors,
+            base_cid,
+            TransitMode::Bus,
+            &fake_loads,
+            &allowed,
+        );
+        assert!(
+            trimmed_cid.is_some(),
+            "expected dead outer tails (<8%) to synthesize a shorter valid trimmed corridor"
+        );
+        let t_tpl = cache.get(trimmed_cid.unwrap(), TransitMode::Bus).unwrap();
+        assert!(
+            t_tpl.length_m < base_tpl.length_m * 0.90,
+            "trimmed corridor ({:.0}m) must be significantly shorter than base ({:.0}m)",
+            t_tpl.length_m,
+            base_tpl.length_m
         );
     }
 }

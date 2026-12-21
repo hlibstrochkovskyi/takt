@@ -1,4 +1,5 @@
 pub mod binary_export;
+pub mod calibration;
 pub mod common;
 pub mod error;
 pub mod fast;
@@ -16,6 +17,12 @@ pub use common::{
     mnl_walk_probability, routing_period, transit_generalized_cost_min, walk_generalized_cost_min,
     LineRidershipSummary, SimConfig, SimMetrics, TravelMode, BIN_SECONDS, NUM_ROUTING_PERIODS,
     NUM_TIME_BINS, SECONDS_PER_DAY,
+};
+pub use calibration::{
+    calibrate_sim_parameters, evaluate_ridership_calibration, evaluate_traffic_calibration,
+    geh_statistic, parse_traffic_counts_csv, period_duration_hours, period_trips_to_vph,
+    snap_lonlat_to_car_edge, CalibrationItemResult, CalibrationReport, ParameterCalibrationResult,
+    RidershipObs, TrafficCountObs, PERIOD_DURATION_HOURS,
 };
 pub use error::SimError;
 pub use fast::{FastEvalContext, FastEvalMetrics};
@@ -1019,6 +1026,311 @@ mod tests {
         assert!(
             min_ratio >= 1.10 && min_ratio <= 1.13 && max_ratio >= min_ratio,
             "expected monotone static BPR blend from ~1.114x free-flow, got min={min_ratio:.4} max={max_ratio:.4}"
+        );
+    }
+
+    #[test]
+    fn nested_logit_eliminates_iia_and_pruning_is_exact() {
+        use crate::common::{
+            mnl_probs_4mode, nested_logit_choose_4mode, nested_logit_probs_4mode,
+        };
+        // 1) mu = 1.0 collapses identically to flat 4-mode MNL
+        let flat = mnl_probs_4mode(Some(22.0), Some(18.0), Some(20.0), Some(16.0), 0.18);
+        let nl_1 = nested_logit_probs_4mode(Some(22.0), Some(18.0), Some(20.0), Some(16.0), 0.18, 1.0);
+        assert!(
+            (flat.0 - nl_1.0).abs() < 1e-5
+                && (flat.1 - nl_1.1).abs() < 1e-5
+                && (flat.2 - nl_1.2).abs() < 1e-5
+                && (flat.3 - nl_1.3).abs() < 1e-5,
+            "mu=1.0 must match flat MNL: flat={flat:?} nl_1={nl_1:?}"
+        );
+
+        // 2) IIA elimination: improving Bike draws a larger share from Walk (same Active nest)
+        //    and cannibalizes Transit LESS under Nested Logit (mu=0.65) than flat MNL (mu=1.0)!
+        let no_bike_flat =
+            nested_logit_probs_4mode(Some(20.0), Some(16.0), Some(19.0), None, 0.18, 1.0);
+        let with_bike_flat =
+            nested_logit_probs_4mode(Some(20.0), Some(16.0), Some(19.0), Some(15.0), 0.18, 1.0);
+        let no_bike_nl =
+            nested_logit_probs_4mode(Some(20.0), Some(16.0), Some(19.0), None, 0.18, 0.65);
+        let with_bike_nl =
+            nested_logit_probs_4mode(Some(20.0), Some(16.0), Some(19.0), Some(15.0), 0.18, 0.65);
+        let walk_share_of_bike_flat =
+            (no_bike_flat.1 - with_bike_flat.1) / with_bike_flat.3.max(1e-6);
+        let walk_share_of_bike_nl =
+            (no_bike_nl.1 - with_bike_nl.1) / with_bike_nl.3.max(1e-6);
+        let tr_drop_flat = no_bike_flat.2 - with_bike_flat.2;
+        let tr_drop_nl = no_bike_nl.2 - with_bike_nl.2;
+        assert!(
+            walk_share_of_bike_nl > walk_share_of_bike_flat + 0.05 && tr_drop_nl < tr_drop_flat,
+            "Nested Logit must eliminate IIA: walk_share NL={walk_share_of_bike_nl:.3} vs flat={walk_share_of_bike_flat:.3}, tr_drop NL={tr_drop_nl:.4} vs flat={tr_drop_flat:.4}"
+        );
+
+        // 3) Exhaustive randomized verification: lower-bound pruning on Car & Transit is 100% exact
+        //    under Nested Logit because I_act(c_w, c_b) is monotonically non-decreasing in both!
+        let mut rng = SplitMix64::new(0x5EED_9911);
+        for _ in 0..20_000 {
+            let car = (rng.next_f32() < 0.85).then(|| 5.0 + rng.next_f32() * 40.0);
+            let tr = (rng.next_f32() < 0.75).then(|| 5.0 + rng.next_f32() * 40.0);
+            let w_lb = (rng.next_f32() < 0.7).then(|| 2.0 + rng.next_f32() * 25.0);
+            let b_lb = (rng.next_f32() < 0.7).then(|| 2.0 + rng.next_f32() * 25.0);
+            let w_real = w_lb.and_then(|v| (rng.next_f32() < 0.85).then(|| v + rng.next_f32() * 20.0));
+            let b_real = b_lb.and_then(|v| (rng.next_f32() < 0.85).then(|| v + rng.next_f32() * 20.0));
+            let theta = 0.08 + rng.next_f32() * 0.25;
+            let mu = 0.35 + rng.next_f32() * 0.65;
+            let u = rng.next_f32();
+            let lb_choice = nested_logit_choose_4mode(car, w_lb, tr, b_lb, theta, mu, u);
+            if matches!(lb_choice, Some(TravelMode::Car | TravelMode::Transit)) {
+                let exact_choice = nested_logit_choose_4mode(car, w_real, tr, b_real, theta, mu, u);
+                assert_eq!(
+                    lb_choice, exact_choice,
+                    "Nested Logit lower-bound pruning mismatch: lb={lb_choice:?} exact={exact_choice:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn heterogeneous_vot_creates_realistic_cordon_and_fare_elasticity() {
+        use crate::common::{
+            car_generalized_cost_with_parking_vot_min, nested_logit_probs_4mode,
+            transit_generalized_cost_vot_min, VOT_CLASS_MULTS,
+        };
+        let recip_mean: f32 = VOT_CLASS_MULTS.iter().map(|&v| 1.0 / v).sum::<f32>() / 3.0;
+        assert!(
+            (recip_mean - 1.0).abs() < 0.02,
+            "reciprocal VOT mean must preserve aggregate money cost (~1.0), got {recip_mean:.4}"
+        );
+        let cfg = SimConfig::default();
+        let toll_min = 12.0f32;
+        let car_shift = |vot: f32| -> (f32, f32) {
+            let c0 = car_generalized_cost_with_parking_vot_min(900.0, 240.0, vot, &cfg);
+            let c1 = c0 + toll_min / vot;
+            let t = transit_generalized_cost_vot_min(1400.0, vot, &cfg);
+            let p0 = nested_logit_probs_4mode(Some(c0), None, Some(t), None, cfg.mnl_theta_per_min, cfg.active_nest_mu).0;
+            let p1 = nested_logit_probs_4mode(Some(c1), None, Some(t), None, cfg.mnl_theta_per_min, cfg.active_nest_mu).0;
+            ((p0 - p1) / p0.max(1e-6), p1)
+        };
+        let (low_vot_rel_drop, low_p1) = car_shift(VOT_CLASS_MULTS[0]);
+        let (high_vot_rel_drop, high_p1) = car_shift(VOT_CLASS_MULTS[2]);
+        assert!(
+            low_vot_rel_drop > high_vot_rel_drop * 1.4 && low_p1 < high_p1 * 0.5,
+            "low-VOT commuters must have much stronger toll elasticity: low_rel={low_vot_rel_drop:.3} (p1={low_p1:.3}) vs high_rel={high_vot_rel_drop:.3} (p1={high_p1:.3})"
+        );
+    }
+
+    #[test]
+    fn spiess_florian_hyperpath_halves_wait_and_splits_flow_proportionally() {
+        let city = build_grid_city(6, 400.0);
+        let mut net = TransitNetwork::default();
+        let a = MetersXY::new(-800.0, 0.0);
+        let b = MetersXY::new(800.0, 0.0);
+        // Parallel frequent lines B1 (300s headway) & B2 (600s headway) + slow detour B3
+        let l1 = net
+            .add_line_from_waypoints(&city, "B1".into(), TransitMode::Bus, &[a, b], false, false, LockState::Proposed, None)
+            .unwrap();
+        net.lines[l1.as_usize()].service.peak_headway_s = 300;
+        let l2 = net
+            .add_line_from_waypoints(&city, "B2".into(), TransitMode::Bus, &[a, b], false, false, LockState::Proposed, None)
+            .unwrap();
+        net.lines[l2.as_usize()].service.peak_headway_s = 600;
+        let l3 = net
+            .add_line_from_waypoints(
+                &city,
+                "B3-Detour".into(),
+                TransitMode::Bus,
+                &[a, MetersXY::new(0.0, 1200.0), b],
+                false,
+                false,
+                LockState::Proposed,
+                None,
+            )
+            .unwrap();
+        net.lines[l3.as_usize()].service.peak_headway_s = 300;
+
+        let rn = RaptorNetwork::build(&city, &net, &[]);
+        let res_gen = rn.query_one_to_all_with_objective(a, 8 * 3600, RaptorObjective::Generalized);
+        let res_clk = rn.query_one_to_all_with_objective(a, 8 * 3600, RaptorObjective::Clock);
+        let j_gen = rn.evaluate_destination(&res_gen, b).expect("hyperpath gen");
+        let j_clk = rn.evaluate_destination(&res_clk, b).expect("hyperpath clk");
+
+        assert_eq!(j_gen.legs.len(), 2, "must include B1 and B2 and exclude slow detour B3");
+        assert_eq!(j_gen.num_transfers, 0, "common-lines hyperpath is a 0-transfer direct strategy");
+        assert_eq!(j_gen.leg_weights.len(), 2);
+        let mut weights = j_gen.leg_weights.clone();
+        weights.sort_by(|x, y| y.total_cmp(x));
+        assert!(
+            (weights[0] - (2.0 / 3.0)).abs() < 0.02 && (weights[1] - (1.0 / 3.0)).abs() < 0.02,
+            "expected exact Spiess-Florian 2/3 : 1/3 frequency split, got {weights:?}"
+        );
+        assert!(
+            j_clk.total_clock_s <= j_gen.total_clock_s + 1e-3,
+            "Clock hyperpath ({:.2}s) must never exceed Generalized clock ({:.2}s)",
+            j_clk.total_clock_s,
+            j_gen.total_clock_s
+        );
+
+        // Verify deterministic `realize_legs` reproduces the 2/3 : 1/3 split empirically!
+        let mut cnt0 = 0usize;
+        for ti in 0..3000 {
+            let legs = j_gen.realize_legs(42, ti);
+            assert_eq!(legs.len(), 1);
+            if legs[0].route_idx == j_gen.legs[0].route_idx {
+                cnt0 += 1;
+            }
+        }
+        let frac0 = cnt0 as f32 / 3000.0;
+        assert!(
+            (frac0 - j_gen.leg_weights[0]).abs() < 0.025,
+            "realize_legs empirical share {frac0:.3} drifted from weight {:.3}",
+            j_gen.leg_weights[0]
+        );
+    }
+
+    #[test]
+    fn geh_calibration_report_matches_fhwa_formula_and_csv_parser() {
+        // Exact FHWA GEH formula: sqrt(2 * (1100 - 1000)^2 / (1100 + 1000)) = sqrt(20000 / 2100)
+        let g = geh_statistic(1100.0, 1000.0);
+        let expected = (20_000.0f64 / 2100.0).sqrt();
+        assert!((g - expected).abs() < 1e-9);
+        assert_eq!(geh_statistic(0.0, 0.0), 0.0);
+
+        let csv = "# comment\nlabel,edge_id,period,vph\nMain_AM,0,1,450\nSide_PM,1,3,300\n";
+        let obs = parse_traffic_counts_csv(csv).unwrap();
+        assert_eq!(obs.len(), 2);
+        assert_eq!(obs[0].edge_id, Some(0));
+        assert_eq!(obs[0].period, 1);
+
+        let city = build_grid_city(4, 300.0);
+        let demand = generate_demand(
+            &city,
+            &DemandConfig {
+                population: 1_200,
+                agent_scale: 2,
+                seed: 17,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ctx = FastEvalContext::build(&city, &demand, SimConfig::default(), None);
+        let (_, period_trips) = ctx.evaluate_with_edge_volumes(&city, &TransitNetwork::default());
+        let vph = period_trips_to_vph(&period_trips, crate::meso::road_queues::DEFAULT_CAR_OCCUPANCY);
+        // Self-calibration against exact modeled flows must yield GEH == 0.0 and DfT 100% pass!
+        let synth_obs: Vec<TrafficCountObs> = (0..city.graph.num_edges())
+            .filter(|&e| vph[1][e] > 5.0)
+            .take(6)
+            .map(|e| TrafficCountObs {
+                label: format!("edge_{e}"),
+                lon: None,
+                lat: None,
+                edge_id: Some(e as u32),
+                bearing_deg: None,
+                period: 1,
+                observed_vph: vph[1][e] as f64,
+            })
+            .collect();
+        assert!(!synth_obs.is_empty());
+        let rep = evaluate_traffic_calibration(&city, &vph, &synth_obs);
+        assert!(
+            rep.mean_geh < 1e-6
+                && rep.rejected_obs == 0
+                && rep.passes_dft_85pct_under_5
+                && (rep.r_squared - 1.0).abs() < 1e-6
+        );
+
+        // H7 regression: empty / unmatched datasets must NEVER pass validation, and malformed CSV fails!
+        assert!(parse_traffic_counts_csv("bad,0,1,wrong\n").is_err());
+        let bad_obs = vec![TrafficCountObs {
+            label: "missing".into(),
+            lon: None,
+            lat: None,
+            edge_id: Some(u32::MAX),
+            bearing_deg: None,
+            period: 1,
+            observed_vph: 400.0,
+        }];
+        let empty_rep = evaluate_traffic_calibration(&city, &vph, &bad_obs);
+        assert_eq!(empty_rep.count_obs, 0);
+        assert_eq!(empty_rep.rejected_obs, 1);
+        assert!(!empty_rep.passes_dft_85pct_under_5);
+    }
+
+    #[test]
+    fn spiess_florian_hyperpath_is_monotone_and_handles_four_parallel_lines() {
+        let city = build_grid_city(8, 300.0);
+        let a = MetersXY::new(-600.0, 0.0);
+        let b = MetersXY::new(600.0, 0.0);
+
+        // 1) Four identical parallel lines (600s headway each) => exact combined F = 4/600,
+        //    clock wait = 75s, equal 25% weights across all 4 lines (no 3-slot truncation!)
+        let mut net4 = TransitNetwork::default();
+        for k in 0..4 {
+            let lid = net4
+                .add_line_from_waypoints(
+                    &city,
+                    format!("P{k}"),
+                    TransitMode::Bus,
+                    &[a, b],
+                    false,
+                    false,
+                    LockState::Proposed,
+                    None,
+                )
+                .unwrap();
+            net4.lines[lid.as_usize()].service.peak_headway_s = 600;
+        }
+        let rn4 = RaptorNetwork::build(&city, &net4, &[]);
+        let r4 = rn4.query_one_to_all_with_objective(a, 8 * 3600, RaptorObjective::Clock);
+        let j4 = rn4.evaluate_destination(&r4, b).expect("4-line hyperpath");
+        assert_eq!(j4.legs.len(), 4, "all 4 identical parallel lines must join hyperpath");
+        for &w in &j4.leg_weights {
+            assert!((w - 0.25).abs() < 0.01, "expected 0.25 weight per line, got {:?}", j4.leg_weights);
+        }
+
+        // 2) Monotonicity (H5 regression): adding a 3rd line at a stop ~300m away must NEVER worsen
+        //    the optimal cost of two co-located lines!
+        let mut net2 = TransitNetwork::default();
+        for k in 0..2 {
+            let lid = net2
+                .add_line_from_waypoints(
+                    &city,
+                    format!("C{k}"),
+                    TransitMode::Bus,
+                    &[a, b],
+                    false,
+                    false,
+                    LockState::Proposed,
+                    None,
+                )
+                .unwrap();
+            net2.lines[lid.as_usize()].service.peak_headway_s = 600;
+        }
+        let rn2 = RaptorNetwork::build(&city, &net2, &[]);
+        let r2 = rn2.query_one_to_all_with_objective(a, 8 * 3600, RaptorObjective::Clock);
+        let j2 = rn2.evaluate_destination(&r2, b).expect("2-line hyperpath");
+
+        let mut net3 = net2.clone();
+        let l3 = net3
+            .add_line_from_waypoints(
+                &city,
+                "NearbyFast".into(),
+                TransitMode::Metro,
+                &[MetersXY::new(-600.0, 300.0), MetersXY::new(600.0, 300.0)],
+                false,
+                false,
+                LockState::Proposed,
+                None,
+            )
+            .unwrap();
+        net3.lines[l3.as_usize()].service.peak_headway_s = 600;
+        let rn3 = RaptorNetwork::build(&city, &net3, &[]);
+        let r3 = rn3.query_one_to_all_with_objective(a, 8 * 3600, RaptorObjective::Clock);
+        let j3 = rn3.evaluate_destination(&r3, b).expect("3-line network");
+        assert!(
+            j3.total_clock_s <= j2.total_clock_s + 1e-3,
+            "adding service worsened optimum: 2-line={:.1}s vs 3-line={:.1}s",
+            j2.total_clock_s,
+            j3.total_clock_s
         );
     }
 }

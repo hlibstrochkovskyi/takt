@@ -155,6 +155,38 @@ pub fn car_generalized_cost_min(in_vehicle_s: f32, cfg: &SimConfig) -> f32 {
     car_generalized_cost_with_parking_min(in_vehicle_s, cfg.car_parking_overhead_s, cfg)
 }
 
+/// Three equiprobable log-normal Value-of-Time (VOT) classes representing realistic income &
+/// trip-purpose heterogeneity (students/retirees, median commuters, high-income/business).
+/// Normalized so the mean reciprocal `mean(1 / m_k) ≈ 1.000`, preserving baseline monetary
+/// averages while yielding realistic fare and cordon-toll elasticity across socio-economic groups!
+pub const NUM_VOT_CLASSES: usize = 3;
+pub const VOT_CLASS_MULTS: [f32; NUM_VOT_CLASSES] = [0.68, 1.05, 1.72];
+
+/// Deterministic socio-economic VOT class (`0..NUM_VOT_CLASSES`) shared identically by Meso & FastEval.
+#[inline]
+pub fn agent_vot_class(seed: u64, agent_id: usize) -> usize {
+    let mut z = seed
+        .wrapping_add((agent_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ 0x707C_0001_55AA_33CC;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z % (NUM_VOT_CLASSES as u64)) as usize
+}
+
+/// Computes generalized cost in equivalent minutes for Car travel with location-specific parking
+/// overhead and agent-specific VOT multiplier (scaling monetary fuel/parking burden by `1 / vot_mult`).
+#[inline]
+pub fn car_generalized_cost_with_parking_vot_min(
+    in_vehicle_s: f32,
+    parking_overhead_s: f32,
+    vot_mult: f32,
+    cfg: &SimConfig,
+) -> f32 {
+    let inv_vot = 1.0 / vot_mult.max(0.25);
+    (in_vehicle_s + parking_overhead_s + cfg.car_monetary_equiv_s * inv_vot) / 60.0
+}
+
 /// Computes generalized cost in equivalent minutes for Car travel with location-specific parking overhead.
 #[inline]
 pub fn car_generalized_cost_with_parking_min(
@@ -222,13 +254,23 @@ pub fn bike_generalized_cost_min(bike_s: f32, cfg: &SimConfig) -> f32 {
     (bike_s * cfg.bike_discomfort_mult + cfg.bike_overhead_s) / 60.0
 }
 
+/// Computes generalized cost in equivalent minutes for Transit travel with agent-specific VOT multiplier.
+#[inline]
+pub fn transit_generalized_cost_vot_min(
+    generalized_s: f32,
+    vot_mult: f32,
+    cfg: &SimConfig,
+) -> f32 {
+    let vot = (cfg.value_of_time_usd_per_hr.max(5.0)) * vot_mult.max(0.25);
+    let fare_equiv_min = (cfg.transit_fare_usd.max(0.0) / vot) * 60.0;
+    generalized_s / 60.0 + fare_equiv_min
+}
+
 /// Computes generalized cost in equivalent minutes for Transit travel (access + wait + ride + transfers + fare).
 /// Shared identically by BOTH full 24h Meso simulation and `FastEvalContext` so Optimizer & Verify always agree!
 #[inline]
 pub fn transit_generalized_cost_min(generalized_s: f32, cfg: &SimConfig) -> f32 {
-    let vot = cfg.value_of_time_usd_per_hr.max(5.0);
-    let fare_equiv_min = (cfg.transit_fare_usd.max(0.0) / vot) * 60.0;
-    generalized_s / 60.0 + fare_equiv_min
+    transit_generalized_cost_vot_min(generalized_s, 1.0, cfg)
 }
 
 /// Binary/Multinomial Logit probability of choosing Walk over Car given generalized costs in minutes.
@@ -250,23 +292,59 @@ pub fn mnl_choose_3mode(
     mnl_choose_4mode(car_cost_min, walk_cost_min, transit_cost_min, None, theta, u)
 }
 
-/// 4-mode Multinomial Logit probabilities `(p_car, p_walk, p_transit, p_bike)` from generalized
-/// costs in minutes, stabilized via log-sum-exp shift.
+/// Computes the Active nest `{Walk, Bike}` inclusive value (expected minimum generalized cost)
+/// and conditional intra-nest probabilities `(c_active_iv, p_walk_given_act, p_bike_given_act)`
+/// under McFadden (1978) Two-Level Nested Logit with nesting scale `mu in (0.25..=1.0]`.
 #[inline]
-pub fn mnl_probs_4mode(
+fn active_nest_inclusive(
+    c_walk: Option<f32>,
+    c_bike: Option<f32>,
+    theta: f32,
+    active_mu: f32,
+) -> (Option<f32>, f32, f32) {
+    match (c_walk, c_bike) {
+        (Some(cw), Some(cb)) => {
+            let mu = active_mu.clamp(0.25, 1.0);
+            let th = theta.max(1e-4);
+            let m = cw.min(cb);
+            let inv_scale = th / mu;
+            let ww = (-inv_scale * (cw - m)).clamp(-30.0, 0.0).exp();
+            let wb = (-inv_scale * (cb - m)).clamp(-30.0, 0.0).exp();
+            let ws = (ww + wb).max(1e-12);
+            // Inclusive value: I_act = m - (mu / theta) * ln(ww + wb) <= min(cw, cb).
+            // Monotonically non-decreasing in BOTH cw and cb!
+            let iv = m - (mu / th) * ws.ln();
+            (Some(iv), ww / ws, wb / ws)
+        }
+        (Some(cw), None) => (Some(cw), 1.0, 0.0),
+        (None, Some(cb)) => (Some(cb), 0.0, 1.0),
+        (None, None) => (None, 0.0, 0.0),
+    }
+}
+
+/// 4-mode Two-Level Nested Logit probabilities `(p_car, p_walk, p_transit, p_bike)` with
+/// Active nest `{Walk, Bike}` parameterized by `active_mu in (0.25..=1.0]`.
+/// Eliminates IIA ("red bus / blue bus") between correlated active modes; collapses identically
+/// to flat MNL when `active_mu == 1.0`.
+#[inline]
+pub fn nested_logit_probs_4mode(
     car_cost_min: Option<f32>,
     walk_cost_min: Option<f32>,
     transit_cost_min: Option<f32>,
     bike_cost_min: Option<f32>,
     theta: f32,
+    active_mu: f32,
 ) -> (f32, f32, f32, f32) {
+    let theta = theta.max(1e-4);
     let c_car = car_cost_min.filter(|v| v.is_finite());
     let c_walk = walk_cost_min.filter(|v| v.is_finite());
     let c_tr = transit_cost_min.filter(|v| v.is_finite());
     let c_bike = bike_cost_min.filter(|v| v.is_finite());
 
+    let (c_act, pw_act, pb_act) = active_nest_inclusive(c_walk, c_bike, theta, active_mu);
+
     let mut min_c = f32::INFINITY;
-    for c in [c_car, c_walk, c_tr, c_bike].into_iter().flatten() {
+    for c in [c_car, c_act, c_tr].into_iter().flatten() {
         if c < min_c {
             min_c = c;
         }
@@ -278,41 +356,48 @@ pub fn mnl_probs_4mode(
     let w_car = c_car
         .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
         .unwrap_or(0.0);
-    let w_walk = c_walk
+    let w_act = c_act
         .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
         .unwrap_or(0.0);
     let w_tr = c_tr
         .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
         .unwrap_or(0.0);
-    let w_bike = c_bike
-        .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
-        .unwrap_or(0.0);
-    let sum = w_car + w_walk + w_tr + w_bike;
+    let sum = w_car + w_act + w_tr;
     if sum <= 1e-12 {
         (0.0, 0.0, 0.0, 0.0)
     } else {
-        (w_car / sum, w_walk / sum, w_tr / sum, w_bike / sum)
+        let p_act = w_act / sum;
+        (w_car / sum, p_act * pw_act, w_tr / sum, p_act * pb_act)
     }
 }
 
-/// 4-mode Multinomial Logit choice (`Car`, `Walk`, `Transit`, `Bike`) stabilized via log-sum-exp shift.
-/// Any mode with `None` or non-finite cost receives zero probability.
+/// 4-mode Two-Level Nested Logit discrete choice (`Car`, `Walk`, `Bike`, `Transit`) with
+/// Active nest `{Walk, Bike}`.
+///
+/// Draw order `Car -> Walk -> Bike -> Transit` puts `Car` first and `Transit` last. Because
+/// the Active inclusive value `I_act(c_walk, c_bike)` is strictly monotonically non-decreasing
+/// in both `c_walk` and `c_bike`, optimistic lower-bound pruning on Walk + Bike remains 100%
+/// mathematically exact for both `Car` and `Transit`!
 #[inline]
-pub fn mnl_choose_4mode(
+pub fn nested_logit_choose_4mode(
     car_cost_min: Option<f32>,
     walk_cost_min: Option<f32>,
     transit_cost_min: Option<f32>,
     bike_cost_min: Option<f32>,
     theta: f32,
+    active_mu: f32,
     u: f32,
 ) -> Option<TravelMode> {
+    let theta = theta.max(1e-4);
     let c_car = car_cost_min.filter(|v| v.is_finite());
     let c_walk = walk_cost_min.filter(|v| v.is_finite());
     let c_tr = transit_cost_min.filter(|v| v.is_finite());
     let c_bike = bike_cost_min.filter(|v| v.is_finite());
 
+    let (c_act, pw_act, _pb_act) = active_nest_inclusive(c_walk, c_bike, theta, active_mu);
+
     let mut min_c = f32::INFINITY;
-    for c in [c_car, c_walk, c_tr, c_bike].into_iter().flatten() {
+    for c in [c_car, c_act, c_tr].into_iter().flatten() {
         if c < min_c {
             min_c = c;
         }
@@ -324,38 +409,63 @@ pub fn mnl_choose_4mode(
     let w_car = c_car
         .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
         .unwrap_or(0.0);
-    let w_walk = c_walk
+    let w_act = c_act
         .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
         .unwrap_or(0.0);
     let w_tr = c_tr
         .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
         .unwrap_or(0.0);
-    let w_bike = c_bike
-        .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
-        .unwrap_or(0.0);
-    let sum = w_car + w_walk + w_tr + w_bike;
+    let sum = w_car + w_act + w_tr;
     if sum <= 0.0 {
         return None;
     }
     let draw = u.clamp(0.0, 0.999_999) * sum;
-    // Draw order: Car -> Walk -> Bike -> Transit.
-    // Putting Car FIRST and Transit LAST guarantees that lower-bound pruning on active modes
-    // (Walk + Bike) is 100% mathematically exact: when true Walk/Bike costs increase (weights
-    // shrink), both the lower tail [0, w_car/Z) and the upper tail [1 - w_tr/Z, 1) strictly
-    // expand, so an optimistic Car or Transit draw can NEVER flip to another mode!
     if draw < w_car && c_car.is_some() {
         Some(TravelMode::Car)
-    } else if draw < w_car + w_walk && c_walk.is_some() {
+    } else if draw < w_car + w_act * pw_act && c_walk.is_some() {
         Some(TravelMode::Walk)
-    } else if draw < w_car + w_walk + w_bike && c_bike.is_some() {
+    } else if draw < w_car + w_act && c_bike.is_some() {
         Some(TravelMode::Bike)
     } else if c_tr.is_some() {
         Some(TravelMode::Transit)
     } else if c_bike.is_some() {
         Some(TravelMode::Bike)
-    } else if c_car.is_some() {
-        Some(TravelMode::Car)
-    } else {
+    } else if c_walk.is_some() {
         Some(TravelMode::Walk)
+    } else {
+        Some(TravelMode::Car)
     }
+}
+
+/// 4-mode Multinomial Logit probabilities (`active_mu = 1.0` special case of Nested Logit).
+#[inline]
+pub fn mnl_probs_4mode(
+    car_cost_min: Option<f32>,
+    walk_cost_min: Option<f32>,
+    transit_cost_min: Option<f32>,
+    bike_cost_min: Option<f32>,
+    theta: f32,
+) -> (f32, f32, f32, f32) {
+    nested_logit_probs_4mode(car_cost_min, walk_cost_min, transit_cost_min, bike_cost_min, theta, 1.0)
+}
+
+/// 4-mode Multinomial Logit choice (`active_mu = 1.0` special case of Nested Logit).
+#[inline]
+pub fn mnl_choose_4mode(
+    car_cost_min: Option<f32>,
+    walk_cost_min: Option<f32>,
+    transit_cost_min: Option<f32>,
+    bike_cost_min: Option<f32>,
+    theta: f32,
+    u: f32,
+) -> Option<TravelMode> {
+    nested_logit_choose_4mode(
+        car_cost_min,
+        walk_cost_min,
+        transit_cost_min,
+        bike_cost_min,
+        theta,
+        1.0,
+        u,
+    )
 }

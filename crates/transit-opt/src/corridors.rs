@@ -106,6 +106,10 @@ impl CandidateCorridor {
 pub struct CorridorRouteCache {
     pub primary_hub_xy: Option<MetersXY>,
     pub city_span_m: f32,
+    /// Retained surface SCC mask so mid-ALNS dynamic column generation & tail trimming run in O(1) setup!
+    pub scc_mask: Vec<bool>,
+    /// Retained node catchment score array for dynamic boulevard stop placement.
+    pub node_catchment: Vec<f32>,
     /// `templates[corridor_idx][mode as usize]`
     pub templates: Vec<[Option<PrecomputedLineTemplate>; 4]>,
     /// Sorted unique undirected street segments `((u_min, v_max), length_m)` built from
@@ -113,6 +117,206 @@ pub struct CorridorRouteCache {
     pub street_segments: Vec<[Vec<((u32, u32), f32)>; 4]>,
     /// H3 zone indices within 520m of each corridor's stops (for instant O(1) demand-guided repair!).
     pub zone_coverage: Vec<Vec<u16>>,
+}
+
+fn build_corridor_cache_entry(
+    world: &CityWorld,
+    zones: &[demand_gen::H3ZoneSummary],
+    city_span_m: f32,
+    scc_mask: &[bool],
+    node_catchment: &[f32],
+    corr: &CandidateCorridor,
+    allowed_modes: &[TransitMode],
+) -> (
+    [Option<PrecomputedLineTemplate>; 4],
+    [Vec<((u32, u32), f32)>; 4],
+    Vec<u16>,
+) {
+    let anchors = corr.anchors();
+    let mut tpls: [Option<PrecomputedLineTemplate>; 4] = Default::default();
+    let mut seg_sets: [Vec<((u32, u32), f32)>; 4] = Default::default();
+    let g = &world.graph;
+
+    for &mode in &[
+        TransitMode::Bus,
+        TransitMode::Brt,
+        TransitMode::Tram,
+        TransitMode::Metro,
+    ] {
+        if !allowed_modes.contains(&mode) {
+            continue;
+        }
+        if !corridor_role_allows_mode(corr.role, mode) {
+            continue;
+        }
+        let Some(tpl) = precompute_auto_spaced_line(
+            world,
+            mode,
+            &anchors,
+            Some(scc_mask),
+            Some(node_catchment),
+        ) else {
+            continue;
+        };
+        if !length_valid_for_mode(tpl.length_m, mode, city_span_m) {
+            continue;
+        }
+        if matches!(mode, TransitMode::Brt | TransitMode::Tram | TransitMode::Metro)
+            && !tpl.geometry_clean
+        {
+            continue;
+        }
+        let mut segments: Vec<_> = tpl
+            .forward_edges
+            .iter()
+            .chain(&tpl.reverse_edges)
+            .map(|edge| {
+                let i = edge.as_usize();
+                let a = g.edge_sources[i].0;
+                let b = g.edge_targets[i].0;
+                ((a.min(b), a.max(b)), g.edge_length_m[i])
+            })
+            .collect();
+        segments.sort_unstable_by_key(|s| s.0);
+        segments.dedup_by_key(|s| s.0);
+        seg_sets[mode as usize] = segments;
+        tpls[mode as usize] = Some(tpl);
+    }
+
+    let rep_stops: Option<&[MetersXY]> = tpls[TransitMode::Bus as usize]
+        .as_ref()
+        .or_else(|| tpls[TransitMode::Tram as usize].as_ref())
+        .or_else(|| tpls[TransitMode::Brt as usize].as_ref())
+        .or_else(|| tpls[TransitMode::Metro as usize].as_ref())
+        .map(|t| t.stop_xy.as_slice());
+
+    let mut cov_zones: Vec<u16> = Vec::new();
+    if let Some(stops) = rep_stops {
+        let r2 = 520.0f32 * 520.0f32;
+        for (zi, z) in zones.iter().enumerate() {
+            if stops.iter().any(|s| s.distance_sq(z.center_xy) <= r2) {
+                cov_zones.push(zi as u16);
+            }
+        }
+    }
+
+    (tpls, seg_sets, cov_zones)
+}
+
+#[inline]
+fn point_to_segment_dist(p: MetersXY, a: MetersXY, b: MetersXY) -> f32 {
+    let abx = b.x - a.x;
+    let aby = b.y - a.y;
+    let len2 = abx * abx + aby * aby;
+    if len2 <= 1e-6 {
+        return p.distance_to(a);
+    }
+    let t = (((p.x - a.x) * abx + (p.y - a.y) * aby) / len2).clamp(0.0, 1.0);
+    let proj = MetersXY::new(a.x + t * abx, a.y + t * aby);
+    p.distance_to(proj)
+}
+
+/// Graph-level Column-Generation Pricing Subproblem: synthesizes fresh high-demand corridors
+/// (diametral spines, CBD-bypassing orbital chords, and hub feeders) directly from residual
+/// unmet car OD pairs discovered mid-optimization!
+pub fn synthesize_dynamic_corridors_from_unmet_od(
+    existing_corridors: &[CandidateCorridor],
+    demand: &DemandModel,
+    hubs: &[MetersXY],
+    top_unmet_od: &[(u16, u16, f32)],
+    city_span_m: f32,
+    max_new: usize,
+) -> Vec<CandidateCorridor> {
+    if max_new == 0 || top_unmet_od.is_empty() {
+        return Vec::new();
+    }
+    let zones = &demand.patterns.zones;
+    let primary_hub = hubs.first().copied();
+    let min_trunk_m = (city_span_m * 0.22).clamp(1800.0, 3200.0);
+    let min_feeder_m = (city_span_m * 0.14).clamp(1300.0, 2200.0);
+    let dup_r = 750.0f32;
+
+    let mut out: Vec<CandidateCorridor> = Vec::with_capacity(max_new);
+    let is_duplicate = |s: MetersXY, e: MetersXY, out_list: &[CandidateCorridor]| -> bool {
+        existing_corridors.iter().chain(out_list.iter()).any(|c| {
+            (c.start_xy.distance_to(s) < dup_r && c.end_xy.distance_to(e) < dup_r)
+                || (c.start_xy.distance_to(e) < dup_r && c.end_xy.distance_to(s) < dup_r)
+        })
+    };
+
+    for &(oz, dz, unmet_trips) in top_unmet_od {
+        if out.len() >= max_new {
+            break;
+        }
+        let (Some(za), Some(zb)) = (zones.get(oz as usize), zones.get(dz as usize)) else {
+            continue;
+        };
+        let mut s = za.center_xy;
+        let mut e = zb.center_xy;
+        let mut dist = s.distance_to(e);
+        let mut role = CorridorRole::Ring;
+        let mut hub_points = Vec::new();
+
+        if dist < min_trunk_m {
+            // Short unmet OD: synthesize a feeder connecting the outer end into the primary hub.
+            let Some(hub) = primary_hub else {
+                continue;
+            };
+            let outer = if s.distance_to(hub) >= e.distance_to(hub) { s } else { e };
+            let fd = outer.distance_to(hub);
+            if fd < min_feeder_m {
+                continue;
+            }
+            s = outer;
+            e = hub;
+            dist = fd;
+            role = CorridorRole::Feeder;
+        } else if let Some(hub) = primary_hub {
+            let hub_d = point_to_segment_dist(hub, s, e);
+            let detour = (s.distance_to(hub) + hub.distance_to(e)) / dist.max(1.0);
+            if hub_d <= 1500.0 && detour <= 1.28 && s.distance_to(hub) >= 700.0 && e.distance_to(hub) >= 700.0 {
+                role = CorridorRole::Trunk;
+                hub_points.push(hub);
+            } else {
+                // Check secondary hubs along the orbital chord for natural interchange anchoring
+                if let Some(&mid_hub) = hubs
+                    .iter()
+                    .skip(1)
+                    .find(|&&h| {
+                        point_to_segment_dist(h, s, e) <= 900.0
+                            && (s.distance_to(h) + h.distance_to(e)) <= dist * 1.22
+                            && s.distance_to(h) >= 700.0
+                            && e.distance_to(h) >= 700.0
+                    })
+                {
+                    hub_points.push(mid_hub);
+                }
+                role = CorridorRole::Ring;
+            }
+        }
+
+        if is_duplicate(s, e, &out) {
+            continue;
+        }
+        let next_id = existing_corridors.len() + out.len();
+        let role_tag = match role {
+            CorridorRole::Trunk => "CG Spine",
+            CorridorRole::Ring => "CG Orbital",
+            CorridorRole::Feeder => "CG Feeder",
+        };
+        out.push(CandidateCorridor {
+            id: next_id,
+            label: format!("{role_tag} {}", out.len() + 1),
+            role,
+            start_xy: s,
+            end_xy: e,
+            length_m: dist,
+            daily_demand_score: (unmet_trips * 4.0).max(1.0),
+            approx_max_grade_pct: 4.5,
+            hub_points,
+        });
+    }
+    out
 }
 
 impl CorridorRouteCache {
@@ -129,8 +333,6 @@ impl CorridorRouteCache {
         let scc_mask = compute_surface_scc_mask(world);
         let node_catchment = build_node_catchment_scores(world, demand);
 
-        let needs_mode = |m: TransitMode| allowed_modes.contains(&m);
-
         // Pre-route every (corridor, allowed_mode) in parallel via Rayon!
         let per_corr: Vec<(
             [Option<PrecomputedLineTemplate>; 4],
@@ -139,80 +341,15 @@ impl CorridorRouteCache {
         )> = corridors
             .par_iter()
             .map(|corr| {
-                let anchors = corr.anchors();
-                let mut tpls: [Option<PrecomputedLineTemplate>; 4] = Default::default();
-                let mut seg_sets: [Vec<((u32, u32), f32)>; 4] = Default::default();
-                let g = &world.graph;
-
-                for &mode in &[
-                    TransitMode::Bus,
-                    TransitMode::Brt,
-                    TransitMode::Tram,
-                    TransitMode::Metro,
-                ] {
-                    if !needs_mode(mode) {
-                        continue;
-                    }
-
-                    if !corridor_role_allows_mode(corr.role, mode) {
-                        continue;
-                    }
-                    let Some(tpl) = precompute_auto_spaced_line(
-                        world,
-                        mode,
-                        &anchors,
-                        Some(&scc_mask),
-                        Some(&node_catchment),
-                    ) else {
-                        continue;
-                    };
-                    // Enforce realistic minimum corridor lengths on full-size cities so we NEVER
-                    // build 2 km BRT/Tram stubs or 1.5 km Metro micro-lines!
-                    if !length_valid_for_mode(tpl.length_m, mode, city_span_m) {
-                        continue;
-                    }
-                    // Require clean hard grade & curvature envelopes for BRT/Tram/Metro
-                    if matches!(mode, TransitMode::Brt | TransitMode::Tram | TransitMode::Metro)
-                        && !tpl.geometry_clean
-                    {
-                        continue;
-                    }
-                    let mut segments: Vec<_> = tpl
-                        .forward_edges
-                        .iter()
-                        .chain(&tpl.reverse_edges)
-                        .map(|edge| {
-                            let i = edge.as_usize();
-                            let a = g.edge_sources[i].0;
-                            let b = g.edge_targets[i].0;
-                            ((a.min(b), a.max(b)), g.edge_length_m[i])
-                        })
-                        .collect();
-                    segments.sort_unstable_by_key(|s| s.0);
-                    segments.dedup_by_key(|s| s.0);
-                    seg_sets[mode as usize] = segments;
-                    tpls[mode as usize] = Some(tpl);
-                }
-
-                // Determine H3 zones covered within 520m of the corridor's stops (preferring Bus/Tram/BRT/Metro)
-                let rep_stops: Option<&[MetersXY]> = tpls[TransitMode::Bus as usize]
-                    .as_ref()
-                    .or_else(|| tpls[TransitMode::Tram as usize].as_ref())
-                    .or_else(|| tpls[TransitMode::Brt as usize].as_ref())
-                    .or_else(|| tpls[TransitMode::Metro as usize].as_ref())
-                    .map(|t| t.stop_xy.as_slice());
-
-                let mut cov_zones: Vec<u16> = Vec::new();
-                if let Some(stops) = rep_stops {
-                    let r2 = 520.0f32 * 520.0f32;
-                    for (zi, z) in zones.iter().enumerate() {
-                        if stops.iter().any(|s| s.distance_sq(z.center_xy) <= r2) {
-                            cov_zones.push(zi as u16);
-                        }
-                    }
-                }
-
-                (tpls, seg_sets, cov_zones)
+                build_corridor_cache_entry(
+                    world,
+                    zones,
+                    city_span_m,
+                    &scc_mask,
+                    &node_catchment,
+                    corr,
+                    allowed_modes,
+                )
             })
             .collect();
 
@@ -228,10 +365,150 @@ impl CorridorRouteCache {
         Self {
             primary_hub_xy,
             city_span_m,
+            scc_mask,
+            node_catchment,
             templates,
             street_segments,
             zone_coverage,
         }
+    }
+
+    /// Pre-routes dynamically synthesized corridors mid-optimization in parallel and appends them
+    /// to the cache (preserving all prior corridor indices, including RL-stable `0..6`).
+    pub fn append_dynamic_corridors(
+        &mut self,
+        world: &CityWorld,
+        demand: &DemandModel,
+        new_corridors: &[CandidateCorridor],
+        allowed_modes: &[TransitMode],
+    ) -> Vec<usize> {
+        if new_corridors.is_empty() {
+            return Vec::new();
+        }
+        let zones = &demand.patterns.zones;
+        let start_idx = self.templates.len();
+        let per_corr: Vec<_> = new_corridors
+            .par_iter()
+            .map(|corr| {
+                build_corridor_cache_entry(
+                    world,
+                    zones,
+                    self.city_span_m,
+                    &self.scc_mask,
+                    &self.node_catchment,
+                    corr,
+                    allowed_modes,
+                )
+            })
+            .collect();
+        let mut added_ids = Vec::with_capacity(per_corr.len());
+        for (i, (t, s, z)) in per_corr.into_iter().enumerate() {
+            self.templates.push(t);
+            self.street_segments.push(s);
+            self.zone_coverage.push(z);
+            added_ids.push(start_idx + i);
+        }
+        added_ids
+    }
+
+    /// Structural TNDP Empty-Tail Trimming: inspects peak segment loads along `base_cid` and,
+    /// when leading/trailing outer segments carry `< 8%` of line peak ridership (removing `>= 2`
+    /// dead stops while preserving `>= 4` stops and mode length/grade rules), synthesizes or reuses
+    /// a trimmed corridor template in the cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trim_corridor_from_segment_loads(
+        &mut self,
+        world: &CityWorld,
+        demand: &DemandModel,
+        corridors: &mut Vec<CandidateCorridor>,
+        base_cid: usize,
+        mode: TransitMode,
+        seg_peak_pax: &[f32],
+        allowed_modes: &[TransitMode],
+    ) -> Option<usize> {
+        let max_seg = seg_peak_pax.iter().copied().fold(0.0f32, f32::max);
+        if max_seg <= 5.0 || seg_peak_pax.len() < 5 {
+            return None;
+        }
+        let thresh = max_seg * 0.08;
+        let first_seg = seg_peak_pax.iter().position(|&v| v >= thresh)?;
+        let last_seg = seg_peak_pax.iter().rposition(|&v| v >= thresh)?;
+        let first_stop = first_seg;
+        let last_stop = last_seg + 1;
+        let n_stops = seg_peak_pax.len() + 1;
+        let active_stops = last_stop.saturating_sub(first_stop) + 1;
+        let trimmed_stops = first_stop + (n_stops.saturating_sub(1 + last_stop));
+        if trimmed_stops < 2 || active_stops < 4 {
+            return None;
+        }
+
+        let base_tpl = self.get(base_cid, mode)?;
+        if last_stop >= base_tpl.stop_xy.len() {
+            return None;
+        }
+        let s_xy = base_tpl.stop_xy[first_stop];
+        let e_xy = base_tpl.stop_xy[last_stop];
+        let mid_idx = (first_stop + last_stop) / 2;
+        let mid_xy = base_tpl.stop_xy[mid_idx];
+
+        let valid_trimmed = |tpl: &PrecomputedLineTemplate| -> bool {
+            tpl.length_m < base_tpl.length_m * 0.88 && tpl.stop_xy.len() >= 4
+        };
+
+        // Reuse an already-cached trimmed corridor ONLY when it satisfies the exact same
+        // shortening (>= 12%) and stop-count (>= 4) invariants as newly synthesized templates!
+        for c in corridors.iter() {
+            let same_ends = (c.start_xy.distance_to(s_xy) < 350.0 && c.end_xy.distance_to(e_xy) < 350.0)
+                || (c.start_xy.distance_to(e_xy) < 350.0 && c.end_xy.distance_to(s_xy) < 350.0);
+            if same_ends && c.id != base_cid {
+                if let Some(tpl) = self.get(c.id, mode) {
+                    if valid_trimmed(tpl) {
+                        return Some(c.id);
+                    }
+                }
+            }
+        }
+
+        let base_corr = corridors.get(base_cid)?;
+        let mut hub_points = Vec::new();
+        if last_stop - first_stop >= 4
+            && s_xy.distance_to(mid_xy) >= 350.0
+            && e_xy.distance_to(mid_xy) >= 350.0
+        {
+            hub_points.push(mid_xy);
+        }
+        let new_id = corridors.len();
+        let trimmed = CandidateCorridor {
+            id: new_id,
+            label: format!("{} Trim", base_corr.label),
+            role: base_corr.role,
+            start_xy: s_xy,
+            end_xy: e_xy,
+            length_m: s_xy.distance_to(e_xy),
+            daily_demand_score: base_corr.daily_demand_score,
+            approx_max_grade_pct: base_corr.approx_max_grade_pct,
+            hub_points,
+        };
+        let entry = build_corridor_cache_entry(
+            world,
+            &demand.patterns.zones,
+            self.city_span_m,
+            &self.scc_mask,
+            &self.node_catchment,
+            &trimmed,
+            allowed_modes,
+        );
+        let Some(new_tpl) = entry.0[mode as usize].as_ref() else {
+            return None;
+        };
+        if !valid_trimmed(new_tpl) {
+            return None;
+        }
+        self.templates.push(entry.0);
+        self.street_segments.push(entry.1);
+        self.zone_coverage.push(entry.2);
+        corridors.push(trimmed);
+        Some(new_id)
     }
 
     #[inline]

@@ -26,8 +26,16 @@ pub struct SimConfig {
     pub car_parking_overhead_s: f32,
     /// Equivalent time cost in seconds representing urban parking fee, fuel, and car ownership friction.
     pub car_monetary_equiv_s: f32,
-    /// Multinomial Logit scale parameter (in inverse minutes of generalized cost).
+    /// Multinomial Logit / upper-level Nested Logit scale parameter (in inverse minutes of generalized cost).
     pub mnl_theta_per_min: f32,
+    /// Two-level Nested Logit nesting scale parameter `mu_active in (0.25..=1.0]` for the
+    /// Active nest `{Walk, Bike}` (Ben-Akiva / McFadden 1978, eliminating IIA red-bus/blue-bus bias).
+    /// `0.65` corresponds to intra-nest correlation `rho = 1 - mu^2 ≈ 0.58`; `1.0` recovers flat MNL.
+    #[serde(default = "default_active_nest_mu")]
+    pub active_nest_mu: f32,
+    /// Enable Vickrey (1969) / Small (1982) departure-time peak spreading in Meso equilibrium.
+    #[serde(default = "default_enable_peak_spreading")]
+    pub enable_peak_spreading: bool,
     /// Value-of-time multiplier for walking discomfort relative to in-vehicle car time.
     pub walk_discomfort_mult: f32,
     /// Urban cycling speed in m/s (~15.5 km/h).
@@ -92,6 +100,14 @@ fn default_car_unavailable_penalty_s() -> f32 {
     1020.0
 }
 
+fn default_active_nest_mu() -> f32 {
+    0.65
+}
+
+fn default_enable_peak_spreading() -> bool {
+    true
+}
+
 impl Default for SimConfig {
     fn default() -> Self {
         Self {
@@ -105,6 +121,8 @@ impl Default for SimConfig {
             car_parking_overhead_s: 240.0,
             car_monetary_equiv_s: 630.0,
             mnl_theta_per_min: 0.18,
+            active_nest_mu: default_active_nest_mu(),
+            enable_peak_spreading: default_enable_peak_spreading(),
             walk_discomfort_mult: 1.35,
             bike_speed_mps: default_bike_speed_mps(),
             max_bike_dist_m: default_max_bike_dist_m(),

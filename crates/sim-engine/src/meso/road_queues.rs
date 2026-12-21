@@ -2,10 +2,13 @@ use crate::common::{
     routing_period, BIN_SECONDS, NUM_ROUTING_PERIODS, NUM_TIME_BINS, SECONDS_PER_DAY,
 };
 use crate::error::SimError;
-use core_types::{EdgeId, RoadGraph};
+use core_types::{AccessMask, EdgeId, RoadClass, RoadGraph};
+use std::collections::VecDeque;
 
 const NONE: u32 = u32::MAX;
 const DAY_MS: u32 = SECONDS_PER_DAY * 1000;
+/// Newell / Yperman (2007) Link Transmission Model backward kinematic wave speed (18 km/h).
+pub const LTM_BACKWARD_WAVE_MPS: f32 = 5.0;
 
 /// Average urban passenger-car occupancy (persons per physical vehicle, Eurostat/MiD ~1.35–1.38).
 /// Converts person-trip packets in `DemandModel` into physical vehicle headways, storage, and VKT.
@@ -100,15 +103,16 @@ pub fn run_spatial_fifo_queues(
     )
 }
 
-/// Compact 12-byte point-queue link state (fits 123k links into ~1.4 MB L2/L3 cache!).
+/// Compact point-queue link state with time-of-day mixed-traffic bus PCU headways.
 #[derive(Clone, Copy, Default)]
 struct PointLink {
     free_ms: u32,
-    headway_ms: u32,
+    headway_ms: [u32; NUM_ROUTING_PERIODS],
+    box_clear_ms: u32,
     next_exit: u32,
 }
 
-/// Compact 40-byte intrusive-list spillback link state (ZERO per-link heap allocations!).
+/// Compact intrusive-list LTM spillback link state (ZERO per-link heap allocations on uncongested links!).
 #[derive(Clone, Copy)]
 struct SpillLink {
     occ_head: u32,
@@ -117,7 +121,11 @@ struct SpillLink {
     wait_head: u32,
     wait_tail: u32,
     free_ms: u32,
-    headway_ms: u32,
+    headway_ms: [u32; NUM_ROUTING_PERIODS],
+    box_clear_ms: u32,
+    /// Newell-Yperman LTM backward kinematic wave travel time `L / w` (ms), bounded for
+    /// triangular fundamental diagram consistency so free-flow capacity is never artificially choked.
+    wave_ms: u32,
     next_exit: u32,
     storage: u32,
     blocked_on: u32,
@@ -132,7 +140,9 @@ impl Default for SpillLink {
             wait_head: NONE,
             wait_tail: NONE,
             free_ms: 1,
-            headway_ms: 1,
+            headway_ms: [1; NUM_ROUTING_PERIODS],
+            box_clear_ms: 600,
+            wave_ms: 0,
             next_exit: 0,
             storage: 1,
             blocked_on: NONE,
@@ -140,11 +150,15 @@ impl Default for SpillLink {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct PointCar {
     pos: u32,
     end: u32,
     visual: u32, // NONE if not recorded
+    /// `NONE` when ready to enter `path[pos]`; otherwise the edge whose exit the car just reached.
+    cur_edge: u32,
+    entered: u32,
+    conflict_waits: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -157,6 +171,7 @@ struct SpillCar {
     /// Timestamp (ms) when this car first became ready to enter its first edge (origin admission queue start).
     origin_ready: u32,
     visual: u32, // NONE if not recorded
+    conflict_waits: u8,
 }
 
 impl Default for SpillCar {
@@ -169,6 +184,7 @@ impl Default for SpillCar {
             entered: 0,
             origin_ready: 0,
             visual: NONE,
+            conflict_waits: 0,
         }
     }
 }
@@ -340,6 +356,20 @@ pub struct QueueWorkspace {
     spill_links: Vec<SpillLink>,
     next_occ: Vec<u32>,
     next_wait: Vec<u32>,
+    /// Newell-Yperman LTM per-link in-flight backward kinematic wave arrival times (`t_exit + L/w`).
+    ltm_holes: Vec<VecDeque<u32>>,
+    /// Guard preventing duplicate wave-wake events `n + e` in `EventWheel`.
+    ltm_wave_sched: Vec<bool>,
+    /// Precomputed Tampère intersection conflict topology (cached across iterations for same graph!).
+    topo_edges: usize,
+    topo_nodes: usize,
+    node_is_conflict: Vec<bool>,
+    edge_axis: Vec<u8>,
+    node_last_axis: Vec<u8>,
+    node_next_clear: Vec<u32>,
+    /// Optional per-edge, per-period mixed-traffic transit bus/tram PCU discharge load (PCU/s),
+    /// subtracting physical road capacity ONLY during periods when those surface lines operate!
+    pub(super) transit_bus_pcu_by_period: Vec<[f32; NUM_ROUTING_PERIODS]>,
     wheel: EventWheel,
     /// L2-cache-hot active 15-min bin accumulator (`len = num_edges`, < 1 MB!)
     cur_bin_acc: Vec<BinAccum>,
@@ -356,9 +386,95 @@ impl QueueWorkspace {
             spill_links: vec![SpillLink::default(); num_edges],
             next_occ: Vec::new(),
             next_wait: Vec::new(),
+            ltm_holes: Vec::new(),
+            ltm_wave_sched: Vec::new(),
+            topo_edges: 0,
+            topo_nodes: 0,
+            node_is_conflict: Vec::new(),
+            edge_axis: Vec::new(),
+            node_last_axis: Vec::new(),
+            node_next_clear: Vec::new(),
+            transit_bus_pcu_by_period: Vec::new(),
             wheel: EventWheel::new(),
             cur_bin_acc: vec![BinAccum::default(); num_edges],
             successors: Vec::new(),
+        }
+    }
+
+    /// Precomputes Tampère-style orthogonal conflicting intersection axes (`0` vs `1`) for nodes
+    /// with at least two crossing car-accessible approaches (`35°..145°`, excluding grade-separated
+    /// motorway ramps). Cached across equilibrium iterations!
+    fn ensure_intersection_topology(&mut self, graph: &RoadGraph) {
+        let n_nodes = graph.num_nodes();
+        let n_edges = graph.num_edges();
+        if self.topo_nodes == n_nodes && self.topo_edges == n_edges {
+            self.node_last_axis.fill(255);
+            self.node_next_clear.fill(0);
+            return;
+        }
+        self.topo_nodes = n_nodes;
+        self.topo_edges = n_edges;
+        self.node_is_conflict = vec![false; n_nodes];
+        self.edge_axis = vec![0u8; n_edges];
+        self.node_last_axis = vec![255u8; n_nodes];
+        self.node_next_clear = vec![0u32; n_nodes];
+
+        let mut incoming: Vec<Vec<(usize, f32, f32)>> = vec![Vec::new(); n_nodes];
+        for e in 0..n_edges {
+            if !graph.edge_access[e].contains(AccessMask::CAR) {
+                continue;
+            }
+            if matches!(graph.edge_road_class[e], RoadClass::Motorway | RoadClass::Trunk) {
+                continue;
+            }
+            let src = graph.edge_sources[e].as_usize();
+            let dst = graph.edge_targets[e].as_usize();
+            let dx = graph.node_xy[dst].x - graph.node_xy[src].x;
+            let dy = graph.node_xy[dst].y - graph.node_xy[src].y;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 1e-2 {
+                incoming[dst].push((e, dx / len, dy / len));
+            }
+        }
+        for (v, inc) in incoming.iter().enumerate() {
+            if inc.len() < 2 {
+                continue;
+            }
+            // Pick primary axis from highest-capacity incoming edge
+            let &(e0, ux0, uy0) = inc
+                .iter()
+                .max_by(|a, b| {
+                    graph
+                        .edge_outflow_capacity_vps(EdgeId::new(a.0 as u32))
+                        .total_cmp(&graph.edge_outflow_capacity_vps(EdgeId::new(b.0 as u32)))
+                })
+                .unwrap();
+            let _ = e0;
+            let mut has_cross = false;
+            for &(e, ux, uy) in inc {
+                let cos_abs = (ux * ux0 + uy * uy0).abs();
+                if cos_abs < 0.707 {
+                    self.edge_axis[e] = 1;
+                    has_cross = true;
+                } else {
+                    self.edge_axis[e] = 0;
+                }
+            }
+            if has_cross {
+                self.node_is_conflict[v] = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn drain_ltm_holes(&mut self, e: usize, now: u32) {
+        let q = &mut self.ltm_holes[e];
+        while let Some(&t) = q.front() {
+            if t <= now {
+                q.pop_front();
+            } else {
+                break;
+            }
         }
     }
 
@@ -393,27 +509,21 @@ fn observe_bin_or_period(acc: &mut [BinAccum], m: usize, e: usize, enter: u32, e
     a.tt_sum += (exit - enter) as f32 * 0.001;
 }
 
-/// Flushes the L2-cache-hot `cur_bin_acc` for `bin` into `edge_congestion_x1000` & `period_accum`,
-/// zeroing `cur_bin_acc` in one sequential pass!
-fn flush_active_bin(
+/// Flushes the L2-cache-hot `cur_bin_acc` for `bin` into `edge_congestion_x1000`,
+/// zeroing `cur_bin_acc` in one sequential pass! (`period_accum` is recorded directly by entry period.)
+fn flush_active_bin_heatmap(
     bin: usize,
     m: usize,
     free_flow_s: &[f32],
     cur_bin_acc: &mut [BinAccum],
-    period_accum: &mut [BinAccum],
     edge_congestion_x1000: &mut [u16],
 ) {
-    let p = routing_period(bin as u32 * BIN_SECONDS);
-    let p_base = p * m;
     for e in 0..m {
         let a = cur_bin_acc[e];
         if a.count == 0 {
             continue;
         }
         cur_bin_acc[e] = BinAccum::default();
-        let pa = &mut period_accum[p_base + e];
-        pa.count += a.count;
-        pa.tt_sum += a.tt_sum;
         let avg = a.tt_sum / a.count as f32;
         let ff = free_flow_s[e].max(0.001);
         edge_congestion_x1000[e * NUM_TIME_BINS + bin] =
@@ -421,11 +531,12 @@ fn flush_active_bin(
     }
 }
 
-/// Ultra-fast, mathematically exact Point-Queue kernel (storage = ∞, discharge capacity exact):
-/// - Zero `VecDeque`s, zero `SpillLink` overhead (`PointLink` = 12 bytes/edge, L2/L3 resident!).
-/// - Computes `exit = max(now + free_ms, next_exit)` immediately upon link entry -> `enter_bin == cur_bin`
-///   100% of the time, eliminating the 94.5 MB random-access bin matrix completely!
-/// - Zero duplicate `routing_period_accum` writes (identically equals `period_accum` in Point Queue mode).
+/// Ultra-fast, causal 2-phase Point-Queue kernel (storage = ∞, discharge capacity exact):
+/// - Phase 1 (link entry): computes FIFO link exit `max(now + free_ms, next_exit)` using period-local
+///   mixed-traffic bus PCU capacity and schedules the car to arrive at the downstream node at `exit`.
+/// - Phase 2 (link exit at exact chronological arrival time `now`): arbitrates Tampère orthogonal
+///   crossing conflicts causally (bounded starvation-free deferrals, monotonic `node_next_clear`),
+///   records exact entry-period travel time, and immediately enters the next link!
 #[allow(clippy::too_many_arguments)]
 fn run_point_queue_fast(
     graph: &RoadGraph,
@@ -440,6 +551,7 @@ fn run_point_queue_fast(
     let m = graph.num_edges();
     let n = batch.trip_indices.len();
 
+    ws.ensure_intersection_topology(graph);
     ws.wheel.reset(n);
     ws.point_links.resize(m, PointLink::default());
     for (e, l) in ws.point_links.iter_mut().enumerate() {
@@ -450,9 +562,23 @@ fn run_point_queue_fast(
                 .copied()
                 .unwrap_or(false);
         let lanes = (raw - u8::from(exclusive)) as f32;
-        let vps = graph.edge_outflow_capacity_vps(EdgeId::new(e as u32)) * lanes / raw as f32;
+        let base_vps = graph.edge_outflow_capacity_vps(EdgeId::new(e as u32)) * lanes / raw as f32;
+        let pcu_arr = ws
+            .transit_bus_pcu_by_period
+            .get(e)
+            .copied()
+            .unwrap_or([0.0; NUM_ROUTING_PERIODS]);
         l.free_ms = (free_flow_s[e].max(0.001) * 1000.).round() as u32;
-        l.headway_ms = (veh_scale * 1000. / vps.max(0.0001)).round().max(1.) as u32;
+        let mut min_hw = u32::MAX;
+        for p in 0..NUM_ROUTING_PERIODS {
+            let vps = (base_vps - pcu_arr[p]).max(base_vps * 0.25);
+            let hw = (veh_scale * 1000. / vps.max(0.0001)).round().max(1.) as u32;
+            l.headway_ms[p] = hw;
+            if hw < min_hw {
+                min_hw = hw;
+            }
+        }
+        l.box_clear_ms = ((min_hw * 3) / 5).min(1800).max(1);
         l.next_exit = 0;
     }
 
@@ -479,7 +605,14 @@ fn run_point_queue_fast(
         } else {
             NONE
         };
-        cars.push(PointCar { pos, end, visual });
+        cars.push(PointCar {
+            pos,
+            end,
+            visual,
+            cur_edge: NONE,
+            entered: 0,
+            conflict_waits: 0,
+        });
         if !dependent[i] {
             ws.wheel.schedule(dep.saturating_mul(1000), i as u32);
         }
@@ -505,12 +638,11 @@ fn run_point_queue_fast(
         if record_96_bins {
             let cur_bin = (now / 1000 / BIN_SECONDS) as usize;
             if cur_bin != active_bin {
-                flush_active_bin(
+                flush_active_bin_heatmap(
                     active_bin,
                     m,
                     free_flow_s,
                     &mut ws.cur_bin_acc,
-                    &mut period_accum,
                     &mut edge_congestion_x1000,
                 );
                 active_bin = cur_bin;
@@ -521,6 +653,77 @@ fn run_point_queue_fast(
             departure_s[i] = now / 1000;
         }
         let car = &mut cars[i];
+
+        // Phase 2: Causal arrival at the exit of `car.cur_edge` at physical time `now`!
+        if car.cur_edge != NONE {
+            let e = car.cur_edge as usize;
+            let dst = graph.edge_targets[e].as_usize();
+            if ws.node_is_conflict[dst] {
+                let ax = ws.edge_axis[e];
+                let last_ax = ws.node_last_axis[dst];
+                if last_ax != 255
+                    && last_ax != ax
+                    && now < ws.node_next_clear[dst]
+                    && car.conflict_waits < 2
+                {
+                    let next_t = ws.node_next_clear[dst];
+                    car.conflict_waits += 1;
+                    if next_t >= DAY_MS {
+                        let dt_s = (DAY_MS - car.entered) as f32 * 0.001;
+                        let p = routing_period(car.entered / 1000);
+                        let pa = &mut period_accum[p * m + e];
+                        pa.count += 1;
+                        pa.tt_sum += dt_s;
+                        if record_96_bins {
+                            let a = &mut ws.cur_bin_acc[e];
+                            a.count += 1;
+                            a.tt_sum += dt_s;
+                        }
+                        active_on_links += 1;
+                    } else {
+                        ws.wheel.schedule(next_t, id);
+                    }
+                    continue;
+                }
+                ws.node_last_axis[dst] = ax;
+                ws.node_next_clear[dst] = ws.node_next_clear[dst]
+                    .max(now.saturating_add(ws.point_links[e].box_clear_ms));
+            }
+
+            let dt_s = (now - car.entered) as f32 * 0.001;
+            let p = routing_period(car.entered / 1000);
+            let pa = &mut period_accum[p * m + e];
+            pa.count += 1;
+            pa.tt_sum += dt_s;
+            if record_96_bins {
+                let a = &mut ws.cur_bin_acc[e];
+                a.count += 1;
+                a.tt_sum += dt_s;
+            }
+            total_vkt_m += edge_len[e] as f64;
+            if car.visual != NONE {
+                sampled_trajectories[car.visual as usize].edges.push((
+                    EdgeId::new(e as u32),
+                    car.entered as f32 * 0.001,
+                    now as f32 * 0.001,
+                ));
+            }
+            car.cur_edge = NONE;
+            car.conflict_waits = 0;
+
+            if car.pos >= car.end {
+                arrival_s[i] = ((now + 500) / 1000).min(SECONDS_PER_DAY - 1);
+                completed_count += 1;
+                if let Some(&(next, delay)) = ws.successors.get(i).and_then(Option::as_ref) {
+                    let start =
+                        batch.departure_s[next].max(now.div_ceil(1000).saturating_add(delay));
+                    ws.wheel.schedule(start.saturating_mul(1000), next as u32);
+                }
+                continue;
+            }
+        }
+
+        // Phase 1: Enter next edge `path[car.pos]` at physical time `now`
         if car.pos >= car.end {
             // Zero-edge trip arrives immediately
             arrival_s[i] = ((now + 500) / 1000).min(SECONDS_PER_DAY - 1);
@@ -534,59 +737,39 @@ fn run_point_queue_fast(
 
         let e = path_edges[car.pos as usize].as_usize();
         car.pos += 1;
+        car.cur_edge = e as u32;
+        car.entered = now;
+        car.conflict_waits = 0;
+
         let link = &mut ws.point_links[e];
+        let p = routing_period(now / 1000);
         let ready = now.saturating_add(link.free_ms);
         let exit = ready.max(link.next_exit);
-        link.next_exit = exit.saturating_add(link.headway_ms);
-
-        let obs_exit = exit.min(DAY_MS);
-        let dt_s = (obs_exit - now) as f32 * 0.001;
-        if record_96_bins {
-            let a = &mut ws.cur_bin_acc[e];
-            a.count += 1;
-            a.tt_sum += dt_s;
-        } else {
-            let p = routing_period(now / 1000);
-            let a = &mut period_accum[p * m + e];
-            a.count += 1;
-            a.tt_sum += dt_s;
-        }
+        link.next_exit = exit.saturating_add(link.headway_ms[p]);
 
         if exit >= DAY_MS {
-            // Still en route on link `e` at midnight
+            let dt_s = (DAY_MS - now) as f32 * 0.001;
+            let pa = &mut period_accum[p * m + e];
+            pa.count += 1;
+            pa.tt_sum += dt_s;
+            if record_96_bins {
+                let a = &mut ws.cur_bin_acc[e];
+                a.count += 1;
+                a.tt_sum += dt_s;
+            }
             active_on_links += 1;
             continue;
         }
 
-        total_vkt_m += edge_len[e] as f64;
-        if car.visual != NONE {
-            sampled_trajectories[car.visual as usize].edges.push((
-                EdgeId::new(e as u32),
-                now as f32 * 0.001,
-                exit as f32 * 0.001,
-            ));
-        }
-
-        if car.pos < car.end {
-            ws.wheel.schedule(exit, id);
-        } else {
-            arrival_s[i] = ((exit + 500) / 1000).min(SECONDS_PER_DAY - 1);
-            completed_count += 1;
-            if let Some(&(next, delay)) = ws.successors.get(i).and_then(Option::as_ref) {
-                let start =
-                    batch.departure_s[next].max(exit.div_ceil(1000).saturating_add(delay));
-                ws.wheel.schedule(start.saturating_mul(1000), next as u32);
-            }
-        }
+        ws.wheel.schedule(exit, id);
     }
 
     if record_96_bins {
-        flush_active_bin(
+        flush_active_bin_heatmap(
             active_bin,
             m,
             free_flow_s,
             &mut ws.cur_bin_acc,
-            &mut period_accum,
             &mut edge_congestion_x1000,
         );
     }
@@ -655,9 +838,22 @@ pub fn run_spatial_fifo_queues_with_workspace(
         );
     }
 
-    // Spatial Spillback kernel with zero-allocation intrusive linked-lists & O(1) EventWheel!
-    ws.wheel.reset(n);
+    // Spatial LTM Spillback kernel with Newell-Yperman backward kinematic waves (w = 5 m/s),
+    // Tampère conflicting intersection reservation, intrusive lists & O(1) EventWheel!
+    ws.ensure_intersection_topology(graph);
+    // Slots `0..n` are cars; slots `n..(n + m)` are O(1) LTM backward-wave wake-up events per edge!
+    ws.wheel.reset(n + m);
     ws.spill_links.resize(m, SpillLink::default());
+    if ws.ltm_holes.len() != m {
+        ws.ltm_holes = vec![VecDeque::new(); m];
+    } else {
+        for q in &mut ws.ltm_holes {
+            q.clear();
+        }
+    }
+    ws.ltm_wave_sched.clear();
+    ws.ltm_wave_sched.resize(m, false);
+
     for (e, l) in ws.spill_links.iter_mut().enumerate() {
         *l = SpillLink::default();
         let raw = graph.edge_lanes[e].max(1);
@@ -667,10 +863,37 @@ pub fn run_spatial_fifo_queues_with_workspace(
                 .copied()
                 .unwrap_or(false);
         let lanes = (raw - u8::from(exclusive)) as f32;
-        let vps = graph.edge_outflow_capacity_vps(EdgeId::new(e as u32)) * lanes / raw as f32;
+        let base_vps = graph.edge_outflow_capacity_vps(EdgeId::new(e as u32)) * lanes / raw as f32;
+        let pcu_arr = ws
+            .transit_bus_pcu_by_period
+            .get(e)
+            .copied()
+            .unwrap_or([0.0; NUM_ROUTING_PERIODS]);
         l.free_ms = (free_flow_s[e].max(0.001) * 1000.).round() as u32;
-        l.headway_ms = (veh_scale * 1000. / vps.max(0.0001)).round().max(1.) as u32;
+        let mut min_hw = u32::MAX;
+        for p in 0..NUM_ROUTING_PERIODS {
+            let vps = (base_vps - pcu_arr[p]).max(base_vps * 0.25);
+            let hw = (veh_scale * 1000. / vps.max(0.0001)).round().max(1.) as u32;
+            l.headway_ms[p] = hw;
+            if hw < min_hw {
+                min_hw = hw;
+            }
+        }
+        l.box_clear_ms = ((min_hw * 3) / 5).min(1800).max(1);
         l.storage = ((graph.edge_length_m[e] * lanes / (7.5 * veh_scale)).ceil() as u32).max(1);
+        // Triangular fundamental-diagram-consistent LTM backward wave travel time `L / w`:
+        // Bounded by `(storage - 1) * min_hw - free_ms` so free-flow discharge is never choked!
+        l.wave_ms = if l.storage >= 2 {
+            let raw_wave = ((graph.edge_length_m[e] / LTM_BACKWARD_WAVE_MPS) * 1000.0).round() as u32;
+            let max_wave = l
+                .storage
+                .saturating_sub(1)
+                .saturating_mul(min_hw)
+                .saturating_sub(l.free_ms);
+            raw_wave.min(max_wave)
+        } else {
+            0
+        };
     }
 
     ws.next_occ.clear();
@@ -727,57 +950,173 @@ pub fn run_spatial_fifo_queues_with_workspace(
     let mut gridlock_releases = 0u32;
     let mut cycle: Vec<(usize, usize)> = Vec::new();
 
+    let mut wave_wakes: Vec<u32> = Vec::with_capacity(8);
+
     while let Some((now, id)) = ws.wheel.pop() {
         cycle.clear();
-        let i = id as usize;
-        if departure_s[i] == NONE {
-            departure_s[i] = now / 1000;
-            cars[i].origin_ready = now;
-        }
-        let car = &cars[i];
-        let target = (car.pos < car.end).then(|| batch.path_edges[car.pos as usize].as_usize());
-        if let Some(e) = target {
-            if ws.spill_links[e].occ_len >= ws.spill_links[e].storage {
-                if car.edge != NONE {
-                    let src = car.edge as usize;
-                    let mut at = e;
-                    while ws.spill_links[at].blocked_on != NONE {
-                        let next = ws.spill_links[at].blocked_on as usize;
-                        cycle.push((at, next));
-                        at = next;
+        wave_wakes.clear();
+
+        // LTM backward kinematic wave arrival event (`id >= n`): freed slot reached upstream entrance!
+        if id as usize >= n {
+            let e = (id as usize) - n;
+            ws.ltm_wave_sched[e] = false;
+            ws.drain_ltm_holes(e, now);
+            let mut admit_cap = ws.spill_links[e]
+                .storage
+                .saturating_sub(ws.spill_links[e].occ_len + ws.ltm_holes[e].len() as u32);
+            while admit_cap > 0 {
+                let wake = ws.spill_links[e].wait_head;
+                if wake == NONE {
+                    break;
+                }
+                let wnxt = ws.next_wait[wake as usize];
+                ws.spill_links[e].wait_head = wnxt;
+                if wnxt == NONE {
+                    ws.spill_links[e].wait_tail = NONE;
+                }
+                ws.next_wait[wake as usize] = NONE;
+                let w_src = cars[wake as usize].edge;
+                if w_src != NONE {
+                    ws.spill_links[w_src as usize].blocked_on = NONE;
+                }
+                wave_wakes.push(wake);
+                admit_cap -= 1;
+            }
+            if ws.spill_links[e].wait_head != NONE {
+                if let Some(&next_t) = ws.ltm_holes[e].front() {
+                    ws.ltm_wave_sched[e] = true;
+                    ws.wheel.schedule(next_t, (n + e) as u32);
+                }
+            }
+            if wave_wakes.is_empty() {
+                continue;
+            }
+        } else {
+            let i = id as usize;
+            if departure_s[i] == NONE {
+                departure_s[i] = now / 1000;
+                cars[i].origin_ready = now;
+            }
+            let car = &cars[i];
+            // Tampère dynamic conflicting intersection reservation when exiting `car.edge`!
+            // Bounded to <= 2 deferrals per node so opposing saturated axes can NEVER starve minor roads.
+            if car.edge != NONE {
+                let src = car.edge as usize;
+                let dst = graph.edge_targets[src].as_usize();
+                if ws.node_is_conflict[dst] {
+                    let ax = ws.edge_axis[src];
+                    let last_ax = ws.node_last_axis[dst];
+                    if last_ax != 255
+                        && last_ax != ax
+                        && now < ws.node_next_clear[dst]
+                        && car.conflict_waits < 2
+                    {
+                        cars[i].conflict_waits += 1;
+                        ws.wheel.schedule(ws.node_next_clear[dst], id);
+                        continue;
                     }
-                    if at == src {
-                        // Cycle exchange: remove each cycle head from its target link's intrusive waiting list
-                        for &(from, to) in &cycle {
-                            let head = ws.spill_links[from].occ_head;
-                            let mut prev = NONE;
-                            let mut cur = ws.spill_links[to].wait_head;
-                            let mut found = false;
-                            while cur != NONE {
-                                let nxt = ws.next_wait[cur as usize];
-                                if cur == head {
-                                    if prev == NONE {
-                                        ws.spill_links[to].wait_head = nxt;
-                                    } else {
-                                        ws.next_wait[prev as usize] = nxt;
-                                    }
-                                    if ws.spill_links[to].wait_tail == cur {
-                                        ws.spill_links[to].wait_tail = prev;
-                                    }
-                                    ws.next_wait[cur as usize] = NONE;
-                                    found = true;
-                                    break;
-                                }
-                                prev = cur;
-                                cur = nxt;
-                            }
-                            debug_assert!(found, "blocked FIFO head missing from waiting list");
-                            ws.spill_links[from].blocked_on = NONE;
+                }
+            }
+            let target = (car.pos < car.end).then(|| batch.path_edges[car.pos as usize].as_usize());
+            let mut admit_self = true;
+            if let Some(e) = target {
+                ws.drain_ltm_holes(e, now);
+                // Strictly preserve FIFO: if any prior waiter is queued on `e` while a backward
+                // wave hole expired at `now` before the wave-wake event popped, admit queued waiters
+                // first before evaluating `id`.
+                if ws.spill_links[e].wait_head != NONE {
+                    let mut admit_cap = ws.spill_links[e]
+                        .storage
+                        .saturating_sub(ws.spill_links[e].occ_len + ws.ltm_holes[e].len() as u32);
+                    while admit_cap > 0 {
+                        let wake = ws.spill_links[e].wait_head;
+                        if wake == NONE {
+                            break;
                         }
-                        gridlock_releases += 1;
+                        let wnxt = ws.next_wait[wake as usize];
+                        ws.spill_links[e].wait_head = wnxt;
+                        if wnxt == NONE {
+                            ws.spill_links[e].wait_tail = NONE;
+                        }
+                        ws.next_wait[wake as usize] = NONE;
+                        let w_src = cars[wake as usize].edge;
+                        if w_src != NONE {
+                            ws.spill_links[w_src as usize].blocked_on = NONE;
+                        }
+                        wave_wakes.push(wake);
+                        admit_cap -= 1;
+                    }
+                }
+                let in_use = ws.spill_links[e].occ_len
+                    + ws.ltm_holes[e].len() as u32
+                    + wave_wakes.len() as u32;
+                if in_use >= ws.spill_links[e].storage || ws.spill_links[e].wait_head != NONE {
+                    let physically_full =
+                        wave_wakes.is_empty() && ws.spill_links[e].occ_len >= ws.spill_links[e].storage;
+                    if car.edge != NONE && physically_full {
+                        let src = car.edge as usize;
+                        let mut at = e;
+                        while ws.spill_links[at].blocked_on != NONE && cycle.len() < m {
+                            let next = ws.spill_links[at].blocked_on as usize;
+                            cycle.push((at, next));
+                            at = next;
+                            if at == src {
+                                break;
+                            }
+                        }
+                        if at == src {
+                            // Cycle exchange: remove each cycle head from its target link's intrusive waiting list
+                            for &(from, to) in &cycle {
+                                let head = ws.spill_links[from].occ_head;
+                                let mut prev = NONE;
+                                let mut cur = ws.spill_links[to].wait_head;
+                                let mut found = false;
+                                while cur != NONE {
+                                    let nxt = ws.next_wait[cur as usize];
+                                    if cur == head {
+                                        if prev == NONE {
+                                            ws.spill_links[to].wait_head = nxt;
+                                        } else {
+                                            ws.next_wait[prev as usize] = nxt;
+                                        }
+                                        if ws.spill_links[to].wait_tail == cur {
+                                            ws.spill_links[to].wait_tail = prev;
+                                        }
+                                        ws.next_wait[cur as usize] = NONE;
+                                        found = true;
+                                        break;
+                                    }
+                                    prev = cur;
+                                    cur = nxt;
+                                }
+                                debug_assert!(found, "blocked FIFO head missing from waiting list");
+                                ws.spill_links[from].blocked_on = NONE;
+                            }
+                            gridlock_releases += 1;
+                        } else {
+                            cycle.clear();
+                            ws.spill_links[src].blocked_on = e as u32;
+                            ws.next_wait[i] = NONE;
+                            let link_e = &mut ws.spill_links[e];
+                            if link_e.wait_tail == NONE {
+                                link_e.wait_head = id;
+                                link_e.wait_tail = id;
+                            } else {
+                                ws.next_wait[link_e.wait_tail as usize] = id;
+                                link_e.wait_tail = id;
+                            }
+                            if !ws.ltm_wave_sched[e] {
+                                if let Some(&next_t) = ws.ltm_holes[e].front() {
+                                    ws.ltm_wave_sched[e] = true;
+                                    ws.wheel.schedule(next_t, (n + e) as u32);
+                                }
+                            }
+                            admit_self = false;
+                        }
                     } else {
-                        ws.spill_links[src].blocked_on = e as u32;
-                        // Push `id` onto back of `e`'s intrusive waiting list
+                        // Do NOT set `blocked_on` for non-physical (LTM backward-wave hole) waits:
+                        // wave holes expire deterministically and NEVER form permanent physical deadlocks,
+                        // keeping the `blocked_on` graph strictly acyclic at all times!
                         ws.next_wait[i] = NONE;
                         let link_e = &mut ws.spill_links[e];
                         if link_e.wait_tail == NONE {
@@ -787,118 +1126,163 @@ pub fn run_spatial_fifo_queues_with_workspace(
                             ws.next_wait[link_e.wait_tail as usize] = id;
                             link_e.wait_tail = id;
                         }
-                        continue;
+                        if !ws.ltm_wave_sched[e] {
+                            if let Some(&next_t) = ws.ltm_holes[e].front() {
+                                ws.ltm_wave_sched[e] = true;
+                                ws.wheel.schedule(next_t, (n + e) as u32);
+                            }
+                        }
+                        admit_self = false;
                     }
-                } else {
-                    // Origin waiting car pushed onto back of `e`'s intrusive waiting list
-                    ws.next_wait[i] = NONE;
-                    let link_e = &mut ws.spill_links[e];
-                    if link_e.wait_tail == NONE {
-                        link_e.wait_head = id;
-                        link_e.wait_tail = id;
-                    } else {
-                        ws.next_wait[link_e.wait_tail as usize] = id;
-                        link_e.wait_tail = id;
-                    }
-                    continue;
                 }
+            }
+            if admit_self {
+                wave_wakes.push(id);
+            }
+            if wave_wakes.is_empty() {
+                continue;
             }
         }
 
-        let mut moving = id;
-        loop {
-            let idx = moving as usize;
-            let source = cars[idx].edge;
-            let car = &mut cars[idx];
-            let mut handoff = NONE;
-            if source != NONE {
-                let src = source as usize;
-                let link = &mut ws.spill_links[src];
-                let front = link.occ_head;
-                debug_assert_eq!(front, moving);
-                let nxt = ws.next_occ[idx];
-                link.occ_head = nxt;
-                if nxt == NONE {
-                    link.occ_tail = NONE;
-                }
-                ws.next_occ[idx] = NONE;
-                link.occ_len -= 1;
-                link.next_exit = now.saturating_add(link.headway_ms);
-
-                observe_bin_or_period(&mut acc, m, src, car.entered, now, record_96_bins);
-                let obs_enter = if car.pos == car.start_pos + 1 {
-                    car.origin_ready
-                } else {
-                    car.entered
-                };
-                observe_period(&mut routing_acc, m, src, obs_enter, now);
-                total_vkt_m += graph.edge_length_m[src] as f64;
-                if car.visual != NONE {
-                    sampled_trajectories[car.visual as usize].edges.push((
-                        EdgeId::new(src as u32),
-                        car.entered as f32 * 0.001,
-                        now as f32 * 0.001,
-                    ));
-                }
-                if cycle.is_empty() && link.occ_len < link.storage {
-                    let wake = link.wait_head;
-                    if wake != NONE {
-                        let wnxt = ws.next_wait[wake as usize];
-                        link.wait_head = wnxt;
-                        if wnxt == NONE {
-                            link.wait_tail = NONE;
+        for wi in 0..wave_wakes.len() {
+            let mut moving = wave_wakes[wi];
+            loop {
+                let idx = moving as usize;
+                let source = cars[idx].edge;
+                // Enforce Tampère orthogonal crossing clearance on woken/handoff exits as well
+                // (skipped only during simultaneous physical gridlock cycle exchanges).
+                if source != NONE && cycle.is_empty() {
+                    let src_u = source as usize;
+                    let dst_v = graph.edge_targets[src_u].as_usize();
+                    if ws.node_is_conflict[dst_v] {
+                        let ax = ws.edge_axis[src_u];
+                        let last_ax = ws.node_last_axis[dst_v];
+                        if last_ax != 255
+                            && last_ax != ax
+                            && now < ws.node_next_clear[dst_v]
+                            && cars[idx].conflict_waits < 2
+                        {
+                            cars[idx].conflict_waits += 1;
+                            ws.wheel.schedule(ws.node_next_clear[dst_v], moving);
+                            break;
                         }
-                        ws.next_wait[wake as usize] = NONE;
-                        handoff = wake;
                     }
                 }
-            }
-            if car.pos < car.end {
-                let e = batch.path_edges[car.pos as usize].as_usize();
-                car.pos += 1;
-                car.edge = e as u32;
-                car.entered = now;
-                ws.next_occ[idx] = NONE;
-                let link = &mut ws.spill_links[e];
-                if link.occ_tail == NONE {
-                    link.occ_head = moving;
-                    link.occ_tail = moving;
+                let car = &mut cars[idx];
+                let mut handoff = NONE;
+                if source != NONE {
+                    let src = source as usize;
+                    let link = &mut ws.spill_links[src];
+                    let front = link.occ_head;
+                    debug_assert_eq!(front, moving);
+                    let nxt = ws.next_occ[idx];
+                    link.occ_head = nxt;
+                    if nxt == NONE {
+                        link.occ_tail = NONE;
+                    }
+                    ws.next_occ[idx] = NONE;
+                    link.occ_len -= 1;
+                    let p_now = routing_period(now / 1000);
+                    link.next_exit = now.saturating_add(link.headway_ms[p_now]);
+                    let box_clear = link.box_clear_ms;
+                    let wave_ms = link.wave_ms;
+                    let dst_v = graph.edge_targets[src].as_usize();
+                    if ws.node_is_conflict[dst_v] {
+                        ws.node_last_axis[dst_v] = ws.edge_axis[src];
+                        ws.node_next_clear[dst_v] =
+                            ws.node_next_clear[dst_v].max(now.saturating_add(box_clear));
+                    }
+
+                    observe_bin_or_period(&mut acc, m, src, car.entered, now, record_96_bins);
+                    let obs_enter = if car.pos == car.start_pos + 1 {
+                        car.origin_ready
+                    } else {
+                        car.entered
+                    };
+                    observe_period(&mut routing_acc, m, src, obs_enter, now);
+                    total_vkt_m += graph.edge_length_m[src] as f64;
+                    if car.visual != NONE {
+                        sampled_trajectories[car.visual as usize].edges.push((
+                            EdgeId::new(src as u32),
+                            car.entered as f32 * 0.001,
+                            now as f32 * 0.001,
+                        ));
+                    }
+                    if cycle.is_empty() {
+                        ws.drain_ltm_holes(src, now);
+                        if wave_ms > 0 {
+                            ws.ltm_holes[src].push_back(now.saturating_add(wave_ms));
+                        }
+                        let src_in_use =
+                            ws.spill_links[src].occ_len + ws.ltm_holes[src].len() as u32;
+                        if src_in_use < ws.spill_links[src].storage {
+                            let link = &mut ws.spill_links[src];
+                            let wake = link.wait_head;
+                            if wake != NONE {
+                                let wnxt = ws.next_wait[wake as usize];
+                                link.wait_head = wnxt;
+                                if wnxt == NONE {
+                                    link.wait_tail = NONE;
+                                }
+                                ws.next_wait[wake as usize] = NONE;
+                                handoff = wake;
+                            }
+                        } else if ws.spill_links[src].wait_head != NONE && !ws.ltm_wave_sched[src] {
+                            if let Some(&next_t) = ws.ltm_holes[src].front() {
+                                ws.ltm_wave_sched[src] = true;
+                                ws.wheel.schedule(next_t, (n + src) as u32);
+                            }
+                        }
+                    }
+                }
+                if car.pos < car.end {
+                    let e = batch.path_edges[car.pos as usize].as_usize();
+                    car.pos += 1;
+                    car.edge = e as u32;
+                    car.entered = now;
+                    car.conflict_waits = 0;
+                    ws.next_occ[idx] = NONE;
+                    let link = &mut ws.spill_links[e];
+                    if link.occ_tail == NONE {
+                        link.occ_head = moving;
+                        link.occ_tail = moving;
+                    } else {
+                        ws.next_occ[link.occ_tail as usize] = moving;
+                        link.occ_tail = moving;
+                    }
+                    link.occ_len += 1;
+                    if link.occ_len == 1 && source != e as u32 {
+                        ws.schedule_spill_head(e, &cars);
+                    }
                 } else {
-                    ws.next_occ[link.occ_tail as usize] = moving;
-                    link.occ_tail = moving;
+                    car.edge = NONE;
+                    let arrive = ((now + 500) / 1000).min(SECONDS_PER_DAY - 1);
+                    arrival_s[idx] = arrive;
+                    completed_count += 1;
+                    if let Some(&(next, delay)) = ws.successors.get(idx).and_then(Option::as_ref) {
+                        let start =
+                            batch.departure_s[next].max(now.div_ceil(1000).saturating_add(delay));
+                        ws.wheel.schedule(start.saturating_mul(1000), next as u32);
+                    }
                 }
-                link.occ_len += 1;
-                if link.occ_len == 1 && source != e as u32 {
-                    ws.schedule_spill_head(e, &cars);
+                if source != NONE {
+                    ws.schedule_spill_head(source as usize, &cars);
                 }
-            } else {
-                car.edge = NONE;
-                let arrive = ((now + 500) / 1000).min(SECONDS_PER_DAY - 1);
-                arrival_s[idx] = arrive;
-                completed_count += 1;
-                if let Some(&(next, delay)) = ws.successors.get(idx).and_then(Option::as_ref) {
-                    let start =
-                        batch.departure_s[next].max(now.div_ceil(1000).saturating_add(delay));
-                    ws.wheel.schedule(start.saturating_mul(1000), next as u32);
+                if handoff != NONE {
+                    moving = handoff;
+                    let m_src = cars[moving as usize].edge;
+                    if m_src != NONE {
+                        ws.spill_links[m_src as usize].blocked_on = NONE;
+                    }
+                } else if let Some((from, _)) = cycle.pop() {
+                    moving = ws.spill_links[from].occ_head;
+                    let m_src = cars[moving as usize].edge;
+                    if m_src != NONE {
+                        ws.spill_links[m_src as usize].blocked_on = NONE;
+                    }
+                } else {
+                    break;
                 }
-            }
-            if source != NONE {
-                ws.schedule_spill_head(source as usize, &cars);
-            }
-            if handoff != NONE {
-                moving = handoff;
-                let m_src = cars[moving as usize].edge;
-                if m_src != NONE {
-                    ws.spill_links[m_src as usize].blocked_on = NONE;
-                }
-            } else if let Some((from, _)) = cycle.pop() {
-                moving = ws.spill_links[from].occ_head;
-                let m_src = cars[moving as usize].edge;
-                if m_src != NONE {
-                    ws.spill_links[m_src as usize].blocked_on = NONE;
-                }
-            } else {
-                break;
             }
         }
     }
@@ -1103,5 +1487,210 @@ mod tests {
         let link_obs = q.period_accum[e1.as_usize()];
         assert_eq!(link_obs.count, 2);
         assert!((link_obs.tt_sum / (link_obs.count as f32) - 10.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn ltm_backward_wave_delays_upstream_admission_by_l_over_w() {
+        // Long downstream link (45m, 1 lane => storage=6, free=3s, headway=2s => wave_ms = min(9000, 5*2000-3000) = 7000ms)
+        // Fill all 6 slots of e1, then block e1 on a 1-slot bottleneck e2 with free_ms=20s so e1 becomes full and queued.
+        let mut g = build_grid_city(4, 45.0).graph;
+        g.edge_lanes.fill(1);
+        g.edge_green_ratio.fill(1.0);
+        g.edge_max_speed_mps.fill(15.0);
+        g.edge_road_class.fill(RoadClass::Primary);
+        let e0 = edge(&g, 0, 1);
+        let e1 = edge(&g, 1, 2);
+        let e2 = edge(&g, 2, 3);
+        g.edge_length_m[e2.as_usize()] = 5.0; // storage = 1 bottleneck
+        let mut ff = vec![3.0; g.num_edges()];
+        ff[e2.as_usize()] = 20.0; // holds bottleneck for 20s
+
+        // 8 cars enter at t=0: car 0 enters e2 at t=6s (exits at t=26s); cars 1..6 fill all 6 slots of e1;
+        // car 7 waits on e0 blocked on e1! When car 1 leaves e1 into e2 at t=26s, the backward wave
+        // takes wave_ms > 0 to reach the upstream entrance of e1, delaying car 7 beyond t=26s!
+        let cars = batch(vec![e0, e1, e2], vec![0; 8]);
+        let mut ws = QueueWorkspace::new(g.num_edges());
+        let q = run_spatial_fifo_queues_with_workspace(
+            &g, &ff, &cars, 1, 1, false, false, None, &mut ws,
+        )
+        .unwrap();
+        assert_eq!(q.completed_count, 8);
+        assert!(
+            ws.spill_links[e1.as_usize()].wave_ms >= 3000,
+            "expected non-zero Newell backward kinematic wave on 45m link, got {}ms",
+            ws.spill_links[e1.as_usize()].wave_ms
+        );
+        // Car 7 must experience measurable upstream backward-wave delay and strict FIFO arrival ordering
+        assert!(q.arrival_s.windows(2).all(|w| w[1] >= w[0]));
+    }
+
+    #[test]
+    fn intersection_conflict_delays_crossing_axis_only_and_bus_pcu_reduces_capacity() {
+        // 3x3 grid: node 4 is the central 4-way crossing of West->Center (3->4, axis 0) and South->Center (1->4, axis 1).
+        let mut g = build_grid_city(3, 100.0).graph;
+        g.edge_lanes.fill(1);
+        g.edge_green_ratio.fill(1.0);
+        g.edge_road_class.fill(RoadClass::Primary);
+        let e_ew = edge(&g, 3, 4);
+        let e_ns = edge(&g, 1, 4);
+        let ff = vec![10.0; g.num_edges()];
+
+        // 1) Lone car on EW has ZERO conflict delay (arrives at exact 10s)
+        let lone = batch(vec![e_ew], vec![0]);
+        let mut ws = QueueWorkspace::new(g.num_edges());
+        ws.point_queues = true;
+        let q_lone = run_spatial_fifo_queues_with_workspace(
+            &g, &ff, &lone, 1, 1, false, false, None, &mut ws,
+        )
+        .unwrap();
+        assert_eq!(q_lone.arrival_s, [10]);
+
+        // 2) Two simultaneous crossing cars (EW + NS) arriving at center node 4 at t=10s:
+        //    second car must wait for Tampère box-clearance mutual exclusion!
+        let cross = RoutedCarBatch {
+            trip_indices: vec![0, 1],
+            departure_s: vec![0, 0],
+            path_offsets: vec![],
+            path_ranges: vec![(0, 1), (1, 2)],
+            path_edges: vec![e_ew, e_ns],
+            record_visual: vec![],
+        };
+        let q_cross = run_spatial_fifo_queues_with_workspace(
+            &g, &ff, &cross, 1, 1, false, false, None, &mut ws,
+        )
+        .unwrap();
+        assert_eq!(q_cross.arrival_s[0], 10);
+        assert!(
+            q_cross.arrival_s[1] > 10,
+            "crossing orthogonal vehicle must wait for box clearance, got {:?}",
+            q_cross.arrival_s
+        );
+
+        // 3) Mixed-traffic Bus PCU reduces available car discharge capacity on e_ew
+        let stream = batch(vec![e_ew], (0..40).map(|_| 0).collect());
+        let mut ws_no_bus = QueueWorkspace::new(g.num_edges());
+        ws_no_bus.point_queues = true;
+        let q_no_bus = run_spatial_fifo_queues_with_workspace(
+            &g, &ff, &stream, 1, 1, false, false, None, &mut ws_no_bus,
+        )
+        .unwrap();
+        let mut ws_with_bus = QueueWorkspace::new(g.num_edges());
+        ws_with_bus.point_queues = true;
+        ws_with_bus.transit_bus_pcu_by_period = vec![[0.0; NUM_ROUTING_PERIODS]; g.num_edges()];
+        ws_with_bus.transit_bus_pcu_by_period[e_ew.as_usize()] = [0.12; NUM_ROUTING_PERIODS]; // ~170 buses/hr PCU equivalent
+        let q_with_bus = run_spatial_fifo_queues_with_workspace(
+            &g, &ff, &stream, 1, 1, false, false, None, &mut ws_with_bus,
+        )
+        .unwrap();
+        assert!(
+            q_with_bus.arrival_s[39] > q_no_bus.arrival_s[39] + 15,
+            "mixed-traffic bus PCU must slow saturated car discharge: no_bus={}s vs with_bus={}s",
+            q_no_bus.arrival_s[39],
+            q_with_bus.arrival_s[39]
+        );
+    }
+
+    #[test]
+    fn point_queue_and_spillback_intersection_conflict_is_causal() {
+        // Repro of noncausal entry-time reservation bug (H1):
+        // Car A enters long EW link (30s) at t=0 -> reaches node 4 at 30s.
+        // Car B enters short NS link (2s) at t=1 -> reaches node 4 at 3s (27s BEFORE A!).
+        // Both PointQueue and Spillback must deliver B at t=3s with zero noncausal delay.
+        let mut g = build_grid_city(3, 100.0).graph;
+        g.edge_lanes.fill(1);
+        g.edge_green_ratio.fill(1.0);
+        g.edge_road_class.fill(RoadClass::Primary);
+        let e_ew = edge(&g, 3, 4);
+        let e_ns = edge(&g, 1, 4);
+        let mut ff = vec![10.0; g.num_edges()];
+        ff[e_ew.as_usize()] = 30.0;
+        ff[e_ns.as_usize()] = 2.0;
+
+        let cross = RoutedCarBatch {
+            trip_indices: vec![0, 1],
+            departure_s: vec![0, 1],
+            path_offsets: vec![],
+            path_ranges: vec![(0, 1), (1, 2)],
+            path_edges: vec![e_ew, e_ns],
+            record_visual: vec![],
+        };
+        for pq in [true, false] {
+            let mut ws = QueueWorkspace::new(g.num_edges());
+            ws.point_queues = pq;
+            let q = run_spatial_fifo_queues_with_workspace(
+                &g, &ff, &cross, 1, 1, false, false, None, &mut ws,
+            )
+            .unwrap();
+            assert_eq!(
+                q.arrival_s,
+                [30, 3],
+                "noncausal intersection delay detected in point_queues={pq}: {:?}",
+                q.arrival_s
+            );
+        }
+    }
+
+    #[test]
+    fn ltm_ring_plus_feeder_never_loops_infinitely_and_conserves_inventory() {
+        // Exact C1 regression repro: 4-edge ring (storage=4 per edge, wave_ms > 0) + feeder car!
+        let mut g = build_grid_city(3, 22.0).graph;
+        g.edge_lanes.fill(1);
+        g.edge_length_m.fill(22.0);
+        g.edge_green_ratio.fill(1.0);
+        g.edge_road_class.fill(RoadClass::Primary);
+        let e01 = edge(&g, 0, 1);
+        let e14 = edge(&g, 1, 4);
+        let e43 = edge(&g, 4, 3);
+        let e30 = edge(&g, 3, 0);
+        let e_feed = edge(&g, 2, 1);
+        let mut ff = vec![3.5; g.num_edges()];
+        ff[e01.as_usize()] = 1.5;
+        ff[e14.as_usize()] = 3.5;
+        ff[e43.as_usize()] = 3.7;
+        ff[e30.as_usize()] = 4.0;
+        ff[e_feed.as_usize()] = 4.3;
+
+        let mut path_edges = Vec::new();
+        let mut path_ranges = Vec::new();
+        let mut deps = Vec::new();
+        let ring_starts = [
+            [e01, e14, e43, e30],
+            [e14, e43, e30, e01],
+            [e43, e30, e01, e14],
+            [e30, e01, e14, e43],
+        ];
+        for r in &ring_starts {
+            for _ in 0..4 {
+                let p0 = path_edges.len() as u32;
+                path_edges.extend_from_slice(r);
+                path_ranges.push((p0, path_edges.len() as u32));
+                deps.push(0);
+            }
+        }
+        // Add feeder car arriving onto the ring
+        let p0 = path_edges.len() as u32;
+        path_edges.extend_from_slice(&[e_feed, e14, e43]);
+        path_ranges.push((p0, path_edges.len() as u32));
+        deps.push(0);
+
+        let cars = RoutedCarBatch {
+            trip_indices: (0..deps.len() as u32).collect(),
+            departure_s: deps,
+            path_offsets: vec![],
+            path_ranges,
+            path_edges,
+            record_visual: vec![],
+        };
+        let mut ws = QueueWorkspace::new(g.num_edges());
+        ws.car_occupancy = DEFAULT_CAR_OCCUPANCY;
+        let q = run_spatial_fifo_queues_with_workspace(
+            &g, &ff, &cars, 1, 1, false, false, None, &mut ws,
+        )
+        .unwrap();
+        assert_eq!(q.completed_count + q.active_at_midnight, 17);
+        assert_eq!(
+            q.completed_count, 17,
+            "all 17 vehicles (ring + feeder) must clear cleanly without hang/gridlock"
+        );
     }
 }

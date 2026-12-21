@@ -1,8 +1,9 @@
 use crate::common::{
-    bike_generalized_cost_min, car_cordon_toll_min, car_generalized_cost_with_parking_min,
-    mnl_choose_4mode, routing_period, transit_generalized_cost_min, walk_generalized_cost_min,
-    LineRidershipSummary, ParkingDensityGrid, SimConfig, SimMetrics, TravelMode,
-    NUM_ROUTING_PERIODS, NUM_TIME_BINS, SECONDS_PER_DAY,
+    agent_vot_class, bike_generalized_cost_min, car_cordon_toll_min,
+    car_generalized_cost_with_parking_vot_min, nested_logit_choose_4mode, routing_period,
+    transit_generalized_cost_vot_min, walk_generalized_cost_min, LineRidershipSummary,
+    ParkingDensityGrid, SimConfig, SimMetrics, TravelMode, NUM_ROUTING_PERIODS, NUM_TIME_BINS,
+    SECONDS_PER_DAY, VOT_CLASS_MULTS,
 };
 use crate::error::SimError;
 use crate::meso::road_queues::{
@@ -578,6 +579,69 @@ pub fn run_meso_simulation_with_transit_and_cache(
     let mut queue_ws = QueueWorkspace::new(num_edges);
     queue_ws.point_queues = config.point_queues;
     queue_ws.car_occupancy = super::road_queues::DEFAULT_CAR_OCCUPANCY;
+    // Physical time-of-day mixed-traffic transit bus/tram road occupancy (HCM PCU: Bus=2.5, mixed Tram=3.5):
+    // Consumes road outflow capacity ONLY during routing periods when each line operates, and ONLY on
+    // edges where the line shares general-traffic lanes (`!dedicated_lane || raw_lanes <= 1`).
+    if let Some(tnet) = transit {
+        const PERIOD_BOUNDS: [(u32, u32); NUM_ROUTING_PERIODS] = [
+            (0, 21_600),
+            (21_600, 36_000),
+            (36_000, 54_000),
+            (54_000, 68_400),
+            (68_400, 79_200),
+            (79_200, 86_400),
+        ];
+        let mut bus_pcu = vec![[0.0f32; NUM_ROUTING_PERIODS]; num_edges];
+        let mut any_pcu = false;
+        for line in &tnet.lines {
+            if line.mode == transit_model::TransitMode::Metro {
+                continue;
+            }
+            let pcu = if line.mode == transit_model::TransitMode::Tram {
+                3.5f32
+            } else {
+                2.5f32
+            };
+            let mut add_by_p = [0.0f32; NUM_ROUTING_PERIODS];
+            if !line.timetable.is_empty() {
+                for run in &line.timetable {
+                    if let Some(first) = run.first() {
+                        if first[1] < SECONDS_PER_DAY {
+                            let p = routing_period(first[1]);
+                            let dur_s = (PERIOD_BOUNDS[p].1 - PERIOD_BOUNDS[p].0) as f32;
+                            add_by_p[p] += pcu / dur_s;
+                        }
+                    }
+                }
+            } else {
+                for (p, &(s0, s1)) in PERIOD_BOUNDS.iter().enumerate() {
+                    let deps = line.service.departures_between(s0, s1);
+                    if deps > 0.0 {
+                        add_by_p[p] = pcu * deps / ((s1 - s0) as f32);
+                    }
+                }
+            }
+            for &eid in line.forward_edges.iter().chain(line.reverse_edges.iter()) {
+                let ei = eid.as_usize();
+                if ei >= num_edges {
+                    continue;
+                }
+                // Skip PCU on multi-lane edges where a dedicated lane already removed 1 full car lane.
+                if line.dedicated_lane && graph.edge_lanes[ei] > 1 {
+                    continue;
+                }
+                for p in 0..NUM_ROUTING_PERIODS {
+                    if add_by_p[p] > 0.0 {
+                        bus_pcu[ei][p] += add_by_p[p];
+                        any_pcu = true;
+                    }
+                }
+            }
+        }
+        if any_pcu {
+            queue_ws.transit_bus_pcu_by_period = bus_pcu;
+        }
+    }
     // Reusable deduplicated car-batch buffers across equilibrium iterations (L3-cache-resident!)
     let mut car_batch = RoutedCarBatch {
         trip_indices: Vec::with_capacity(num_trips / 2),
@@ -593,6 +657,27 @@ pub fn run_meso_simulation_with_transit_and_cache(
     let mut sra_beta = 1.0f32;
     let mut prev_rel_delta = f32::INFINITY;
     let scale = demand.trips.agent_scale.max(1) as u32;
+    // Vickrey (1969) / Small (1982) departure-time peak-spreading state:
+    // Flexible peak-shoulder commuters may shift their primary departure by +/-30 min to avoid
+    // heavy road congestion when schedule-delay cost (beta_early=0.45, beta_late=1.05) is lower.
+    let mut agent_dep_offset_s: Vec<i32> = vec![0; max_agent_id + 1];
+    let mut agent_sched_pen_min: Vec<f32> = vec![0.0; max_agent_id + 1];
+    let mut agent_prev_car_delay_s: Vec<f32> = vec![0.0; max_agent_id + 1];
+    let agent_is_flexible: Vec<bool> = (0..=max_agent_id)
+        .map(|aid| {
+            let ti0 = primary_trip_of_agent[aid];
+            if ti0 == u32::MAX {
+                return false;
+            }
+            let kind0 = demand.trips.kind[ti0 as usize];
+            if kind0 == demand_gen::TripKind::ExternalInbound
+                || kind0 == demand_gen::TripKind::ExternalOutbound
+            {
+                return false;
+            }
+            SplitMix64::derived(config.seed, aid as u64, 0xF1EC_0001).next_f32() < 0.55
+        })
+        .collect();
 
     for iter in 0..config.equilibrium_iters {
         if is_cancelled() {
@@ -735,6 +820,84 @@ pub fn run_meso_simulation_with_transit_and_cache(
             }
         };
 
+        // Vickrey (1969) / Small (1982) Peak Spreading (Departure-Time Choice):
+        // On iter >= 1, flexible peak-hour commuters whose previous car trip incurred >5 min
+        // congestion delay evaluate +/-30 min shifts across peak shoulders (`beta_early=0.45`,
+        // `beta_late=1.05`). Only updates when shifting strictly lowers generalized schedule cost!
+        if config.enable_peak_spreading && iter >= 1 {
+            let shift_updates: Vec<(usize, i32, f32)> = (0..=max_agent_id)
+                .into_par_iter()
+                .filter_map(|aid| {
+                    if !agent_replan[aid]
+                        || !agent_is_flexible[aid]
+                        || agent_prev_car_delay_s[aid] <= 300.0
+                    {
+                        return None;
+                    }
+                    let ti = primary_trip_of_agent[aid] as usize;
+                    let t_star = demand.trips.departure_s[ti];
+                    let p_star = routing_period(t_star);
+                    if p_star != 1 && p_star != 3 {
+                        return None;
+                    }
+                    let on = demand.trips.origin_node[ti];
+                    let dn = demand.trips.dest_node[ti];
+                    let mut best_off = 0i32;
+                    let mut best_pen_s = 0.0f32;
+                    let mut best_cost = f32::INFINITY;
+                    let mut cached_p_tt = [f32::NAN; NUM_ROUTING_PERIODS];
+                    for off in [-1800i32, 0i32, 1800i32] {
+                        let t_cand = (t_star as i32 + off).clamp(0, (SECONDS_PER_DAY - 60) as i32) as u32;
+                        let p_c = routing_period(t_cand);
+                        // Stay out of the empty 00:00-06:00 night period and only evaluate cross-shoulder shifts.
+                        if off != 0 && (p_c == p_star || p_c == 0) {
+                            continue;
+                        }
+                        if cached_p_tt[p_c].is_nan() {
+                            cached_p_tt[p_c] = with_cch_scratch(num_nodes, |scratch| {
+                                car_cch
+                                    .query_dist(metric_for_period(p_c), on, dn, scratch)
+                                    .unwrap_or(f32::INFINITY)
+                            });
+                        }
+                        let tt = cached_p_tt[p_c];
+                        if !tt.is_finite() {
+                            continue;
+                        }
+                        let sched_pen = if off < 0 {
+                            0.45 * (-off as f32)
+                        } else {
+                            1.05 * (off as f32)
+                        };
+                        let total = tt + sched_pen;
+                        if total < best_cost {
+                            best_cost = total;
+                            best_off = off;
+                            best_pen_s = sched_pen;
+                        }
+                    }
+                    (best_off != agent_dep_offset_s[aid]
+                        || (best_pen_s / 60.0 - agent_sched_pen_min[aid]).abs() > 1e-4)
+                        .then_some((aid, best_off, best_pen_s / 60.0))
+                })
+                .collect();
+            for (aid, off, pen_min) in shift_updates {
+                agent_dep_offset_s[aid] = off;
+                agent_sched_pen_min[aid] = pen_min;
+            }
+        }
+
+        let eff_dep_s = |ti: usize| -> u32 {
+            let aid = demand.trips.agent_id[ti].as_usize();
+            let base = demand.trips.departure_s[ti];
+            if ti == primary_trip_of_agent[aid] as usize && agent_dep_offset_s[aid] != 0 {
+                (base as i32 + agent_dep_offset_s[aid])
+                    .clamp(0, (SECONDS_PER_DAY - 60) as i32) as u32
+            } else {
+                base
+            }
+        };
+
         // Phase A: Deduplicated distance-only car travel times for replanning agents' primary trips
         let mut primary_keys: Vec<(u8, u32, u32)> = Vec::new();
         for aid in 0..=max_agent_id {
@@ -745,7 +908,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
             let p = if iter == 0 {
                 0u8
             } else {
-                routing_period(demand.trips.departure_s[ti]) as u8
+                routing_period(eff_dep_s(ti)) as u8
             };
             primary_keys.push((
                 p,
@@ -813,7 +976,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 let p = if iter == 0 {
                     0u8
                 } else {
-                    routing_period(demand.trips.departure_s[ti]) as u8
+                    routing_period(eff_dep_s(ti)) as u8
                 };
                 let key = (
                     p,
@@ -822,7 +985,8 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 );
                 let o_xy = world.graph.node_xy[demand.trips.origin_node[ti].as_usize()];
                 let d_xy = world.graph.node_xy[demand.trips.dest_node[ti].as_usize()];
-                let cordon_min = car_cordon_toll_min(o_xy, d_xy, config);
+                let vot_mult = VOT_CLASS_MULTS[agent_vot_class(config.seed, aid)];
+                let cordon_min = car_cordon_toll_min(o_xy, d_xy, config) / vot_mult;
                 let park_s = parking_grid.overhead_s(d_xy, config.car_parking_overhead_s);
                 let extra_car_min = if agent_has_car[aid] {
                     0.0
@@ -834,14 +998,15 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     .ok()
                     .and_then(|idx| primary_dists[idx])
                     .map(|car_s| {
-                        car_generalized_cost_with_parking_min(car_s, park_s, config)
+                        car_generalized_cost_with_parking_vot_min(car_s, park_s, vot_mult, config)
                             + cordon_min
                             + extra_car_min
+                            + agent_sched_pen_min[aid]
                     });
                 let transit_cost = transit_opts_ref
                     .get(ti)
                     .and_then(|o| o.as_ref())
-                    .map(|j| transit_generalized_cost_min(j.total_generalized_s, config));
+                    .map(|j| transit_generalized_cost_vot_min(j.total_generalized_s, vot_mult, config));
                 let mut mode_rng =
                     SplitMix64::derived(config.seed, aid as u64, 0xABCD_0000u64 ^ (iter as u64));
                 let u = mode_rng.next_f32();
@@ -870,12 +1035,13 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     } else {
                         None
                     };
-                    let chosen = mnl_choose_4mode(
+                    let chosen = nested_logit_choose_4mode(
                         car_cost,
                         walk_cost,
                         transit_cost,
                         bike_cost,
                         config.mnl_theta_per_min,
+                        config.active_nest_mu,
                         u,
                     );
                     return Some((aid, chosen, false));
@@ -907,12 +1073,13 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 } else {
                     None
                 };
-                let optimistic = mnl_choose_4mode(
+                let optimistic = nested_logit_choose_4mode(
                     car_cost,
                     walk_lb_cost,
                     transit_cost,
                     bike_lb_cost,
                     config.mnl_theta_per_min,
+                    config.active_nest_mu,
                     u,
                 );
                 match optimistic {
@@ -1010,10 +1177,11 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 let p = if iter == 0 {
                     0u8
                 } else {
-                    routing_period(demand.trips.departure_s[ti]) as u8
+                    routing_period(eff_dep_s(ti)) as u8
                 };
                 let ckey = (p, key.0, key.1);
-                let cordon_min = car_cordon_toll_min(o_xy, d_xy, config);
+                let vot_mult = VOT_CLASS_MULTS[agent_vot_class(config.seed, aid)];
+                let cordon_min = car_cordon_toll_min(o_xy, d_xy, config) / vot_mult;
                 let park_s = parking_grid.overhead_s(d_xy, config.car_parking_overhead_s);
                 let extra_car_min = if agent_has_car[aid] {
                     0.0
@@ -1025,9 +1193,10 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     .ok()
                     .and_then(|idx| primary_dists[idx])
                     .map(|car_s| {
-                        car_generalized_cost_with_parking_min(car_s, park_s, config)
+                        car_generalized_cost_with_parking_vot_min(car_s, park_s, vot_mult, config)
                             + cordon_min
                             + extra_car_min
+                            + agent_sched_pen_min[aid]
                     });
                 let walk_cost = wt
                     .filter(|&ws| ws <= max_walk_time_s)
@@ -1038,15 +1207,16 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 let transit_cost = transit_opts_ref
                     .get(ti)
                     .and_then(|o| o.as_ref())
-                    .map(|j| transit_generalized_cost_min(j.total_generalized_s, config));
+                    .map(|j| transit_generalized_cost_vot_min(j.total_generalized_s, vot_mult, config));
                 let mut mode_rng =
                     SplitMix64::derived(config.seed, aid as u64, 0xABCD_0000u64 ^ (iter as u64));
-                tour_mode[aid] = mnl_choose_4mode(
+                tour_mode[aid] = nested_logit_choose_4mode(
                     car_cost,
                     walk_cost,
                     transit_cost,
                     bike_cost,
                     config.mnl_theta_per_min,
+                    config.active_nest_mu,
                     mode_rng.next_f32(),
                 );
             }
@@ -1359,7 +1529,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 let p = if iter == 0 {
                     0u8
                 } else {
-                    routing_period(demand.trips.departure_s[ti]) as u8
+                    routing_period(eff_dep_s(ti)) as u8
                 };
                 car_keys.push((
                     p,
@@ -1387,7 +1557,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
             let period = if iter == 0 {
                 0u8
             } else {
-                routing_period(demand.trips.departure_s[ti]) as u8
+                routing_period(eff_dep_s(ti)) as u8
             };
             let resolve_walk = || -> Option<f32> {
                 let straight =
@@ -1437,14 +1607,15 @@ pub fn run_meso_simulation_with_transit_and_cache(
             // Preserve tour-level mode consistency: a Transit commuter NEVER spawns a car mid-tour.
             if chosen == TravelMode::Transit {
                 if let Some(Some(journey)) = transit_opts_ref.get(ti) {
+                    let (legs, clk_s) = journey.realize_legs_and_clock(config.seed, ti);
                     *plan = TripPlan {
                         mode: TravelMode::Transit,
                         reachable: true,
                         walk_time_s: f32::INFINITY,
                         bike_time_s: f32::INFINITY,
-                        transit_clock_s: journey.total_clock_s,
+                        transit_clock_s: clk_s,
                         transit_transfers: journey.num_transfers,
-                        transit_legs: journey.legs.clone(),
+                        transit_legs: legs,
                         car_edges: Arc::clone(&empty_edges),
                         car_dist_m: 0.0,
                         car_ff_s: 0.0,
@@ -1514,14 +1685,15 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     return;
                 }
                 if let Some(Some(journey)) = transit_opts_ref.get(ti) {
+                    let (legs, clk_s) = journey.realize_legs_and_clock(config.seed, ti);
                     *plan = TripPlan {
                         mode: TravelMode::Transit,
                         reachable: true,
                         walk_time_s: f32::INFINITY,
                         bike_time_s: f32::INFINITY,
-                        transit_clock_s: journey.total_clock_s,
+                        transit_clock_s: clk_s,
                         transit_transfers: journey.num_transfers,
-                        transit_legs: journey.legs.clone(),
+                        transit_legs: legs,
                         car_edges: Arc::clone(&empty_edges),
                         car_dist_m: 0.0,
                         car_ff_s: 0.0,
@@ -1561,14 +1733,15 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     return;
                 }
                 if let Some(Some(journey)) = transit_opts_ref.get(ti) {
+                    let (legs, clk_s) = journey.realize_legs_and_clock(config.seed, ti);
                     *plan = TripPlan {
                         mode: TravelMode::Transit,
                         reachable: true,
                         walk_time_s: f32::INFINITY,
                         bike_time_s: f32::INFINITY,
-                        transit_clock_s: journey.total_clock_s,
+                        transit_clock_s: clk_s,
                         transit_transfers: journey.num_transfers,
-                        transit_legs: journey.legs.clone(),
+                        transit_legs: legs,
                         car_edges: Arc::clone(&empty_edges),
                         car_dist_m: 0.0,
                         car_ff_s: 0.0,
@@ -1593,7 +1766,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
             // Car tour: look up zero-copy precomputed route from `wave_car_routes` or `car_routes`
             let car_route_opt = if use_bpr_waves {
                 let w = aid & 3;
-                let wp = routing_period(demand.trips.departure_s[ti]) as u8;
+                let wp = routing_period(eff_dep_s(ti)) as u8;
                 let key = (wp, on.0, dn.0);
                 wave_car_keys[w]
                     .binary_search(&key)
@@ -1647,6 +1820,18 @@ pub fn run_meso_simulation_with_transit_and_cache(
         // A missing leg cannot teleport the traveller to the next origin, and a cyclist
         // cannot ride a bicycle that was parked at a different location on an earlier leg.
         departure_s.clone_from(&demand.trips.departure_s);
+        if config.enable_peak_spreading {
+            for (aid, &off) in agent_dep_offset_s.iter().enumerate() {
+                if off != 0 {
+                    let ti = primary_trip_of_agent[aid] as usize;
+                    if ti < num_trips && plans[ti].mode == TravelMode::Car {
+                        departure_s[ti] = (departure_s[ti] as i32 + off)
+                            .clamp(0, (SECONDS_PER_DAY - 60) as i32)
+                            as u32;
+                    }
+                }
+            }
+        }
         let mut locations = vec![None; max_agent_id + 1];
         let mut bike_locations = vec![None; max_agent_id + 1];
         let mut ready = vec![0u32; max_agent_id + 1];
@@ -1688,11 +1873,12 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     plan.walk_time_s = ws;
                     plan.bike_time_s = f32::INFINITY;
                 } else if let Some(Some(j)) = transit_opts_ref.get(ti) {
+                    let (legs, clk_s) = j.realize_legs_and_clock(config.seed, ti);
                     plan.mode = TravelMode::Transit;
                     plan.bike_time_s = f32::INFINITY;
-                    plan.transit_clock_s = j.total_clock_s;
+                    plan.transit_clock_s = clk_s;
                     plan.transit_transfers = j.num_transfers;
-                    plan.transit_legs = j.legs.clone();
+                    plan.transit_legs = legs;
                 } else {
                     plan.reachable = false;
                     continue;
@@ -1718,9 +1904,10 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     plan.reachable = false;
                     continue;
                 };
-                plan.transit_clock_s = j.total_clock_s;
+                let (legs, clk_s) = j.realize_legs_and_clock(config.seed, ti);
+                plan.transit_clock_s = clk_s;
                 plan.transit_transfers = j.num_transfers;
-                plan.transit_legs = j.legs;
+                plan.transit_legs = legs;
             }
             *location = dest;
             if plan.mode == TravelMode::Bike {
@@ -2066,6 +2253,30 @@ pub fn run_meso_simulation_with_transit_and_cache(
             &mut queue_ws,
         )?;
         total_queues_ms += t_q.elapsed().as_secs_f64() * 1000.0;
+
+        if config.enable_peak_spreading && !is_last {
+            agent_prev_car_delay_s.fill(0.0);
+            // Clear peak-spreading offsets ONLY when an agent actually replanned into a non-car mode
+            // (preserving committed departure shifts for non-replanning car agents!).
+            for (aid, &tm) in tour_mode.iter().enumerate() {
+                if agent_replan[aid] && tm != Some(TravelMode::Car) {
+                    agent_dep_offset_s[aid] = 0;
+                    agent_sched_pen_min[aid] = 0.0;
+                }
+            }
+            for (ci, &ti_u32) in car_batch.trip_indices.iter().enumerate() {
+                let ti = ti_u32 as usize;
+                let aid = demand.trips.agent_id[ti].as_usize();
+                if ti == primary_trip_of_agent[aid] as usize {
+                    let arr = q_res.arrival_s[ci];
+                    let dep = q_res.departure_s[ci];
+                    if arr != u32::MAX && dep != u32::MAX && arr >= dep {
+                        agent_prev_car_delay_s[aid] =
+                            ((arr - dep) as f32 - plans[ti].car_ff_s).max(0.0);
+                    }
+                }
+            }
+        }
 
         // 4. Parallel Self-Regulated Averaging (SRA) travel-time update on TWO consistent tables:
         //    - `period_tt` tracks `routing_period_accum` (includes spillback origin queues) for car routing & rel_delta

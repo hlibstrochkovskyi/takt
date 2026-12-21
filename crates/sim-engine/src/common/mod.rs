@@ -4,9 +4,12 @@ pub mod metrics;
 
 pub use config::{SimConfig, BIN_SECONDS, NUM_ROUTING_PERIODS, NUM_TIME_BINS, SECONDS_PER_DAY};
 pub use cost::{
-    bike_generalized_cost_min, bpr_travel_time_s, car_cordon_toll_min, car_generalized_cost_min,
-    car_generalized_cost_with_parking_min, mnl_choose_3mode, mnl_choose_4mode, mnl_probs_4mode,
-    mnl_walk_probability, mode_in_vehicle_comfort_mult, routing_period,
-    transit_generalized_cost_min, walk_generalized_cost_min, ParkingDensityGrid, TravelMode,
+    agent_vot_class, bike_generalized_cost_min, bpr_travel_time_s, car_cordon_toll_min,
+    car_generalized_cost_min, car_generalized_cost_with_parking_min,
+    car_generalized_cost_with_parking_vot_min, mnl_choose_3mode, mnl_choose_4mode, mnl_probs_4mode,
+    mnl_walk_probability, mode_in_vehicle_comfort_mult, nested_logit_choose_4mode,
+    nested_logit_probs_4mode, routing_period, transit_generalized_cost_min,
+    transit_generalized_cost_vot_min, walk_generalized_cost_min, ParkingDensityGrid, TravelMode,
+    NUM_VOT_CLASSES, VOT_CLASS_MULTS,
 };
 pub use metrics::{LineRidershipSummary, SimMetrics};

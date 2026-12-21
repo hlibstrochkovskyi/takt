@@ -60,7 +60,7 @@ impl RaptorRoute {
         pos: usize,
         ready: f32,
         objective: RaptorObjective,
-    ) -> ([Option<(f32, usize, Option<usize>)>; 3], usize) {
+    ) -> ([Option<(f32, usize, Option<usize>, f32)>; 3], usize) {
         let mut out = [None; 3];
         let sec = ready.ceil() as u32;
         if sec >= 86400 {
@@ -70,7 +70,8 @@ impl RaptorRoute {
             let p = routing_period(sec);
             let penalty = self.stop_denied_wait_by_period[p][pos];
             if let Some(hw) = self.service.headway_at_s(sec) {
-                out[0] = Some((hw as f32 * 0.5 + penalty, p, None));
+                let hw_f = hw as f32;
+                out[0] = Some((hw_f * 0.5 + penalty, p, None, hw_f));
                 return (out, 1);
             }
             return (out, 0);
@@ -104,7 +105,7 @@ impl RaptorRoute {
                 }
             }
             if let Some((wait, p, run)) = best {
-                out[0] = Some((wait, p, Some(run)));
+                out[0] = Some((wait, p, Some(run), 0.0));
                 return (out, 1);
             }
             return (out, 0);
@@ -129,7 +130,7 @@ impl RaptorRoute {
                 .and_then(|v| v.get(pos..))
                 .is_some_and(|tail| tail.iter().any(|&m| m > 1.0 + 1e-4));
             let wait = (t as f32 - ready) + pen;
-            out[count] = Some((wait, routing_period(self.timetable[run][0][1]), Some(run)));
+            out[count] = Some((wait, routing_period(self.timetable[run][0][1]), Some(run), 0.0));
             count += 1;
             if pen <= 0.0 && !has_crowding {
                 break;
@@ -193,7 +194,58 @@ pub struct TransitJourney {
     pub total_generalized_s: f32,
     pub total_clock_s: f32,
     pub num_transfers: u8,
+    /// Sequential legs (when `leg_weights.is_empty()`), OR attractive common lines in a
+    /// Spiess & Florian (1989) hyperpath (when `!leg_weights.is_empty()`, weights sum to 1.0).
     pub legs: Vec<TransitLeg>,
+    /// Empty for sequential multi-leg itineraries; `f_k / sum(f)` for Spiess-Florian hyperpaths.
+    pub leg_weights: Vec<f32>,
+    /// Per-alternative realized clock time `non_wait_clock_k + 0.5 / sum(f)` for Spiess-Florian hyperpaths
+    /// (empty for sequential itineraries), so Meso agents experience the actual boarded line's physical time!
+    pub leg_clock_s: Vec<f32>,
+}
+
+impl TransitJourney {
+    /// Realizes BOTH the physical boarded leg sequence AND its exact physical clock duration:
+    /// - Sequential itineraries return `(self.legs.clone(), self.total_clock_s)`.
+    /// - Spiess-Florian common-line hyperpaths deterministically draw ONE boarded line `k` with exact
+    ///   frequency-proportional probability `f_k / sum(f)` and return line `k`'s actual duration
+    ///   `non_wait_clock_k + 0.5 / F` (so slower lines never finish physically early!).
+    pub fn realize_legs_and_clock(&self, seed: u64, trip_idx: usize) -> (Vec<TransitLeg>, f32) {
+        if self.leg_weights.is_empty() || self.legs.len() <= 1 {
+            return (self.legs.clone(), self.total_clock_s);
+        }
+        let mut z = seed
+            .wrapping_add((trip_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ 0x5F1E_5501_A3B4_C5D6;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let u = ((z >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
+        let mut acc = 0.0f32;
+        for (i, &w) in self.leg_weights.iter().enumerate() {
+            acc += w;
+            if u < acc && i < self.legs.len() {
+                let clk = self
+                    .leg_clock_s
+                    .get(i)
+                    .copied()
+                    .unwrap_or(self.total_clock_s);
+                return (vec![self.legs[i]], clk);
+            }
+        }
+        let last_i = self.legs.len() - 1;
+        let clk = self
+            .leg_clock_s
+            .get(last_i)
+            .copied()
+            .unwrap_or(self.total_clock_s);
+        (vec![self.legs[last_i]], clk)
+    }
+
+    /// Realizes a concrete physical leg sequence for an individual agent.
+    pub fn realize_legs(&self, seed: u64, trip_idx: usize) -> Vec<TransitLeg> {
+        self.realize_legs_and_clock(seed, trip_idx).0
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -208,25 +260,103 @@ struct RideParent {
     run_idx: Option<u32>,
 }
 
+/// Round-1 frequency-based arrival label retained per stop for exact Spiess & Florian (1989)
+/// Optimal Strategies (Common-Lines Hyperpath) combination at destination evaluation!
+#[derive(Debug, Clone, Copy)]
+struct FreqCand {
+    route_idx: u32,
+    line_id: LineId,
+    board_pos: u16,
+    alight_pos: u16,
+    service_period: u8,
+    board_stop: StopId,
+    /// Access + ride + denied-boarding cost (generalized seconds), EXCLUDING headway wait (`0.75 / f`).
+    non_wait_gen_s: f32,
+    /// Access + ride + denied-boarding time (clock seconds), EXCLUDING headway wait (`0.5 / f`).
+    non_wait_clock_s: f32,
+    /// Line departure frequency `1.0 / headway_s` (veh/s).
+    freq_vps: f32,
+}
+
+#[inline]
+fn record_r1_freq(slots: &mut [Option<FreqCand>; 6], cand: FreqCand, objective: RaptorObjective) {
+    let key = |c: &FreqCand| match objective {
+        RaptorObjective::Generalized => c.non_wait_gen_s,
+        RaptorObjective::Clock => c.non_wait_clock_s,
+    };
+    let single_score = |c: &FreqCand| match objective {
+        RaptorObjective::Generalized => c.non_wait_gen_s + 0.75 / c.freq_vps,
+        RaptorObjective::Clock => c.non_wait_clock_s + 0.5 / c.freq_vps,
+    };
+    for slot in slots.iter_mut() {
+        if let Some(existing) = slot {
+            if existing.line_id == cand.line_id {
+                if key(&cand) < key(existing) {
+                    *existing = cand;
+                }
+                return;
+            }
+        }
+    }
+    for slot in slots.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(cand);
+            return;
+        }
+    }
+    let mut worst_i = 0usize;
+    let mut worst_c = f32::NEG_INFINITY;
+    for (i, slot) in slots.iter().enumerate() {
+        if let Some(c) = slot {
+            let score = single_score(c);
+            if score > worst_c {
+                worst_c = score;
+                worst_i = i;
+            }
+        }
+    }
+    if single_score(&cand) < worst_c {
+        slots[worst_i] = Some(cand);
+    }
+}
+
 /// Stack-allocated zero-heap-allocation transit journey returned by `RaptorNetwork::evaluate_destination_from_scratch`.
-/// RAPTOR runs at most 3 rounds, so every valid itinerary has strictly `1..=3` legs!
+/// Supports either sequential RAPTOR journeys (1..=3 legs) OR Spiess & Florian (1989) common-line
+/// hyperpaths (up to 6 parallel attractive frequency lines with exact boarding probabilities `f_k / sum(f)`).
 #[derive(Debug, Clone, Copy)]
 pub struct CompactJourney {
     pub total_generalized_s: f32,
     pub total_clock_s: f32,
     pub num_legs: u8,
-    pub legs: [TransitLeg; 3],
+    pub is_hyperpath: bool,
+    pub legs: [TransitLeg; 6],
+    pub leg_weights: [f32; 6],
+    pub leg_clock_s: [f32; 6],
 }
 
 impl CompactJourney {
     #[inline]
     pub fn leg_slice(&self) -> &[TransitLeg] {
-        &self.legs[..(self.num_legs as usize).min(3)]
+        &self.legs[..(self.num_legs as usize).min(6)]
+    }
+
+    #[inline]
+    pub fn weight_slice(&self) -> &[f32] {
+        &self.leg_weights[..(self.num_legs as usize).min(6)]
+    }
+
+    #[inline]
+    pub fn clock_slice(&self) -> &[f32] {
+        &self.leg_clock_s[..(self.num_legs as usize).min(6)]
     }
 
     #[inline]
     pub fn num_transfers(&self) -> u8 {
-        self.num_legs.saturating_sub(1)
+        if self.is_hyperpath {
+            0
+        } else {
+            self.num_legs.saturating_sub(1)
+        }
     }
 }
 
@@ -243,6 +373,7 @@ pub struct RaptorScratch {
     best_via_xfer: Vec<bool>,
     ride_parents: Vec<[Option<RideParent>; 4]>,
     xfer_parents: Vec<[Option<StopId>; 4]>,
+    r1_freq: Vec<[Option<FreqCand>; 6]>,
     marked_stops: Vec<bool>,
     prev_gen: Vec<f32>,
     prev_clock: Vec<f32>,
@@ -269,6 +400,7 @@ impl Default for RaptorScratch {
             best_via_xfer: Vec::new(),
             ride_parents: Vec::new(),
             xfer_parents: Vec::new(),
+            r1_freq: Vec::new(),
             marked_stops: Vec::new(),
             prev_gen: Vec::new(),
             prev_clock: Vec::new(),
@@ -312,6 +444,8 @@ impl RaptorScratch {
         self.ride_parents.resize(n, [None; 4]);
         self.xfer_parents.clear();
         self.xfer_parents.resize(n, [None; 4]);
+        self.r1_freq.clear();
+        self.r1_freq.resize(n, [None; 6]);
 
         self.marked_stops.clear();
         self.marked_stops.resize(n, false);
@@ -349,6 +483,7 @@ pub struct RaptorResult {
     best_via_xfer: Vec<bool>,
     ride_parents: Vec<[Option<RideParent>; 4]>,
     xfer_parents: Vec<[Option<StopId>; 4]>,
+    r1_freq: Vec<[Option<FreqCand>; 6]>,
 }
 
 impl RaptorNetwork {
@@ -842,6 +977,7 @@ impl RaptorNetwork {
                     b_xfer: bool,
                     acc_g: f32,
                     acc_c: f32,
+                    hw_s: f32,
                 }
                 let mut onboard = [Onboard {
                     run_index: None,
@@ -854,6 +990,7 @@ impl RaptorNetwork {
                     b_xfer: false,
                     acc_g: 0.0,
                     acc_c: 0.0,
+                    hw_s: 0.0,
                 }; 4];
                 let mut onboard_len = 0usize;
 
@@ -894,6 +1031,27 @@ impl RaptorNetwork {
                     for b in &onboard[..onboard_len] {
                         let cand_gen = b.b_gen_w + b.acc_g;
                         let cand_clock = b.b_clock_w + b.acc_c;
+                        if round == 1
+                            && route.timetable.is_empty()
+                            && b.hw_s > 0.0
+                            && (pos as u16) > b.b_pos
+                        {
+                            record_r1_freq(
+                                &mut sc.r1_freq[si],
+                                FreqCand {
+                                    route_idx: r_idx,
+                                    line_id: route.line_id,
+                                    board_pos: b.b_pos,
+                                    alight_pos: pos as u16,
+                                    service_period: b.service_period as u8,
+                                    board_stop: b.b_sid,
+                                    non_wait_gen_s: (cand_gen - 0.75 * b.hw_s).max(0.0),
+                                    non_wait_clock_s: (cand_clock - 0.5 * b.hw_s).max(0.0),
+                                    freq_vps: 1.0 / b.hw_s,
+                                },
+                                objective,
+                            );
+                        }
                         if is_better(cand_gen, cand_clock, sc.ride_gen[si], sc.ride_clock[si])
                             && is_better(
                                 cand_gen,
@@ -938,7 +1096,8 @@ impl RaptorNetwork {
                     if prev_g.is_finite() && prev_c.is_finite() {
                         let ready = dep_s as f32 + prev_c.max(0.);
                         let (cands, cand_cnt) = route.boarding_candidates(pos, ready, objective);
-                        for (wait_clock, bp, run) in cands[..cand_cnt].iter().flatten().copied() {
+                        for (wait_clock, bp, run, hw_s) in cands[..cand_cnt].iter().flatten().copied()
+                        {
                             let wait_gen =
                                 wait_clock * 1.5 + if round > 1 { transfer_penalty_s } else { 0.0 };
                             let cand_b_gen = prev_g + wait_gen;
@@ -954,6 +1113,7 @@ impl RaptorNetwork {
                                 b_xfer: sc.prev_board_xfer[si],
                                 acc_g: 0.0,
                                 acc_c: 0.0,
+                                hw_s,
                             };
 
                             if route.timetable.is_empty() || objective == RaptorObjective::Clock {
@@ -1083,8 +1243,193 @@ impl RaptorNetwork {
         }
     }
 
+    /// Solves the exact Spiess & Florian (1989) Common-Lines Optimal Strategy (Hyperpath) over
+    /// direct frequency-based lines reaching `egress_stops` from a shared boarding hub (`<= 120m`
+    /// radius, `<= 160m` pairwise stop separation). Evaluates EVERY distinct boarding stop cluster
+    /// so adding any service is strictly monotonically non-worsening. Supports up to 6 parallel
+    /// attractive lines with zero heap allocations!
+    #[inline]
+    fn solve_spiess_florian_hyperpath(
+        &self,
+        r1_freq: &[[Option<FreqCand>; 6]],
+        egress_stops: &[(usize, f32, f32)],
+        objective: RaptorObjective,
+        best_single_gen: f32,
+        best_single_clock: f32,
+    ) -> Option<CompactJourney> {
+        let mut cands: [Option<FreqCand>; 16] = [None; 16];
+        let mut count = 0usize;
+        let cand_key = |c: &FreqCand| match objective {
+            RaptorObjective::Generalized => c.non_wait_gen_s,
+            RaptorObjective::Clock => c.non_wait_clock_s,
+        };
+
+        for &(si, eg_g, eg_c) in egress_stops {
+            for slot in &r1_freq[si] {
+                let Some(mut c) = *slot else {
+                    continue;
+                };
+                c.non_wait_gen_s += eg_g;
+                c.non_wait_clock_s += eg_c;
+                // Deduplicate by (physical `line_id`, `board_stop`) so the same line boarding at
+                // different clusters stays available for its cluster while keeping best alighting stop.
+                let mut merged = false;
+                for existing in cands[..count].iter_mut().flatten() {
+                    if existing.line_id == c.line_id && existing.board_stop == c.board_stop {
+                        if cand_key(&c) < cand_key(existing) {
+                            *existing = c;
+                        }
+                        merged = true;
+                        break;
+                    }
+                }
+                if !merged {
+                    if count < 16 {
+                        cands[count] = Some(c);
+                        count += 1;
+                    } else {
+                        let mut worst_i = 0usize;
+                        let mut worst_k = f32::NEG_INFINITY;
+                        for (i, ec) in cands.iter().enumerate() {
+                            if let Some(v) = ec {
+                                let k = cand_key(v);
+                                if k > worst_k {
+                                    worst_k = k;
+                                    worst_i = i;
+                                }
+                            }
+                        }
+                        if cand_key(&c) < worst_k {
+                            cands[worst_i] = Some(c);
+                        }
+                    }
+                }
+            }
+        }
+        if count < 2 {
+            return None;
+        }
+
+        // Insertion sort by objective non-wait cost ascending (exact Spiess & Florian greedy order!)
+        let mut sorted = [cands[0].unwrap(); 16];
+        for i in 1..count {
+            let key = cands[i].unwrap();
+            let mut j = i;
+            while j > 0 && cand_key(&sorted[j - 1]) > cand_key(&key) {
+                sorted[j] = sorted[j - 1];
+                j -= 1;
+            }
+            sorted[j] = key;
+        }
+
+        let mut best_hp: Option<CompactJourney> = None;
+        let mut best_hp_gen = best_single_gen;
+        let mut best_hp_clock = best_single_clock;
+        // Tight boarding-plaza cluster (<= 120m to anchor, <= 160m pairwise across all selected stops)
+        const CLUSTER_R2: f32 = 120.0 * 120.0;
+        const PAIRWISE_R2: f32 = 160.0 * 160.0;
+
+        // Evaluate EVERY distinct boarding stop anchor so adding a line elsewhere can NEVER mask
+        // a valid common-lines cluster (guarantees strict monotonicity!).
+        for anchor_i in 0..count {
+            let anchor_stop = sorted[anchor_i].board_stop;
+            if sorted[..anchor_i]
+                .iter()
+                .any(|prev| prev.board_stop == anchor_stop)
+            {
+                continue;
+            }
+            let anchor_xy = self.stop_xy[anchor_stop.as_usize()];
+            let mut sel = [sorted[0]; 6];
+            let mut sel_n = 0usize;
+            let mut f_sum = 0.0f32;
+            let mut g_sum = 0.0f32;
+            let mut c_sum = 0.0f32;
+            let mut opt_obj = f32::INFINITY;
+
+            for &c in &sorted[..count] {
+                let bxy = self.stop_xy[c.board_stop.as_usize()];
+                if bxy.distance_sq(anchor_xy) > CLUSTER_R2 {
+                    continue;
+                }
+                // Deduplicate physical `line_id` within the cluster (best non-wait already comes first)
+                if sel[..sel_n].iter().any(|s| s.line_id == c.line_id) {
+                    continue;
+                }
+                if sel[..sel_n]
+                    .iter()
+                    .any(|s| self.stop_xy[s.board_stop.as_usize()].distance_sq(bxy) > PAIRWISE_R2)
+                {
+                    continue;
+                }
+                let ck = cand_key(&c);
+                if sel_n == 0 || (sel_n < 6 && ck < opt_obj) {
+                    sel[sel_n] = c;
+                    sel_n += 1;
+                    f_sum += c.freq_vps;
+                    g_sum += c.freq_vps * c.non_wait_gen_s;
+                    c_sum += c.freq_vps * c.non_wait_clock_s;
+                    opt_obj = match objective {
+                        RaptorObjective::Generalized => (g_sum + 0.75) / f_sum,
+                        RaptorObjective::Clock => (c_sum + 0.5) / f_sum,
+                    };
+                } else if sel_n >= 1 && ck >= opt_obj {
+                    break;
+                }
+            }
+            if sel_n >= 2 {
+                let opt_g = (g_sum + 0.75) / f_sum;
+                let opt_c = (c_sum + 0.5) / f_sum;
+                let improves = match objective {
+                    RaptorObjective::Generalized => opt_g + 1e-3 < best_hp_gen,
+                    RaptorObjective::Clock => {
+                        opt_c + 1e-3 < best_hp_clock
+                            || ((opt_c - best_hp_clock).abs() <= 1e-3 && opt_g + 1e-3 < best_hp_gen)
+                    }
+                };
+                if improves {
+                    let dummy = TransitLeg {
+                        route_idx: 0,
+                        board_pos: 0,
+                        alight_pos: 0,
+                        service_period: 0,
+                        run_idx: None,
+                    };
+                    let mut legs = [dummy; 6];
+                    let mut weights = [0.0f32; 6];
+                    let mut clocks = [0.0f32; 6];
+                    let exp_wait_c = 0.5 / f_sum;
+                    for j in 0..sel_n {
+                        legs[j] = TransitLeg {
+                            route_idx: sel[j].route_idx,
+                            board_pos: sel[j].board_pos,
+                            alight_pos: sel[j].alight_pos,
+                            service_period: sel[j].service_period as usize,
+                            run_idx: None,
+                        };
+                        weights[j] = sel[j].freq_vps / f_sum;
+                        clocks[j] = sel[j].non_wait_clock_s + exp_wait_c;
+                    }
+                    best_hp_gen = opt_g;
+                    best_hp_clock = opt_c;
+                    best_hp = Some(CompactJourney {
+                        total_generalized_s: opt_g,
+                        total_clock_s: opt_c,
+                        num_legs: sel_n as u8,
+                        is_hyperpath: true,
+                        legs,
+                        leg_weights: weights,
+                        leg_clock_s: clocks,
+                    });
+                }
+            }
+        }
+        best_hp
+    }
+
     /// Zero-allocation destination evaluation reading directly from `RaptorScratch` + precomputed
-    /// `egress_stops: &[(stop_idx, egress_gen_s, egress_clock_s)]`! Returns stack `CompactJourney`.
+    /// `egress_stops: &[(stop_idx, egress_gen_s, egress_clock_s)]`! Returns stack `CompactJourney`
+    /// (combining parallel frequency lines via Spiess & Florian 1989 optimal strategies when beneficial).
     #[inline]
     pub fn evaluate_destination_from_scratch(
         &self,
@@ -1120,6 +1465,15 @@ impl RaptorNetwork {
         if best_stop == usize::MAX {
             return None;
         }
+        if let Some(hp) = self.solve_spiess_florian_hyperpath(
+            &sc.r1_freq,
+            egress_stops,
+            sc.objective,
+            best_total_gen,
+            best_total_clock,
+        ) {
+            return Some(hp);
+        }
         let dummy = TransitLeg {
             route_idx: 0,
             board_pos: 0,
@@ -1127,7 +1481,7 @@ impl RaptorNetwork {
             service_period: 0,
             run_idx: None,
         };
-        let mut legs = [dummy; 3];
+        let mut legs = [dummy; 6];
         let mut num_legs = 0usize;
         let mut cur_stop = best_stop;
         let mut cur_round = sc.best_round[best_stop] as usize;
@@ -1164,7 +1518,10 @@ impl RaptorNetwork {
             total_generalized_s: best_total_gen,
             total_clock_s: best_total_clock,
             num_legs: num_legs as u8,
+            is_hyperpath: false,
             legs,
+            leg_weights: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            leg_clock_s: [best_total_clock, 0.0, 0.0, 0.0, 0.0, 0.0],
         })
     }
 
@@ -1189,6 +1546,7 @@ impl RaptorNetwork {
         let mut best_via_xfer = vec![false; n];
         let mut ride_parents: Vec<[Option<RideParent>; 4]> = vec![[None; 4]; n];
         let mut xfer_parents: Vec<[Option<StopId>; 4]> = vec![[None; 4]; n];
+        let mut r1_freq: Vec<[Option<FreqCand>; 6]> = vec![[None; 6]; n];
 
         let mut marked_stops = vec![false; n];
         let mut any_marked = false;
@@ -1337,6 +1695,7 @@ impl RaptorNetwork {
                     b_xfer: bool,
                     acc_g: f32,
                     acc_c: f32,
+                    hw_s: f32,
                 }
                 let mut onboard: Vec<Onboard> = Vec::with_capacity(4);
 
@@ -1379,6 +1738,27 @@ impl RaptorNetwork {
                     for b in &onboard {
                         let cand_gen = b.b_gen_w + b.acc_g;
                         let cand_clock = b.b_clock_w + b.acc_c;
+                        if round == 1
+                            && route.timetable.is_empty()
+                            && b.hw_s > 0.0
+                            && (pos as u16) > b.b_pos
+                        {
+                            record_r1_freq(
+                                &mut r1_freq[si],
+                                FreqCand {
+                                    route_idx: r_idx,
+                                    line_id: route.line_id,
+                                    board_pos: b.b_pos,
+                                    alight_pos: pos as u16,
+                                    service_period: b.service_period as u8,
+                                    board_stop: b.b_sid,
+                                    non_wait_gen_s: (cand_gen - 0.75 * b.hw_s).max(0.0),
+                                    non_wait_clock_s: (cand_clock - 0.5 * b.hw_s).max(0.0),
+                                    freq_vps: 1.0 / b.hw_s,
+                                },
+                                objective,
+                            );
+                        }
                         if is_better(cand_gen, cand_clock, ride_gen[si], ride_clock[si])
                             && is_better(cand_gen, cand_clock, best_tr_gen[si], best_tr_clock[si])
                         {
@@ -1418,7 +1798,8 @@ impl RaptorNetwork {
                     if prev_g.is_finite() && prev_c.is_finite() {
                         let ready = dep_s as f32 + prev_c.max(0.);
                         let (cands, cand_cnt) = route.boarding_candidates(pos, ready, objective);
-                        for (wait_clock, bp, run) in cands[..cand_cnt].iter().flatten().copied() {
+                        for (wait_clock, bp, run, hw_s) in cands[..cand_cnt].iter().flatten().copied()
+                        {
                             let wait_gen =
                                 wait_clock * 1.5 + if round > 1 { transfer_penalty_s } else { 0.0 };
                             let cand_b_gen = prev_g + wait_gen;
@@ -1434,6 +1815,7 @@ impl RaptorNetwork {
                                 b_xfer: prev_board_xfer[si],
                                 acc_g: 0.0,
                                 acc_c: 0.0,
+                                hw_s,
                             };
 
                             if route.timetable.is_empty() || objective == RaptorObjective::Clock {
@@ -1579,6 +1961,7 @@ impl RaptorNetwork {
             best_via_xfer,
             ride_parents,
             xfer_parents,
+            r1_freq,
         }
     }
 
@@ -1612,6 +1995,7 @@ impl RaptorNetwork {
         let eff_sigma = dest_sigma_m.max(0.0);
         let k_clusters = self.local_stop_cluster_count(dest_xy, eff_sigma);
         let sigma2_half = 0.5 * eff_sigma * eff_sigma / k_clusters;
+        let mut egress_buf: Vec<(usize, f32, f32)> = Vec::new();
 
         for item in self.stop_tree.locate_in_envelope_intersecting(&env) {
             let si = item.stop_id.as_usize();
@@ -1630,8 +2014,10 @@ impl RaptorNetwork {
             let d = straight * 1.18;
             let exit_vert = self.stop_vertical_egress_s[si];
             let egress_c = d / walk_mps + exit_vert;
+            let egress_g = egress_c * 1.30;
+            egress_buf.push((si, egress_g, egress_c));
             let cand_c = res.best_clock_s[si] + egress_c;
-            let cand_g = res.best_gen_s[si] + egress_c * 1.30;
+            let cand_g = res.best_gen_s[si] + egress_g;
             let better = match res.objective {
                 RaptorObjective::Generalized => cand_g < best_total_gen,
                 RaptorObjective::Clock => {
@@ -1647,6 +2033,24 @@ impl RaptorNetwork {
         }
 
         let end_stop = best_stop?;
+        if !egress_buf.is_empty() {
+            if let Some(hp) = self.solve_spiess_florian_hyperpath(
+                &res.r1_freq,
+                &egress_buf,
+                res.objective,
+                best_total_gen,
+                best_total_clock,
+            ) {
+                return Some(TransitJourney {
+                    total_generalized_s: hp.total_generalized_s,
+                    total_clock_s: hp.total_clock_s,
+                    num_transfers: 0,
+                    legs: hp.leg_slice().to_vec(),
+                    leg_weights: hp.weight_slice().to_vec(),
+                    leg_clock_s: hp.clock_slice().to_vec(),
+                });
+            }
+        }
         let mut legs = Vec::new();
         let mut cur_stop = end_stop;
         let mut cur_round = res.best_round[end_stop] as usize;
@@ -1686,6 +2090,8 @@ impl RaptorNetwork {
             total_clock_s: best_total_clock,
             num_transfers: (legs.len().saturating_sub(1)) as u8,
             legs,
+            leg_weights: Vec::new(),
+            leg_clock_s: Vec::new(),
         })
     }
 }

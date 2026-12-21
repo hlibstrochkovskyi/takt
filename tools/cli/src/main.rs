@@ -134,6 +134,22 @@ enum Commands {
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
+    /// Validate & optionally auto-calibrate simulation traffic flows against real-world CSV counts (FHWA / DfT GEH)
+    Calibrate {
+        /// Cached city UUID
+        #[arg(long)]
+        id: Uuid,
+        /// Path to CSV traffic counts (`label,lon,lat,period,vph` or `label,edge_id,period,vph`)
+        #[arg(long)]
+        counts: PathBuf,
+        #[arg(long, default_value_t = 60_000)]
+        population: u32,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Run bounded coordinate-descent parameter auto-calibration (default: report only)
+        #[arg(long, default_value_t = false)]
+        tune: bool,
+    },
     /// Benchmark EVERY subsystem end-to-end (demand, baseline sim, multimodal transit sim, isochrones, optimizer, RL, binary export)
     BenchAll {
         /// Keep discharge capacity but allow unlimited queue storage.
@@ -687,6 +703,88 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     println!("     lines: {}", line_strs.join(", "));
                 }
+            }
+        }
+        Commands::Calibrate {
+            id,
+            counts,
+            population,
+            seed,
+            tune,
+        } => {
+            let world = store.load_city(id)?;
+            let csv = std::fs::read_to_string(&counts)?;
+            let obs = sim_engine::parse_traffic_counts_csv(&csv)?;
+            println!(
+                "Loaded {} traffic count observation(s) for '{}'...",
+                obs.len(),
+                world.meta.name
+            );
+            let demand = demand_gen::generate_demand(
+                &world,
+                &demand_gen::DemandConfig {
+                    population,
+                    seed,
+                    ..Default::default()
+                },
+            )?;
+            let tnet = transit_model::TransitNetwork::default();
+            let sim_cfg = sim_engine::SimConfig {
+                seed,
+                ..Default::default()
+            };
+            let t0 = Instant::now();
+            let res = sim_engine::calibrate_sim_parameters(
+                &world,
+                &demand,
+                &tnet,
+                sim_cfg,
+                None,
+                &obs,
+                if tune { 4 } else { 0 },
+            )?;
+            let rep = &res.calibrated_report;
+            println!(
+                "\n=== FHWA / DfT GEH Calibration Report ({:.2}s, {} evals) ===",
+                t0.elapsed().as_secs_f64(),
+                res.evaluations
+            );
+            println!(
+                "Observations: {} matched ({} rejected)  |  Median GEH: {:.2}  |  Mean GEH: {:.2}  |  Max GEH: {:.2}",
+                rep.count_obs, rep.rejected_obs, rep.median_geh, rep.mean_geh, rep.max_geh
+            );
+            println!(
+                "GEH < 5.0:    {:.1}%  |  GEH < 10.0: {:.1}%  |  DfT 85% Pass: {}",
+                rep.pct_geh_under_5,
+                rep.pct_geh_under_10,
+                if rep.passes_dft_85pct_under_5 { "PASS" } else { "FAIL" }
+            );
+            println!(
+                "RMSE:         {:.1} vph  |  R²: {:.3}  |  MAPE: {:.1}%",
+                rep.rmse, rep.r_squared, rep.mape_pct
+            );
+            if tune {
+                println!(
+                    "Tuned params: car_monetary_equiv_s={:.1}, mnl_theta_per_min={:.4}, bike_discomfort_mult={:.2} (initial mean GEH {:.2} -> {:.2})",
+                    res.calibrated_config.car_monetary_equiv_s,
+                    res.calibrated_config.mnl_theta_per_min,
+                    res.calibrated_config.bike_discomfort_mult,
+                    res.initial_report.mean_geh,
+                    res.calibrated_report.mean_geh,
+                );
+            }
+            for it in &rep.items {
+                println!(
+                    "  - {:<24} edge={:<7} mod={:>7.1} vph  obs={:>7.1} vph  err={:>+6.1}%  GEH={:.2}",
+                    it.label,
+                    it.snapped_edge
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    it.modeled,
+                    it.observed,
+                    it.error_pct,
+                    it.geh
+                );
             }
         }
         Commands::BenchAll {
