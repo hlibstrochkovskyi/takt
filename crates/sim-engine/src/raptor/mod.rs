@@ -208,6 +208,134 @@ struct RideParent {
     run_idx: Option<u32>,
 }
 
+/// Stack-allocated zero-heap-allocation transit journey returned by `RaptorNetwork::evaluate_destination_from_scratch`.
+/// RAPTOR runs at most 3 rounds, so every valid itinerary has strictly `1..=3` legs!
+#[derive(Debug, Clone, Copy)]
+pub struct CompactJourney {
+    pub total_generalized_s: f32,
+    pub total_clock_s: f32,
+    pub num_legs: u8,
+    pub legs: [TransitLeg; 3],
+}
+
+impl CompactJourney {
+    #[inline]
+    pub fn leg_slice(&self) -> &[TransitLeg] {
+        &self.legs[..(self.num_legs as usize).min(3)]
+    }
+
+    #[inline]
+    pub fn num_transfers(&self) -> u8 {
+        self.num_legs.saturating_sub(1)
+    }
+}
+
+/// Reusable per-thread RAPTOR scratch workspace eliminating ALL heap allocations per query!
+pub struct RaptorScratch {
+    objective: RaptorObjective,
+    round_gen: Vec<f32>,
+    round_clock: Vec<f32>,
+    board_round: Vec<u8>,
+    board_via_xfer: Vec<bool>,
+    best_tr_gen: Vec<f32>,
+    best_tr_clock: Vec<f32>,
+    best_round: Vec<u8>,
+    best_via_xfer: Vec<bool>,
+    ride_parents: Vec<[Option<RideParent>; 4]>,
+    xfer_parents: Vec<[Option<StopId>; 4]>,
+    marked_stops: Vec<bool>,
+    prev_gen: Vec<f32>,
+    prev_clock: Vec<f32>,
+    prev_board_round: Vec<u8>,
+    prev_board_xfer: Vec<bool>,
+    ride_gen: Vec<f32>,
+    ride_clock: Vec<f32>,
+    ride_improved: Vec<bool>,
+    route_min_pos: Vec<u16>,
+    active_routes: Vec<u32>,
+}
+
+impl Default for RaptorScratch {
+    fn default() -> Self {
+        Self {
+            objective: RaptorObjective::Generalized,
+            round_gen: Vec::new(),
+            round_clock: Vec::new(),
+            board_round: Vec::new(),
+            board_via_xfer: Vec::new(),
+            best_tr_gen: Vec::new(),
+            best_tr_clock: Vec::new(),
+            best_round: Vec::new(),
+            best_via_xfer: Vec::new(),
+            ride_parents: Vec::new(),
+            xfer_parents: Vec::new(),
+            marked_stops: Vec::new(),
+            prev_gen: Vec::new(),
+            prev_clock: Vec::new(),
+            prev_board_round: Vec::new(),
+            prev_board_xfer: Vec::new(),
+            ride_gen: Vec::new(),
+            ride_clock: Vec::new(),
+            ride_improved: Vec::new(),
+            route_min_pos: Vec::new(),
+            active_routes: Vec::new(),
+        }
+    }
+}
+
+impl RaptorScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn prepare(&mut self, n: usize, num_routes: usize) {
+        self.round_gen.clear();
+        self.round_gen.resize(n, f32::INFINITY);
+        self.round_clock.clear();
+        self.round_clock.resize(n, f32::INFINITY);
+        self.board_round.clear();
+        self.board_round.resize(n, 0);
+        self.board_via_xfer.clear();
+        self.board_via_xfer.resize(n, false);
+
+        self.best_tr_gen.clear();
+        self.best_tr_gen.resize(n, f32::INFINITY);
+        self.best_tr_clock.clear();
+        self.best_tr_clock.resize(n, f32::INFINITY);
+        self.best_round.clear();
+        self.best_round.resize(n, 0);
+        self.best_via_xfer.clear();
+        self.best_via_xfer.resize(n, false);
+
+        self.ride_parents.clear();
+        self.ride_parents.resize(n, [None; 4]);
+        self.xfer_parents.clear();
+        self.xfer_parents.resize(n, [None; 4]);
+
+        self.marked_stops.clear();
+        self.marked_stops.resize(n, false);
+        self.prev_gen.clear();
+        self.prev_gen.resize(n, f32::INFINITY);
+        self.prev_clock.clear();
+        self.prev_clock.resize(n, f32::INFINITY);
+        self.prev_board_round.clear();
+        self.prev_board_round.resize(n, 0);
+        self.prev_board_xfer.clear();
+        self.prev_board_xfer.resize(n, false);
+        self.ride_gen.clear();
+        self.ride_gen.resize(n, f32::INFINITY);
+        self.ride_clock.clear();
+        self.ride_clock.resize(n, f32::INFINITY);
+        self.ride_improved.clear();
+        self.ride_improved.resize(n, false);
+
+        self.route_min_pos.clear();
+        self.route_min_pos.resize(num_routes, u16::MAX);
+        self.active_routes.clear();
+    }
+}
+
 /// Result of a One-to-All RAPTOR query from a single origin point & departure time.
 /// Maintains separate immutable ride labels and footpath transfer labels per round so
 /// reconstructed itineraries ALWAYS match the exact priced cost with zero possibility of cycles.
@@ -420,7 +548,34 @@ impl RaptorNetwork {
 
     /// Runs a 3-round (up to 2 transfers) One-to-All RAPTOR query optimizing generalized cost.
     pub fn query_one_to_all(&self, origin_xy: MetersXY, dep_s: u32) -> RaptorResult {
-        self.query_one_to_all_inner(origin_xy, dep_s, RaptorObjective::Generalized, 0.0)
+        self.query_one_to_all_inner(
+            origin_xy,
+            dep_s,
+            RaptorObjective::Generalized,
+            0.0,
+            self.bike_access_enabled,
+            self.park_and_ride_enabled,
+        )
+    }
+
+    /// Runs a 3-round One-to-All RAPTOR query gated by the traveler's actual vehicle availability
+    /// (`allow_bike` for Bike+Ride, `allow_pnr` for Park & Ride, intersected with network settings).
+    pub fn query_one_to_all_with_access(
+        &self,
+        origin_xy: MetersXY,
+        dep_s: u32,
+        objective: RaptorObjective,
+        allow_bike: bool,
+        allow_pnr: bool,
+    ) -> RaptorResult {
+        self.query_one_to_all_inner(
+            origin_xy,
+            dep_s,
+            objective,
+            0.0,
+            self.bike_access_enabled && allow_bike,
+            self.park_and_ride_enabled && allow_pnr,
+        )
     }
 
     /// Runs a 3-round One-to-All RAPTOR query for a spatially aggregated zone centroid with
@@ -437,6 +592,8 @@ impl RaptorNetwork {
             dep_s,
             RaptorObjective::Generalized,
             origin_sigma_m.max(0.0),
+            self.bike_access_enabled,
+            self.park_and_ride_enabled,
         )
     }
 
@@ -447,7 +604,14 @@ impl RaptorNetwork {
         dep_s: u32,
         objective: RaptorObjective,
     ) -> RaptorResult {
-        self.query_one_to_all_inner(origin_xy, dep_s, objective, 0.0)
+        self.query_one_to_all_inner(
+            origin_xy,
+            dep_s,
+            objective,
+            0.0,
+            self.bike_access_enabled,
+            self.park_and_ride_enabled,
+        )
     }
 
     /// Counts spatially distinct stop clusters (`>= 120m` apart, up to `6`) inside `1.4 * sigma_m`
@@ -481,12 +645,537 @@ impl RaptorNetwork {
         (count.max(1)) as f32
     }
 
+    /// Precomputes lossless access `(stop_idx, access_gen_s, access_clock_s)` and egress
+    /// `(stop_idx, egress_gen_s, egress_clock_s)` stop lists ONCE per zone for a candidate
+    /// `RaptorNetwork`, turning O(Z²) R-Tree lookups in FastEval into O(Z) with exact parity!
+    pub fn precompute_zone_access_egress(
+        &self,
+        zone_centers: &[MetersXY],
+        zone_sigmas: &[f32],
+    ) -> (Vec<Vec<(usize, f32, f32)>>, Vec<Vec<(usize, f32, f32)>>) {
+        self.precompute_zone_access_egress_with_options(
+            zone_centers,
+            zone_sigmas,
+            RaptorObjective::Generalized,
+            self.bike_access_enabled,
+            self.park_and_ride_enabled,
+        )
+    }
+
+    /// Precomputes lossless zone access & egress lists with explicit objective and traveler-level
+    /// Bike+Ride / Park & Ride eligibility (intersected with network policy flags).
+    pub fn precompute_zone_access_egress_with_options(
+        &self,
+        zone_centers: &[MetersXY],
+        zone_sigmas: &[f32],
+        objective: RaptorObjective,
+        allow_bike: bool,
+        allow_pnr: bool,
+    ) -> (Vec<Vec<(usize, f32, f32)>>, Vec<Vec<(usize, f32, f32)>>) {
+        let bike_on = self.bike_access_enabled && allow_bike;
+        let pnr_on = self.park_and_ride_enabled && allow_pnr;
+        let search_r = if pnr_on {
+            3500.0f32
+        } else if bike_on {
+            2200.0f32
+        } else {
+            1200.0f32
+        };
+        let egress_r = 1200.0f32;
+        let walk_mps = 1.25f32;
+        let bike_mps = 3.8f32;
+        let pnr_mps = 8.5f32;
+
+        let is_better = |cand_g: f32, cand_c: f32, cur_g: f32, cur_c: f32| -> bool {
+            match objective {
+                RaptorObjective::Generalized => cand_g < cur_g,
+                RaptorObjective::Clock => cand_c < cur_c || (cand_c == cur_c && cand_g < cur_g),
+            }
+        };
+
+        let mut access_all = Vec::with_capacity(zone_centers.len());
+        let mut egress_all = Vec::with_capacity(zone_centers.len());
+
+        for (&xy, &sigma_raw) in zone_centers.iter().zip(zone_sigmas.iter()) {
+            let sigma = sigma_raw.max(0.0);
+            let k_clusters = self.local_stop_cluster_count(xy, sigma);
+            let sigma2_half = 0.5 * sigma * sigma / k_clusters;
+
+            let env_a = AABB::from_corners(
+                [xy.x - search_r, xy.y - search_r],
+                [xy.x + search_r, xy.y + search_r],
+            );
+            let mut acc = Vec::new();
+            let mut egr = Vec::new();
+            for item in self.stop_tree.locate_in_envelope_intersecting(&env_a) {
+                let sid = item.stop_id.as_usize();
+                let raw_straight = xy.distance_to(self.stop_xy[sid]);
+                let straight = if sigma2_half > 0.0 {
+                    (raw_straight * raw_straight + sigma2_half).sqrt()
+                } else {
+                    raw_straight
+                };
+                let d = straight * 1.18;
+                let vert = self.stop_vertical_access_s[sid];
+                let mut access_clock = f32::INFINITY;
+                let mut access_gen = f32::INFINITY;
+                if straight <= 1200.0 {
+                    let c = d / walk_mps + vert;
+                    access_clock = c;
+                    access_gen = c * 1.30;
+                }
+                if bike_on && d <= 2200.0 {
+                    let c = d / bike_mps + 75.0 + vert;
+                    let g = c * 1.25;
+                    if is_better(g, c, access_gen, access_clock) {
+                        access_gen = g;
+                        access_clock = c;
+                    }
+                }
+                if pnr_on && self.stop_is_pnr[sid] && d <= 3500.0 {
+                    let c = d / pnr_mps + 180.0 + vert;
+                    let g = c * 1.15;
+                    if is_better(g, c, access_gen, access_clock) {
+                        access_gen = g;
+                        access_clock = c;
+                    }
+                }
+                if access_gen.is_finite() {
+                    acc.push((sid, access_gen, access_clock));
+                }
+                if straight <= egress_r {
+                    let ec = d / walk_mps + self.stop_vertical_egress_s[sid];
+                    egr.push((sid, ec * 1.30, ec));
+                }
+            }
+            // Retain the complete spatial catchment without lossy route-count pruning so
+            // timetable boarding, earlier alighting, and transfer-only stops match Meso exactly.
+            access_all.push(acc);
+            egress_all.push(egr);
+        }
+        (access_all, egress_all)
+    }
+
+    /// Zero-allocation One-to-All RAPTOR query writing directly into a reusable `RaptorScratch` buffer!
+    pub fn query_one_to_all_into_scratch(
+        &self,
+        access_stops: &[(usize, f32, f32)],
+        dep_s: u32,
+        objective: RaptorObjective,
+        sc: &mut RaptorScratch,
+    ) {
+        let n = self.num_stops;
+        let num_routes = self.routes.len();
+        sc.prepare(n, num_routes);
+        sc.objective = objective;
+
+        let is_better = |cand_g: f32, cand_c: f32, cur_g: f32, cur_c: f32| -> bool {
+            match objective {
+                RaptorObjective::Generalized => cand_g < cur_g,
+                RaptorObjective::Clock => cand_c < cur_c || (cand_c == cur_c && cand_g < cur_g),
+            }
+        };
+
+        let mut any_marked = false;
+        for &(sid, access_gen, access_clock) in access_stops {
+            if is_better(access_gen, access_clock, sc.round_gen[sid], sc.round_clock[sid]) {
+                sc.round_gen[sid] = access_gen;
+                sc.round_clock[sid] = access_clock;
+                sc.board_round[sid] = 0;
+                sc.board_via_xfer[sid] = false;
+                sc.marked_stops[sid] = true;
+                any_marked = true;
+            }
+        }
+
+        let transfer_penalty_s = 180.0f32;
+        for round in 1..=3usize {
+            if !any_marked {
+                break;
+            }
+            sc.prev_gen.copy_from_slice(&sc.round_gen);
+            sc.prev_clock.copy_from_slice(&sc.round_clock);
+            sc.prev_board_round.copy_from_slice(&sc.board_round);
+            sc.prev_board_xfer.copy_from_slice(&sc.board_via_xfer);
+
+            sc.active_routes.clear();
+            for s in 0..n {
+                if !sc.marked_stops[s] {
+                    continue;
+                }
+                for &(r_idx, pos) in &self.stop_to_routes[s] {
+                    let ri = r_idx as usize;
+                    if sc.route_min_pos[ri] == u16::MAX {
+                        sc.route_min_pos[ri] = pos;
+                        sc.active_routes.push(r_idx);
+                    } else if pos < sc.route_min_pos[ri] {
+                        sc.route_min_pos[ri] = pos;
+                    }
+                }
+            }
+            if sc.active_routes.len() > 1 {
+                sc.active_routes.sort_unstable();
+            }
+
+            sc.marked_stops.fill(false);
+            any_marked = false;
+            sc.ride_gen.fill(f32::INFINITY);
+            sc.ride_clock.fill(f32::INFINITY);
+            sc.ride_improved.fill(false);
+
+            for ar_i in 0..sc.active_routes.len() {
+                let r_idx = sc.active_routes[ar_i];
+                let start_pos = sc.route_min_pos[r_idx as usize];
+                sc.route_min_pos[r_idx as usize] = u16::MAX;
+                let route = &self.routes[r_idx as usize];
+                let mode_comfort = mode_in_vehicle_comfort_mult(route.mode);
+
+                #[derive(Clone, Copy)]
+                struct Onboard {
+                    run_index: Option<usize>,
+                    b_pos: u16,
+                    b_sid: StopId,
+                    service_period: usize,
+                    b_gen_w: f32,
+                    b_clock_w: f32,
+                    b_round: u8,
+                    b_xfer: bool,
+                    acc_g: f32,
+                    acc_c: f32,
+                }
+                let mut onboard = [Onboard {
+                    run_index: None,
+                    b_pos: 0,
+                    b_sid: StopId::new(0),
+                    service_period: 0,
+                    b_gen_w: 0.0,
+                    b_clock_w: 0.0,
+                    b_round: 0,
+                    b_xfer: false,
+                    acc_g: 0.0,
+                    acc_c: 0.0,
+                }; 4];
+                let mut onboard_len = 0usize;
+
+                for pos in (start_pos as usize)..route.stops.len() {
+                    let sid = route.stops[pos];
+                    let si = sid.as_usize();
+
+                    if pos > 0 && onboard_len > 0 {
+                        for b in &mut onboard[..onboard_len] {
+                            let bp = b.service_period;
+                            let cum_t = &route.cum_time_by_period[bp];
+                            let seg_dt = if let Some(idx) = b.run_index {
+                                let run = &route.timetable[idx];
+                                let from = if pos - 1 == b.b_pos as usize {
+                                    run[pos - 1][1]
+                                } else {
+                                    run[pos - 1][0]
+                                };
+                                run[pos][0].saturating_sub(from) as f32
+                            } else {
+                                (cum_t[pos] - cum_t[pos - 1]).max(0.0)
+                            };
+                            let mult = if let Some(idx) = b.run_index {
+                                route
+                                    .run_crowd_mult
+                                    .get(idx)
+                                    .and_then(|v| v.get(pos - 1))
+                                    .copied()
+                                    .unwrap_or(1.0)
+                            } else {
+                                route.seg_crowd_mult_by_period[bp][pos - 1]
+                            };
+                            b.acc_g += seg_dt * mode_comfort * mult;
+                            b.acc_c += seg_dt;
+                        }
+                    }
+
+                    for b in &onboard[..onboard_len] {
+                        let cand_gen = b.b_gen_w + b.acc_g;
+                        let cand_clock = b.b_clock_w + b.acc_c;
+                        if is_better(cand_gen, cand_clock, sc.ride_gen[si], sc.ride_clock[si])
+                            && is_better(
+                                cand_gen,
+                                cand_clock,
+                                sc.best_tr_gen[si],
+                                sc.best_tr_clock[si],
+                            )
+                        {
+                            sc.ride_gen[si] = cand_gen;
+                            sc.ride_clock[si] = cand_clock;
+                            sc.ride_parents[si][round] = Some(RideParent {
+                                prev_stop: b.b_sid,
+                                prev_round: b.b_round,
+                                prev_via_xfer: b.b_xfer,
+                                route_idx: r_idx,
+                                board_pos: b.b_pos,
+                                alight_pos: pos as u16,
+                                service_period: b.service_period,
+                                run_idx: b.run_index.map(|i| i as u32),
+                            });
+                            sc.ride_improved[si] = true;
+
+                            sc.best_tr_gen[si] = cand_gen;
+                            sc.best_tr_clock[si] = cand_clock;
+                            sc.best_round[si] = round as u8;
+                            sc.best_via_xfer[si] = false;
+
+                            if is_better(cand_gen, cand_clock, sc.round_gen[si], sc.round_clock[si])
+                            {
+                                sc.round_gen[si] = cand_gen;
+                                sc.round_clock[si] = cand_clock;
+                                sc.board_round[si] = round as u8;
+                                sc.board_via_xfer[si] = false;
+                                sc.marked_stops[si] = true;
+                                any_marked = true;
+                            }
+                        }
+                    }
+
+                    let prev_g = sc.prev_gen[si];
+                    let prev_c = sc.prev_clock[si];
+                    if prev_g.is_finite() && prev_c.is_finite() {
+                        let ready = dep_s as f32 + prev_c.max(0.);
+                        let (cands, cand_cnt) = route.boarding_candidates(pos, ready, objective);
+                        for (wait_clock, bp, run) in cands[..cand_cnt].iter().flatten().copied() {
+                            let wait_gen =
+                                wait_clock * 1.5 + if round > 1 { transfer_penalty_s } else { 0.0 };
+                            let cand_b_gen = prev_g + wait_gen;
+                            let cand_b_clock = prev_c + wait_clock;
+                            let new_label = Onboard {
+                                run_index: run,
+                                b_pos: pos as u16,
+                                b_sid: sid,
+                                service_period: bp,
+                                b_gen_w: cand_b_gen,
+                                b_clock_w: cand_b_clock,
+                                b_round: sc.prev_board_round[si],
+                                b_xfer: sc.prev_board_xfer[si],
+                                acc_g: 0.0,
+                                acc_c: 0.0,
+                            };
+
+                            if route.timetable.is_empty() || objective == RaptorObjective::Clock {
+                                let replace = if onboard_len == 0 {
+                                    true
+                                } else {
+                                    let cur = &onboard[0];
+                                    let dwell = cur
+                                        .run_index
+                                        .filter(|_| pos + 1 < route.stops.len())
+                                        .map(|idx| {
+                                            let r = &route.timetable[idx];
+                                            r[pos][1].saturating_sub(r[pos][0]) as f32
+                                        })
+                                        .unwrap_or(0.0);
+                                    let dwell_g = if dwell > 0.0 {
+                                        let m = cur
+                                            .run_index
+                                            .and_then(|idx| {
+                                                route
+                                                    .run_crowd_mult
+                                                    .get(idx)
+                                                    .and_then(|v| v.get(pos))
+                                                    .copied()
+                                            })
+                                            .unwrap_or_else(|| {
+                                                route.seg_crowd_mult_by_period[cur.service_period]
+                                                    [pos]
+                                            });
+                                        dwell * mode_comfort * m
+                                    } else {
+                                        0.0
+                                    };
+                                    is_better(
+                                        cand_b_gen,
+                                        cand_b_clock,
+                                        cur.b_gen_w + cur.acc_g + dwell_g,
+                                        cur.b_clock_w + cur.acc_c + dwell,
+                                    )
+                                };
+                                if replace {
+                                    onboard[0] = new_label;
+                                    onboard_len = 1;
+                                }
+                            } else if let Some(cur) =
+                                onboard[..onboard_len].iter_mut().find(|b| b.run_index == run)
+                            {
+                                let dwell = run
+                                    .filter(|_| pos + 1 < route.stops.len())
+                                    .map(|idx| {
+                                        let r = &route.timetable[idx];
+                                        r[pos][1].saturating_sub(r[pos][0]) as f32
+                                    })
+                                    .unwrap_or(0.0);
+                                let dwell_g = if dwell > 0.0 {
+                                    let m = run
+                                        .and_then(|idx| {
+                                            route
+                                                .run_crowd_mult
+                                                .get(idx)
+                                                .and_then(|v| v.get(pos))
+                                                .copied()
+                                        })
+                                        .unwrap_or(1.0);
+                                    dwell * mode_comfort * m
+                                } else {
+                                    0.0
+                                };
+                                if is_better(
+                                    cand_b_gen,
+                                    cand_b_clock,
+                                    cur.b_gen_w + cur.acc_g + dwell_g,
+                                    cur.b_clock_w + cur.acc_c + dwell,
+                                ) {
+                                    *cur = new_label;
+                                }
+                            } else if onboard_len < 4 {
+                                onboard[onboard_len] = new_label;
+                                onboard_len += 1;
+                            } else if let Some((wi, _)) = onboard[..onboard_len]
+                                .iter()
+                                .enumerate()
+                                .max_by(|(_, a), (_, b)| {
+                                    (a.b_gen_w + a.acc_g).total_cmp(&(b.b_gen_w + b.acc_g))
+                                })
+                            {
+                                if cand_b_gen < onboard[wi].b_gen_w + onboard[wi].acc_g {
+                                    onboard[wi] = new_label;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for s in 0..n {
+                if !sc.ride_improved[s] {
+                    continue;
+                }
+                let base_g = sc.ride_gen[s];
+                let base_c = sc.ride_clock[s];
+                for &(to_stop, walk_s) in &self.transfers[s] {
+                    let ti = to_stop.as_usize();
+                    if ti == s {
+                        continue;
+                    }
+                    let cand_c = base_c + walk_s;
+                    let cand_g = base_g + walk_s * 1.30;
+                    if is_better(cand_g, cand_c, sc.best_tr_gen[ti], sc.best_tr_clock[ti]) {
+                        sc.best_tr_gen[ti] = cand_g;
+                        sc.best_tr_clock[ti] = cand_c;
+                        sc.best_round[ti] = round as u8;
+                        sc.best_via_xfer[ti] = true;
+                        sc.xfer_parents[ti][round] = Some(StopId::new(s as u32));
+
+                        if is_better(cand_g, cand_c, sc.round_gen[ti], sc.round_clock[ti]) {
+                            sc.round_gen[ti] = cand_g;
+                            sc.round_clock[ti] = cand_c;
+                            sc.board_round[ti] = round as u8;
+                            sc.board_via_xfer[ti] = true;
+                            sc.marked_stops[ti] = true;
+                            any_marked = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Zero-allocation destination evaluation reading directly from `RaptorScratch` + precomputed
+    /// `egress_stops: &[(stop_idx, egress_gen_s, egress_clock_s)]`! Returns stack `CompactJourney`.
+    #[inline]
+    pub fn evaluate_destination_from_scratch(
+        &self,
+        sc: &RaptorScratch,
+        egress_stops: &[(usize, f32, f32)],
+    ) -> Option<CompactJourney> {
+        let mut best_stop = usize::MAX;
+        let mut best_total_gen = f32::INFINITY;
+        let mut best_total_clock = f32::INFINITY;
+        for &(si, eg_g, eg_c) in egress_stops {
+            if sc.best_round[si] == 0 {
+                continue;
+            }
+            let bg = sc.best_tr_gen[si];
+            if !bg.is_finite() {
+                continue;
+            }
+            let cand_g = bg + eg_g;
+            let cand_c = sc.best_tr_clock[si] + eg_c;
+            let better = match sc.objective {
+                RaptorObjective::Generalized => cand_g < best_total_gen,
+                RaptorObjective::Clock => {
+                    cand_c < best_total_clock
+                        || (cand_c == best_total_clock && cand_g < best_total_gen)
+                }
+            };
+            if better {
+                best_total_gen = cand_g;
+                best_total_clock = cand_c;
+                best_stop = si;
+            }
+        }
+        if best_stop == usize::MAX {
+            return None;
+        }
+        let dummy = TransitLeg {
+            route_idx: 0,
+            board_pos: 0,
+            alight_pos: 0,
+            service_period: 0,
+            run_idx: None,
+        };
+        let mut legs = [dummy; 3];
+        let mut num_legs = 0usize;
+        let mut cur_stop = best_stop;
+        let mut cur_round = sc.best_round[best_stop] as usize;
+        let mut cur_via_xfer = sc.best_via_xfer[best_stop];
+        while cur_round > 0 && num_legs < 3 {
+            if cur_via_xfer {
+                let Some(prev_s) = sc.xfer_parents[cur_stop][cur_round] else {
+                    break;
+                };
+                cur_stop = prev_s.as_usize();
+                cur_via_xfer = false;
+            } else {
+                let Some(rp) = sc.ride_parents[cur_stop][cur_round] else {
+                    break;
+                };
+                legs[num_legs] = TransitLeg {
+                    route_idx: rp.route_idx,
+                    board_pos: rp.board_pos,
+                    alight_pos: rp.alight_pos,
+                    service_period: rp.service_period,
+                    run_idx: rp.run_idx,
+                };
+                num_legs += 1;
+                cur_stop = rp.prev_stop.as_usize();
+                cur_round = rp.prev_round as usize;
+                cur_via_xfer = rp.prev_via_xfer;
+            }
+        }
+        if num_legs == 0 {
+            return None;
+        }
+        legs[..num_legs].reverse();
+        Some(CompactJourney {
+            total_generalized_s: best_total_gen,
+            total_clock_s: best_total_clock,
+            num_legs: num_legs as u8,
+            legs,
+        })
+    }
+
     fn query_one_to_all_inner(
         &self,
         origin_xy: MetersXY,
         dep_s: u32,
         objective: RaptorObjective,
         origin_sigma_m: f32,
+        allow_bike: bool,
+        allow_pnr: bool,
     ) -> RaptorResult {
         let n = self.num_stops;
         let mut round_gen = vec![f32::INFINITY; n];
@@ -512,9 +1201,9 @@ impl RaptorNetwork {
         };
 
         // Round 0: Access stops by Walk (up to 1200m), optional Bike (2200m), or P&R (3500m)
-        let search_r = if self.park_and_ride_enabled {
+        let search_r = if allow_pnr {
             3500.0f32
-        } else if self.bike_access_enabled {
+        } else if allow_bike {
             2200.0f32
         } else {
             1200.0f32
@@ -549,7 +1238,7 @@ impl RaptorNetwork {
                 access_clock = c;
                 access_gen = c * 1.30;
             }
-            if self.bike_access_enabled && d <= 2200.0 {
+            if allow_bike && d <= 2200.0 {
                 let c = d / bike_mps + 75.0 + vert;
                 let g = c * 1.25;
                 if is_better(g, c, access_gen, access_clock) {
@@ -557,7 +1246,7 @@ impl RaptorNetwork {
                     access_clock = c;
                 }
             }
-            if self.park_and_ride_enabled && self.stop_is_pnr[sid] && d <= 3500.0 {
+            if allow_pnr && self.stop_is_pnr[sid] && d <= 3500.0 {
                 let c = d / pnr_mps + 180.0 + vert;
                 let g = c * 1.15;
                 if is_better(g, c, access_gen, access_clock) {

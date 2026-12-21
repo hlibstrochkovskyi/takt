@@ -1333,8 +1333,8 @@ pub fn precompute_auto_spaced_line(
         reverse_length_m += g.edge_length_m[ei];
         max_grade = max_grade.max(g.edge_max_grade_pct[ei]);
     }
-    // Reject extreme one-way loop detours in either direction (e.g. 1.8km forward vs 3.5km reverse!)
-    if reverse_length_m > cum_d * 1.45 || cum_d > reverse_length_m * 1.45 {
+    // Reject extreme one-way loop detours in either direction while permitting real civic rings & divided boulevards
+    if reverse_length_m > cum_d * 1.65 || cum_d > reverse_length_m * 1.65 {
         return None;
     }
     // Project outbound stops monotonically onto the actual `reverse_edges` node chain FIRST,
@@ -1390,7 +1390,7 @@ pub fn precompute_auto_spaced_line(
         return None;
     }
     let mean_pair_offset_m = sum_pair_offset_m / (stop_xy.len().max(1) as f32);
-    if max_pair_offset_m > 360.0 || mean_pair_offset_m > 140.0 {
+    if max_pair_offset_m > 380.0 || mean_pair_offset_m > 190.0 {
         return None;
     }
 

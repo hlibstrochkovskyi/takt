@@ -840,11 +840,12 @@ mod tests {
             patterns: Default::default(),
             timings: Vec::new(),
         };
-        // Disable walking so both agents deterministically drive!
+        // Disable walking & biking so both agents deterministically drive!
         let mut cfg = SimConfig {
             equilibrium_iters: 3,
             point_queues: false,
             max_walk_dist_m: 0.0,
+            max_bike_dist_m: 0.0,
             max_visual_trips: 0,
             seed: 1,
             ..Default::default()
@@ -852,11 +853,172 @@ mod tests {
         for iters in [1u32, 3u32] {
             cfg.equilibrium_iters = iters;
             let out = run_meso_simulation(&city, &demand, &cfg, None, None).unwrap();
+            assert_eq!(
+                out.metrics.car_trips, 2,
+                "iters={iters}: both agents must choose Car to exercise origin admission queueing"
+            );
             let exported = out.period_road_tt[1][e01];
             assert!(
                 (exported - ff).abs() < 0.25,
                 "iters={iters}: exported link time must remain pure in-link {ff:.2}s without origin queue leak, got {exported:.2}s"
             );
         }
+    }
+
+    #[test]
+    fn mnl_4mode_lower_bound_pruning_is_exact() {
+        use crate::common::{mnl_choose_4mode, TravelMode};
+        use demand_gen::SplitMix64;
+
+        // Exact counterexamples from adversarial review: Car=30m, Tr=30m, Walk=None,
+        // Bike lb=33.58m -> real=42.65m with u=0.450725; and Tr=28m, Bike lb=26.2m -> real=35.1m.
+        let mut rng = SplitMix64::new(0xDEADBEEF_1234_5678);
+        let theta = 0.18f32;
+        for _ in 0..20_000 {
+            let car = (rng.next_f32() < 0.92).then(|| 4.0 + rng.next_f32() * 60.0);
+            let tr = (rng.next_f32() < 0.85).then(|| 6.0 + rng.next_f32() * 60.0);
+            let walk_lb = (rng.next_f32() < 0.65).then(|| 2.0 + rng.next_f32() * 45.0);
+            let walk_real = walk_lb.and_then(|lb| {
+                (rng.next_f32() < 0.80).then(|| lb + rng.next_f32() * 35.0)
+            });
+            let bike_lb = (rng.next_f32() < 0.75).then(|| 3.0 + rng.next_f32() * 40.0);
+            let bike_real = bike_lb.and_then(|lb| {
+                (rng.next_f32() < 0.80).then(|| lb + rng.next_f32() * 35.0)
+            });
+            let u = rng.next_f32();
+            let opt = mnl_choose_4mode(car, walk_lb, tr, bike_lb, theta, u);
+            if matches!(opt, Some(TravelMode::Car) | Some(TravelMode::Transit)) {
+                let exact = mnl_choose_4mode(car, walk_real, tr, bike_real, theta, u);
+                assert_eq!(
+                    opt, exact,
+                    "lower-bound pruning disagreed with exact choice: car={car:?} tr={tr:?} w_lb={walk_lb:?} w={walk_real:?} b_lb={bike_lb:?} b={bike_real:?} u={u}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raptor_scratch_matches_original_for_generalized_and_clock() {
+        use crate::raptor::{RaptorNetwork, RaptorObjective, RaptorScratch};
+        use transit_model::{LockState, TransitMode, TransitNetwork};
+
+        let city = core_types::synthetic::build_grid_city(8, 350.0);
+        let mut net = TransitNetwork::default();
+        // Build 3 crossing lines so zones have >10 stops in catchment + transfers!
+        for (idx, (a, b, mode)) in [
+            (0usize, 7usize, TransitMode::Bus),
+            (16, 23, TransitMode::Bus),
+            (0, 56, TransitMode::Metro),
+            (3, 59, TransitMode::Tram),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = net.add_line_from_waypoints(
+                &city,
+                format!("L{idx}"),
+                mode,
+                &[city.graph.node_xy[a], city.graph.node_xy[b]],
+                false,
+                false,
+                LockState::Proposed,
+                None,
+            );
+        }
+        let ff: Vec<f32> = (0..city.graph.num_edges())
+            .map(|e| city.graph.free_flow_time_s(core_types::EdgeId::new(e as u32)))
+            .collect();
+        let period_tt = vec![ff; crate::common::NUM_ROUTING_PERIODS];
+        let rnet = RaptorNetwork::build(&city, &net, &period_tt);
+        let pts: Vec<_> = (0..city.graph.num_nodes())
+            .step_by(5)
+            .map(|i| city.graph.node_xy[i])
+            .collect();
+        let sigmas = vec![0.0f32; pts.len()];
+
+        for obj in [RaptorObjective::Generalized, RaptorObjective::Clock] {
+            let (acc_all, egr_all) =
+                rnet.precompute_zone_access_egress_with_options(&pts, &sigmas, obj, false, false);
+            let mut sc = RaptorScratch::new();
+            for (oi, &oxy) in pts.iter().enumerate() {
+                let ref_res = rnet.query_one_to_all_with_objective(oxy, 8 * 3600, obj);
+                rnet.query_one_to_all_into_scratch(&acc_all[oi], 8 * 3600, obj, &mut sc);
+                for (di, &dxy) in pts.iter().enumerate() {
+                    let j_ref = rnet.evaluate_destination(&ref_res, dxy);
+                    let j_sc = rnet.evaluate_destination_from_scratch(&sc, &egr_all[di]);
+                    assert_eq!(j_ref.is_some(), j_sc.is_some(), "obj={obj:?} ({oi}->{di}) reach mismatch");
+                    if let (Some(a), Some(b)) = (j_ref, j_sc) {
+                        assert!(
+                            (a.total_generalized_s - b.total_generalized_s).abs() < 1e-2
+                                && (a.total_clock_s - b.total_clock_s).abs() < 1e-2,
+                            "obj={obj:?} ({oi}->{di}) cost mismatch: ref=({},{}) scratch=({},{})",
+                            a.total_generalized_s,
+                            a.total_clock_s,
+                            b.total_generalized_s,
+                            b.total_clock_s
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bike_edge_time_penalizes_staircases_and_preserves_lower_bound() {
+        use crate::routing::bike_edge_time_s;
+        let mut city = core_types::synthetic::build_grid_city(3, 120.0);
+        let e0 = 0usize;
+        let e1 = 1usize;
+        city.graph.edge_road_class[e0] = core_types::RoadClass::Steps;
+        city.graph.edge_road_class[e1] = core_types::RoadClass::Residential;
+        city.graph.edge_grade_pct[e1] = 0.0;
+        let speed = 3.7f32;
+        let t_steps = bike_edge_time_s(&city.graph, e0, speed);
+        let t_road = bike_edge_time_s(&city.graph, e1, speed);
+        assert!(
+            t_steps > t_road * 4.0,
+            "carrying bike on stairs ({t_steps:.1}s) must be much slower than riding road ({t_road:.1}s)"
+        );
+        for e in 0..city.graph.num_edges() {
+            let lb = city.graph.edge_length_m[e] / speed;
+            assert!(
+                bike_edge_time_s(&city.graph, e, speed) >= lb - 1e-3,
+                "bike_edge_time_s violated Euclidean lower bound on edge {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn static_bpr_fallback_is_monotone_from_zero_volume() {
+        let city = core_types::synthetic::build_grid_city(4, 250.0);
+        let demand = demand_gen::generate_demand(
+            &city,
+            &demand_gen::DemandConfig {
+                population: 500,
+                agent_scale: 1,
+                seed: 7,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ctx = FastEvalContext::build(&city, &demand, SimConfig::default(), None);
+        // On a uniform 4x4 grid where all edges share identical free-flow time, every loaded
+        // car edge in AM peak must have travel time >= the minimum zero-volume car edge time!
+        let mut min_ratio = f32::INFINITY;
+        let mut max_ratio = 0.0f32;
+        for e in 0..city.graph.num_edges() {
+            if !city.graph.edge_access[e].contains(core_types::AccessMask::CAR) {
+                continue;
+            }
+            let ff = city.graph.free_flow_time_s(core_types::EdgeId::new(e as u32)).max(0.5);
+            let r = ctx.baseline_period_tt[1][e] / ff;
+            min_ratio = min_ratio.min(r);
+            max_ratio = max_ratio.max(r);
+        }
+        // Zero-volume AM peak blend is 0.30 * 1.38 + 0.70 * 1.0 = 1.114 (never jumps down from 1.38!)
+        assert!(
+            min_ratio >= 1.10 && min_ratio <= 1.13 && max_ratio >= min_ratio,
+            "expected monotone static BPR blend from ~1.114x free-flow, got min={min_ratio:.4} max={max_ratio:.4}"
+        );
     }
 }

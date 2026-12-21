@@ -242,6 +242,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
     appliedParetoId,
     simResult,
     simStale,
+    optStale,
     economicsSummary,
     economicsSummaryRunId,
     transitSnapshot,
@@ -288,6 +289,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
       appliedParetoId: s.appliedParetoId,
       simResult: s.simResult,
       simStale: s.simStale,
+      optStale: s.optStale,
       economicsSummary: s.economicsSummary,
       economicsSummaryRunId: s.economicsSummaryRunId,
       transitSnapshot: s.transitSnapshot,
@@ -384,8 +386,8 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
               valueDisplay={formatUsdM(econParams.max_capex_m, 0)}
               value={econParams.max_capex_m}
               min={40}
-              max={3000}
-              step={20}
+              max={8000}
+              step={40}
               editUnit="M"
               onChange={(v) => updateEconParams({ max_capex_m: v })}
             />
@@ -395,7 +397,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
               valueDisplay={`$${econParams.max_annual_opex_m.toFixed(0)}M/yr`}
               value={econParams.max_annual_opex_m}
               min={5}
-              max={250}
+              max={500}
               step={5}
               editUnit="M"
               onChange={(v) => updateEconParams({ max_annual_opex_m: v })}
@@ -512,7 +514,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
             valueDisplay={optMaxNewLines}
             value={optMaxNewLines}
             min={2}
-            max={24}
+            max={60}
             step={1}
             onChange={setOptMaxNewLines}
           />
@@ -522,7 +524,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
             valueDisplay={optIterations}
             value={optIterations}
             min={16}
-            max={80}
+            max={200}
             step={8}
             onChange={setOptIterations}
           />
@@ -706,6 +708,12 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
             </span>
           </div>
 
+          {optStale && (
+            <div className="rounded-[6px] border border-amber-400/25 bg-amber-500/[0.08] px-2.5 py-1.5 text-[10.5px] leading-snug text-amber-200/90">
+              Constraints or population changed — re-run Optimize before applying alternatives.
+            </div>
+          )}
+
           <div className="text-[10.5px] text-[var(--takt-text-2)]">
             {optResult.used_simulated_roads
               ? "Estimates use road times from the last matching 24h run."
@@ -714,7 +722,9 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
           <ParetoFrontChart
             alternatives={optResult.alternatives}
             appliedId={appliedParetoId}
-            onSelect={(id) => void applyParetoAlt(id)}
+            onSelect={(id) => {
+              if (!optStale) void applyParetoAlt(id);
+            }}
           />
 
           {appliedParetoId !== null && (
@@ -835,8 +845,10 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
                       ) : (
                         <button
                           type="button"
+                          disabled={optStale || isOptimizing}
                           onClick={() => void applyParetoAlt(alt.id)}
-                          className="takt-btn-secondary rounded-[4px] px-2 py-0.5 text-[10.5px] font-medium"
+                          title={optStale ? "Re-run Optimize to match current constraints" : undefined}
+                          className="takt-btn-secondary rounded-[4px] px-2 py-0.5 text-[10.5px] font-medium disabled:opacity-40"
                         >
                           Apply
                         </button>

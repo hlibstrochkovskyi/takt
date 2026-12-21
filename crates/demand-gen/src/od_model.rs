@@ -66,9 +66,9 @@ pub struct H3Zone {
 }
 
 pub fn choose_h3_resolution(area_km2: f64) -> Resolution {
-    if area_km2 <= 35.0 {
-        Resolution::Nine // ~0.10 km² hexes (~175m edge)
-    } else if area_km2 <= 250.0 {
+    if area_km2 <= 95.0 {
+        Resolution::Nine // ~0.10 km² hexes (~175m edge, ~350m neighborhood resolution)
+    } else if area_km2 <= 450.0 {
         Resolution::Eight // ~0.73 km² hexes (~460m edge)
     } else {
         Resolution::Seven // ~5.16 km² hexes

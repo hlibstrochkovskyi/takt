@@ -17,6 +17,8 @@ pub struct SimMetrics {
     pub total_trips: u32,
     pub car_trips: u32,
     pub walk_trips: u32,
+    #[serde(default)]
+    pub bike_trips: u32,
     pub transit_trips: u32,
     #[serde(default)]
     pub point_queues: bool,
@@ -31,6 +33,8 @@ pub struct SimMetrics {
 
     pub car_share_pct: f32,
     pub walk_share_pct: f32,
+    #[serde(default)]
+    pub bike_share_pct: f32,
     pub transit_share_pct: f32,
 
     pub avg_travel_time_min: f32,

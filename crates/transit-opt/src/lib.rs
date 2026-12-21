@@ -769,13 +769,13 @@ mod tests {
         }
         pool[6].1.economics.capex_total_m = 105.0;
         let selected = crate::solver::select_verification_indices(&pool, &config);
-        assert_eq!(selected.len(), 24);
+        assert_eq!(selected.len(), 32);
         assert_eq!(
             selected
                 .iter()
                 .collect::<std::collections::BTreeSet<_>>()
                 .len(),
-            24
+            32
         );
         for i in [0, 1, 2, 3, 4, 5, 7, 8, 39] {
             assert!(selected.contains(&i), "missing candidate {i}");

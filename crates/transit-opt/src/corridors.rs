@@ -448,11 +448,11 @@ fn estimate_corridor_grade(world: &CityWorld, a: MetersXY, b: MetersXY) -> f32 {
     max_g
 }
 
-/// Discovers `1..=4` major urban transit interchange hubs by combining:
+/// Discovers `1..=8` major urban transit interchange hubs by combining:
 /// 1. Urban arterial passenger flow centrality (excluding limited-access Motorways/Trunks!)
 /// 2. Local H3 employment & residential gravity
-/// Automatically locates real civic/rail hubs (e.g. Luisenplatz & Hauptbahnhof in Darmstadt)
-/// without any city-specific hardcoding!
+/// 3. Major civic / rail `TransitHub` POIs (e.g. Hauptbahnhof, Hauptwache, Luisenplatz)
+/// Automatically locates real polycentric urban hubs without any city-specific hardcoding!
 pub fn discover_major_hubs(
     world: &CityWorld,
     demand: &DemandModel,
@@ -463,7 +463,14 @@ pub fn discover_major_hubs(
         return Vec::new();
     }
     let city_span = compute_city_span(zones);
-    let hub_sep = (city_span * 0.17).clamp(550.0, 1250.0);
+    let max_hubs = if city_span >= 8_000.0 {
+        8usize
+    } else if city_span >= 4_500.0 {
+        6usize
+    } else {
+        4usize
+    };
+    let hub_sep = (city_span * 0.14).clamp(550.0, 1250.0);
 
     // Project non-Motorway arterial edge flows onto a 250m grid so every H3 zone gets its true street flow centrality!
     let mut flow_grid: HashMap<(i32, i32), f32> = HashMap::new();
@@ -475,7 +482,6 @@ pub fn discover_major_hubs(
             if f <= 0.1 || ei >= g.num_edges() {
                 continue;
             }
-            // Exclude limited-access motorways/trunks where pedestrian hubs cannot exist!
             if matches!(
                 g.edge_road_class[ei],
                 RoadClass::Motorway | RoadClass::Trunk
@@ -487,7 +493,6 @@ pub fn discover_major_hubs(
                 RoadClass::Tertiary => 1.0,
                 _ => 0.45,
             };
-            // Length-weight flow deposition so densely subdivided OSM ways do not artificially inflate hubs!
             let len_w = g.edge_length_m[ei] / 100.0;
             let xy = g.node_xy[g.edge_targets[ei].as_usize()];
             let key = ((xy.x * inv).floor() as i32, (xy.y * inv).floor() as i32);
@@ -499,20 +504,58 @@ pub fn discover_major_hubs(
         }
     }
 
-    let max_act = zones
+    // Project major TransitHub / Civic / University POIs onto the same 250m grid so central stations
+    // & downtown plazas naturally anchor interchange hubs!
+    let mut poi_grid: HashMap<(i32, i32), f32> = HashMap::new();
+    let mut max_poi = 1.0f32;
+    for poi in &world.pois {
+        let w = match poi.kind {
+            core_types::PoiKind::TransitHub => poi.weight * 3.0,
+            core_types::PoiKind::University | core_types::PoiKind::Hospital => poi.weight * 1.4,
+            core_types::PoiKind::Mall | core_types::PoiKind::OfficeCluster => poi.weight * 1.2,
+            _ => 0.0,
+        };
+        if w > 0.0 {
+            let key = (
+                (poi.xy.x / 250.0).floor() as i32,
+                (poi.xy.y / 250.0).floor() as i32,
+            );
+            let e = poi_grid.entry(key).or_insert(0.0);
+            *e += w;
+            if *e > max_poi {
+                max_poi = *e;
+            }
+        }
+    }
+
+    // Smooth zone activity over 450m neighborhood so H3 Res 9 fine hexes capture real multi-block
+    // urban cores (e.g. Hauptwache + Zeil + Hauptbahnhof) instead of single-building spikes!
+    let r_smooth2 = 450.0f32 * 450.0f32;
+    let smoothed_act: Vec<f32> = zones
         .iter()
-        .map(|z| (z.jobs as f32) * 2.2 + (z.residents as f32))
-        .fold(1.0f32, f32::max);
+        .map(|z| {
+            let mut s = 0.0f32;
+            for other in zones {
+                let d2 = z.center_xy.distance_sq(other.center_xy);
+                if d2 <= r_smooth2 {
+                    let w = 1.0 - 0.65 * (d2 / r_smooth2);
+                    s += ((other.jobs as f32) * 2.0 + (other.residents as f32)) * w;
+                }
+            }
+            s
+        })
+        .collect();
+    let max_act = smoothed_act.iter().copied().fold(1.0f32, f32::max);
 
     let mut ranked: Vec<(f32, MetersXY)> = Vec::with_capacity(zones.len());
-    for z in zones {
+    for (zi, z) in zones.iter().enumerate() {
         if is_in_water(world, z.center_xy) {
             continue;
         }
-        let act_norm = ((z.jobs as f32) * 2.2 + (z.residents as f32)) / max_act;
+        let act_norm = smoothed_act[zi] / max_act;
+        let cx = (z.center_xy.x / 250.0).floor() as i32;
+        let cy = (z.center_xy.y / 250.0).floor() as i32;
         let flow_norm = if !flow_grid.is_empty() {
-            let cx = (z.center_xy.x / 250.0).floor() as i32;
-            let cy = (z.center_xy.y / 250.0).floor() as i32;
             let mut fsum = 0.0f32;
             for dx in -1..=1 {
                 for dy in -1..=1 {
@@ -521,14 +564,27 @@ pub fn discover_major_hubs(
                     }
                 }
             }
-            (fsum / (max_flow * 2.5)).min(1.5)
+            (fsum / (max_flow * 2.5)).min(1.4)
+        } else {
+            0.0
+        };
+        let poi_norm = if !poi_grid.is_empty() {
+            let mut psum = 0.0f32;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(&v) = poi_grid.get(&(cx + dx, cy + dy)) {
+                        psum += v;
+                    }
+                }
+            }
+            (psum / (max_poi * 1.8)).min(1.2)
         } else {
             0.0
         };
         let score = if !flow_grid.is_empty() {
-            0.55 * act_norm + 0.45 * flow_norm
+            0.48 * act_norm + 0.34 * flow_norm + 0.18 * poi_norm
         } else {
-            act_norm
+            0.78 * act_norm + 0.22 * poi_norm
         };
         ranked.push((score, z.center_xy));
     }
@@ -538,7 +594,7 @@ pub fn discover_major_hubs(
     for (_, xy) in ranked {
         if hubs.iter().all(|h| h.distance_to(xy) >= hub_sep) {
             hubs.push(xy);
-            if hubs.len() >= 4 {
+            if hubs.len() >= max_hubs {
                 break;
             }
         }
@@ -573,17 +629,17 @@ pub fn discover_candidate_corridors_with_flows(
     let desires = &demand.patterns.top_desire_lines;
     let city_span = compute_city_span(zones);
 
-    let min_corridor_len = (city_span * 0.28)
+    let min_corridor_len = (city_span * 0.25)
         .clamp(400.0, 1200.0)
         .min(city_span * 0.45);
-    let dedup_radius = (city_span * 0.14).clamp(220.0, 520.0);
+    let dedup_radius = (city_span * 0.095).clamp(200.0, 420.0);
 
     let hubs = discover_major_hubs(world, demand, arterial_edge_flows);
     let core_hub = hubs.first().copied();
 
     // Reserve slots above 10 for Ring & Feeder corridors while keeping `0..6` strictly Trunk/RL-stable!
     let trunk_limit = if max_corridors >= 24 {
-        (max_corridors * 55) / 100
+        (max_corridors * 54) / 100
     } else if max_corridors > 10 {
         max_corridors - 6
     } else {
@@ -687,35 +743,84 @@ pub fn discover_candidate_corridors_with_flows(
         }
 
         // -------------------------------------------------------------------
-        // 2. Inter-Hub Spines (Hub 0 <-> Secondary Hubs, extended cleanly into opposing outer sectors)
+        // 2. Polycentric Inter-Hub Cross-City Spines (Outer A -> Hub i -> Hub j -> Outer B!)
+        //    Extends BOTH ends along the aligned hub-to-hub axis (<= 45 deg deflection) so Metro &
+        //    Tram lines form true 6–12 km multi-hub backbones (e.g. Bockenheim -> Hbf -> Hauptwache -> Ostend)!
         // -------------------------------------------------------------------
+        let find_aligned_outer = |from_hub: MetersXY, dir_x: f32, dir_y: f32| -> Option<MetersXY> {
+            let dlen = (dir_x * dir_x + dir_y * dir_y).sqrt().max(1e-3);
+            let (ux, uy) = (dir_x / dlen, dir_y / dlen);
+            let mut best: Option<(f32, MetersXY)> = None;
+            let min_ext = (city_span * 0.14).clamp(450.0, 1400.0);
+            let max_ext = (city_span * 0.50).max(min_ext + 400.0);
+            for z in zones {
+                if is_in_water(world, z.center_xy) {
+                    continue;
+                }
+                let vx = z.center_xy.x - from_hub.x;
+                let vy = z.center_xy.y - from_hub.y;
+                let dist = (vx * vx + vy * vy).sqrt();
+                if dist < min_ext || dist > max_ext {
+                    continue;
+                }
+                let dot = (ux * vx + uy * vy) / dist;
+                if dot < 0.72 {
+                    continue; // Keep deflection <= ~44 deg for smooth >=250m Metro & Tram geometry!
+                }
+                let act = (z.residents as f32) + (z.jobs as f32) * 1.1;
+                if act < min_urban_act {
+                    continue;
+                }
+                let sc = act * dot * ((dist / min_ext).sqrt()).clamp(0.8, 1.5);
+                if best.map(|(bs, _)| sc > bs).unwrap_or(true) {
+                    best = Some((sc, z.center_xy));
+                }
+            }
+            best.map(|(_, xy)| xy)
+        };
+
+        let mut hub_pairs: Vec<(MetersXY, MetersXY)> = Vec::new();
         for &sec_hub in hubs.iter().skip(1) {
+            hub_pairs.push((hub0, sec_hub));
+        }
+        // Also pair secondary core hubs (e.g. Hub 1 <-> Hub 2, Hub 1 <-> Hub 3) for polycentric cities!
+        if hubs.len() >= 3 {
+            hub_pairs.push((hubs[1], hubs[2]));
+        }
+        if hubs.len() >= 4 {
+            hub_pairs.push((hubs[1], hubs[3]));
+            hub_pairs.push((hubs[2], hubs[3]));
+        }
+
+        for (ha, hb) in hub_pairs {
             if selected.len() >= trunk_limit {
                 break;
             }
-            // Extend spine through Hub 0 toward opposite sector anchor so it forms a full cross-city trunk
-            let vx = hub0.x - sec_hub.x;
-            let vy = hub0.y - sec_hub.y;
-            let opposite_ang = vy.atan2(vx);
-            let opp_bin = (((opposite_ang + std::f32::consts::PI) / std::f32::consts::TAU) * 8.0)
-                .floor()
-                .rem_euclid(8.0) as usize;
-            let end_pt = sector_anchors[opp_bin].map(|(_, xy)| xy).unwrap_or(hub0);
-            let (a, b, mid_hubs) = if end_pt.distance_to(hub0) >= 400.0 {
-                (sec_hub, end_pt, vec![hub0])
-            } else {
-                (sec_hub, hub0, Vec::new())
-            };
-            let len = if mid_hubs.is_empty() {
-                a.distance_to(b)
-            } else {
-                a.distance_to(hub0) + hub0.distance_to(b)
-            };
-            if len < min_corridor_len || is_duplicate(&selected, a, b, dedup_radius * 0.9) {
+            let dx = hb.x - ha.x;
+            let dy = hb.y - ha.y;
+            let ext_a = find_aligned_outer(ha, -dx, -dy);
+            let ext_b = find_aligned_outer(hb, dx, dy);
+
+            let mut pts: Vec<MetersXY> = Vec::with_capacity(4);
+            if let Some(ea) = ext_a {
+                pts.push(ea);
+            }
+            pts.push(ha);
+            pts.push(hb);
+            if let Some(eb) = ext_b {
+                pts.push(eb);
+            }
+            let a = *pts.first().unwrap();
+            let b = *pts.last().unwrap();
+            let mid_hubs: Vec<MetersXY> = pts[1..pts.len() - 1].to_vec();
+            let len: f32 = pts.windows(2).map(|w| w[0].distance_to(w[1])).sum();
+            if len < min_corridor_len || is_duplicate(&selected, a, b, dedup_radius * 0.85) {
                 continue;
             }
-            let grade = estimate_corridor_grade(world, a, hub0)
-                .max(estimate_corridor_grade(world, hub0, b));
+            let grade = pts
+                .windows(2)
+                .map(|w| estimate_corridor_grade(world, w[0], w[1]))
+                .fold(0.0f32, f32::max);
             let id = selected.len();
             selected.push(CandidateCorridor {
                 id,
@@ -724,10 +829,71 @@ pub fn discover_candidate_corridors_with_flows(
                 start_xy: a,
                 end_xy: b,
                 length_m: len,
-                daily_demand_score: base_desire_score * 1.05,
+                daily_demand_score: base_desire_score * 1.12,
                 approx_max_grade_pct: grade,
                 hub_points: mid_hubs,
             });
+        }
+
+        // Secondary-hub diameters (Hub 1 & Hub 2): break monocentric single-hub bottleneck!
+        for &sec_hub in hubs.iter().skip(1).take(2) {
+            if selected.len() >= trunk_limit {
+                break;
+            }
+            let mut sec_anchors: [Option<(f32, MetersXY)>; 8] = [None; 8];
+            for z in zones {
+                if is_in_water(world, z.center_xy) {
+                    continue;
+                }
+                let d = z.center_xy.distance_to(sec_hub);
+                if d < min_r || d > max_r {
+                    continue;
+                }
+                let act = (z.residents as f32) + (z.jobs as f32) * 1.15;
+                if act < min_urban_act {
+                    continue;
+                }
+                let sc = act * ((d / min_r).sqrt()).clamp(0.75, 1.35);
+                let ang = (z.center_xy.y - sec_hub.y).atan2(z.center_xy.x - sec_hub.x);
+                let bin = (((ang + std::f32::consts::PI) / std::f32::consts::TAU) * 8.0)
+                    .floor()
+                    .rem_euclid(8.0) as usize;
+                if sec_anchors[bin].map(|(ps, _)| sc > ps).unwrap_or(true) {
+                    sec_anchors[bin] = Some((sc, z.center_xy));
+                }
+            }
+            let mut sec_diams: Vec<(f32, MetersXY, MetersXY)> = Vec::new();
+            for s in 0..4 {
+                if let (Some((sa, xa)), Some((sb, xb))) = (sec_anchors[s], sec_anchors[s + 4]) {
+                    if xa.distance_to(sec_hub) + sec_hub.distance_to(xb) >= min_corridor_len {
+                        sec_diams.push((sa + sb, xa, xb));
+                    }
+                }
+            }
+            sec_diams.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, a, b) in sec_diams.into_iter().take(3) {
+                if selected.len() >= trunk_limit {
+                    break;
+                }
+                if is_duplicate(&selected, a, b, dedup_radius) {
+                    continue;
+                }
+                let len = a.distance_to(sec_hub) + sec_hub.distance_to(b);
+                let grade = estimate_corridor_grade(world, a, sec_hub)
+                    .max(estimate_corridor_grade(world, sec_hub, b));
+                let id = selected.len();
+                selected.push(CandidateCorridor {
+                    id,
+                    label: format!("Cross-Hub {}", id + 1),
+                    role: CorridorRole::Trunk,
+                    start_xy: a,
+                    end_xy: b,
+                    length_m: len,
+                    daily_demand_score: base_desire_score * 1.0,
+                    approx_max_grade_pct: grade,
+                    hub_points: vec![sec_hub],
+                });
+            }
         }
     }
 
@@ -736,12 +902,13 @@ pub fn discover_candidate_corridors_with_flows(
     //     zero assumption that the city is monocentric or radial!)
     // -----------------------------------------------------------------------
     if let Some(flows) = arterial_edge_flows {
+        let max_spines = (max_corridors / 5).clamp(6, 20);
         let spines = extract_flow_driven_spines(
             world,
             flows,
             min_corridor_len,
-            (city_span * 0.72).max(min_corridor_len + 500.0),
-            6,
+            (city_span * 0.85).max(min_corridor_len + 800.0),
+            max_spines,
         );
         for (idx_s, (a, mid, b, flow_sc)) in spines.into_iter().enumerate() {
             if selected.len() >= trunk_limit {
@@ -874,7 +1041,13 @@ pub fn discover_candidate_corridors_with_flows(
     // -----------------------------------------------------------------------
     // 4. Tangential / Orbital Ring Corridors (true angular separation 60°..135° around Hub 0!)
     // -----------------------------------------------------------------------
-    let ring_budget = if max_corridors >= 24 { 8 } else { 2 };
+    let ring_budget = if max_corridors >= 64 {
+        (max_corridors / 6).clamp(10, 18)
+    } else if max_corridors >= 24 {
+        8
+    } else {
+        2
+    };
     let mut added_rings = 0usize;
     let present_sectors: Vec<(usize, f32, MetersXY)> = if let Some(hub0) = core_hub {
         sector_anchors

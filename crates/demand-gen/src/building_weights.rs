@@ -94,10 +94,10 @@ pub fn estimate_realistic_population(world: &CityWorld) -> u32 {
     let blended_density = (gfa_confidence * (gfa_pop / area_km2)
         + (1.0 - gfa_confidence) * (road_pop / area_km2))
         .clamp(1_500.0, 9_500.0);
-    let clamped = (blended_density * area_km2).clamp(5_000.0, 600_000.0);
+    let clamped = (blended_density * area_km2).clamp(5_000.0, 2_000_000.0);
 
     // Round cleanly to nearest 5,000 for crisp UI slider display
-    (((clamped / 5_000.0).round() as u32) * 5_000).clamp(5_000, 600_000)
+    (((clamped / 5_000.0).round() as u32) * 5_000).clamp(5_000, 2_000_000)
 }
 
 /// Computes per-road-node residential, workplace, and errand weights from OSM buildings, POIs,
@@ -208,8 +208,10 @@ pub fn compute_node_weights_for_population(
             continue;
         }
         let idx = nearest.node.as_usize();
-        // Effective gross floor area capped gently so single giant factories don't skew everything
-        let gfa = ((b.footprint_area_m2 as f64) * (b.levels.max(1.0) as f64)).min(120_000.0);
+        // Effective gross floor area capped by building typology so single giant warehouses /
+        // exhibition halls (e.g. trade fair halls) don't overpower dense multi-block downtown cores.
+        let raw_gfa = (b.footprint_area_m2 as f64) * (b.levels.max(1.0) as f64);
+        let gfa = raw_gfa.min(120_000.0);
 
         match b.use_type {
             BuildingUse::Residential => {
@@ -218,40 +220,42 @@ pub fn compute_node_weights_for_population(
             }
             BuildingUse::Mixed => {
                 home_weight[idx] += gfa * 0.55;
-                work_weight[idx] += gfa * 0.45;
-                errand_weight[idx] += gfa * 0.35;
+                work_weight[idx] += gfa.min(60_000.0) * 0.45;
+                errand_weight[idx] += gfa.min(60_000.0) * 0.35;
             }
             BuildingUse::Office => {
-                work_weight[idx] += gfa * 1.3;
-                errand_weight[idx] += gfa * 0.15;
+                work_weight[idx] += gfa.min(75_000.0) * 1.35;
+                errand_weight[idx] += gfa.min(60_000.0) * 0.18;
             }
             BuildingUse::Commercial => {
-                work_weight[idx] += gfa * 0.9;
-                errand_weight[idx] += gfa * 0.7;
+                let eff = gfa.min(40_000.0);
+                work_weight[idx] += eff * 0.85;
+                errand_weight[idx] += eff * 0.70;
             }
             BuildingUse::Retail => {
-                work_weight[idx] += gfa * 0.5;
-                errand_weight[idx] += gfa * 1.4;
+                let eff = gfa.min(45_000.0);
+                work_weight[idx] += eff * 0.55;
+                errand_weight[idx] += eff * 1.45;
             }
             BuildingUse::Industrial => {
-                work_weight[idx] += gfa * 0.45;
+                work_weight[idx] += gfa.min(28_000.0) * 0.32;
             }
             BuildingUse::Education => {
-                work_weight[idx] += gfa * 1.1;
-                errand_weight[idx] += gfa * 0.3;
+                work_weight[idx] += gfa.min(60_000.0) * 1.15;
+                errand_weight[idx] += gfa.min(60_000.0) * 0.35;
             }
             BuildingUse::Healthcare => {
-                work_weight[idx] += gfa * 0.9;
-                errand_weight[idx] += gfa * 0.8;
+                work_weight[idx] += gfa.min(60_000.0) * 0.95;
+                errand_weight[idx] += gfa.min(60_000.0) * 0.80;
             }
             BuildingUse::Civic => {
-                work_weight[idx] += gfa * 0.7;
-                errand_weight[idx] += gfa * 0.5;
+                work_weight[idx] += gfa.min(50_000.0) * 0.80;
+                errand_weight[idx] += gfa.min(50_000.0) * 0.65;
             }
             BuildingUse::Unknown => {
-                home_weight[idx] += gfa * 0.5;
-                work_weight[idx] += gfa * 0.25;
-                errand_weight[idx] += gfa * 0.1;
+                home_weight[idx] += gfa.min(50_000.0) * 0.50;
+                work_weight[idx] += gfa.min(35_000.0) * 0.25;
+                errand_weight[idx] += gfa.min(35_000.0) * 0.12;
             }
         }
     }
@@ -275,7 +279,11 @@ pub fn compute_node_weights_for_population(
                 work_weight[idx] += w * 1.5;
                 errand_weight[idx] += w * 0.3;
             }
-            PoiKind::Hospital | PoiKind::TransitHub | PoiKind::Airport => {
+            PoiKind::TransitHub => {
+                work_weight[idx] += w * 1.8;
+                errand_weight[idx] += w * 1.6;
+            }
+            PoiKind::Hospital | PoiKind::Airport => {
                 work_weight[idx] += w * 1.2;
                 errand_weight[idx] += w * 1.0;
             }

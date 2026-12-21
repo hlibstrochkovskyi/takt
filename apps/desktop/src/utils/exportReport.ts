@@ -138,7 +138,7 @@ function formatUsdM(val: number, decimals = 1, showPlus = false): string {
     <h2>24-Hour Simulation · ${m.point_queues ? "Point queues" : "Spillback"}</h2>
     <div class="grid4">
       <div class="kpi"><span>Avg / P90 · completed</span><strong>${m.avg_travel_time_min.toFixed(1)} / ${m.p90_travel_time_min.toFixed(1)} m</strong></div>
-      <div class="kpi"><span>Mode Split (Car/PT/Walk)</span><strong>${m.car_share_pct.toFixed(0)} / ${m.transit_share_pct.toFixed(0)} / ${m.walk_share_pct.toFixed(0)}%</strong></div>
+      <div class="kpi"><span>Mode Split (Car/PT/Bike/Walk)</span><strong>${m.car_share_pct.toFixed(0)} / ${m.transit_share_pct.toFixed(0)} / ${(m.bike_share_pct ?? 0).toFixed(0)} / ${m.walk_share_pct.toFixed(0)}%</strong></div>
       <div class="kpi"><span>Avg Car Speed</span><strong class="amber">${m.avg_car_speed_kmh.toFixed(1)} km/h</strong></div>
       <div class="kpi"><span>Total Daily Car VKT</span><strong>${Math.round(m.total_vkt_km).toLocaleString()} km</strong></div>
     </div>
@@ -160,7 +160,7 @@ function formatUsdM(val: number, decimals = 1, showPlus = false): string {
             <thead><tr><th>Line</th><th>Mode</th><th>Length</th><th>Stops</th><th>Service</th><th>Boardings</th><th>Peak Load</th><th>CAPEX</th><th>OPEX</th></tr></thead>
             <tbody>${linesRows}</tbody>
           </table>`
-        : `<div class="meta">No public transit lines active (Car + Walk baseline scenario).</div>`
+        : `<div class="meta">No public transit lines active (Car + Bike + Walk baseline scenario).</div>`
     }
   </section>
 

@@ -144,6 +144,7 @@ export interface SimMetrics {
   total_trips: number;
   car_trips: number;
   walk_trips: number;
+  bike_trips?: number;
   transit_trips: number;
   completed_car_trips: number;
   active_at_midnight: number;
@@ -153,6 +154,7 @@ export interface SimMetrics {
   gridlock_releases: number;
   car_share_pct: number;
   walk_share_pct: number;
+  bike_share_pct?: number;
   transit_share_pct: number;
   avg_travel_time_min: number;
   p50_travel_time_min: number;
@@ -442,6 +444,7 @@ export interface FastEvalMetrics {
   daily_boardings: number;
   car_share_pct: number;
   walk_share_pct: number;
+  bike_share_pct?: number;
   transit_share_pct: number;
   avg_travel_time_min: number;
   p90_travel_time_min: number;

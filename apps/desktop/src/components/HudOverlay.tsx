@@ -431,8 +431,8 @@ export function HudOverlay() {
     (acc, b) => acc + Math.round(Math.max(0, b.brush.added_residents)),
     0,
   );
-  const appliedBrushedPop = Math.min(650_000, simPopulation + rawBrushedPop) - simPopulation;
-  const brushedCapped = simPopulation + rawBrushedPop > 650_000;
+  const appliedBrushedPop = Math.min(2_000_000, simPopulation + rawBrushedPop) - simPopulation;
+  const brushedCapped = simPopulation + rawBrushedPop > 2_000_000;
   const isDemandViewOn = layers.h3Hexes && layers.desireLines && h3Metric === "balance";
   const currentHour = Math.min(23, Math.floor(simTimeSec / 3600));
   const activeLayerCount = LAYER_ROWS.filter(([k]) => layers[k]).length;
@@ -1019,7 +1019,7 @@ export function HudOverlay() {
                     label="Population"
                     value={simPopulation}
                     min={5_000}
-                    max={600_000}
+                    max={2_000_000}
                     step={5_000}
                     onChange={setSimPopulation}
                     rightExtra={
@@ -1045,7 +1045,7 @@ export function HudOverlay() {
                             className="ml-1 text-amber-300"
                             title={
                               brushedCapped
-                                ? "Added by brushes (capped at 650k)"
+                                ? "Added by brushes (capped at 2M)"
                                 : "Added by demand brushes"
                             }
                           >
@@ -1085,12 +1085,12 @@ export function HudOverlay() {
                   />
 
                   <PrecisionSlider
-                    label="Visible Vehicles"
+                    label="Rendered Agents"
                     valueDisplay={`${(maxVisualTrips / 1000).toFixed(0)}k`}
                     value={maxVisualTrips}
                     min={12_000}
-                    max={56_000}
-                    step={4_000}
+                    max={150_000}
+                    step={6_000}
                     onChange={setMaxVisualTrips}
                   />
                 </div>
@@ -1565,12 +1565,16 @@ export function HudOverlay() {
                         </div>
                         <div>
                           <div className="font-sans text-[10.5px] text-[var(--takt-text-3)]">
-                            Car / PT / Walk
+                            Car / PT / Bike / Walk
                           </div>
-                          <div className="text-[13px] font-semibold text-[var(--takt-text)]">
+                          <div className="text-[12.5px] font-semibold text-[var(--takt-text)]">
                             {simResult.metrics.car_share_pct.toFixed(0)}
                             <span className="text-[var(--takt-text-3)]">/</span>
                             {simResult.metrics.transit_share_pct.toFixed(0)}
+                            <span className="text-[var(--takt-text-3)]">/</span>
+                            <span className="text-amber-300/90">
+                              {(simResult.metrics.bike_share_pct ?? 0).toFixed(0)}
+                            </span>
                             <span className="text-[var(--takt-text-3)]">/</span>
                             <span className="text-[var(--takt-text-2)]">
                               {simResult.metrics.walk_share_pct.toFixed(0)}%

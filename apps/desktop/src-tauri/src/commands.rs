@@ -332,13 +332,13 @@ pub fn cancel_simulation(state: State<'_, AppState>) {
 }
 
 /// Computes effective simulated population = base slider population + incremental residents
-/// added by active `+Housing` / `+Mixed` demand brushes (clamped cleanly to `[5_000, 650_000]`).
+/// added by active `+Housing` / `+Mixed` demand brushes (clamped cleanly to `[5_000, 2_000_000]`).
 fn effective_population_with_brushes(base_pop: u32, brushes: &[DemandBrush]) -> u32 {
     let added: u32 = brushes
         .iter()
         .map(|b| b.added_residents.max(0.0).round() as u32)
         .fold(0u32, |acc, v| acc.saturating_add(v));
-    base_pop.saturating_add(added).clamp(5_000, 650_000)
+    base_pop.saturating_add(added).clamp(5_000, 2_000_000)
 }
 
 #[tauri::command]
@@ -410,7 +410,7 @@ pub async fn run_simulation(
         let mut s_cfg = SimConfig {
             equilibrium_iters: req.equilibrium_iters.clamp(1, 20),
             point_queues: req.point_queues,
-            max_visual_trips: req.max_visual_trips.min(60_000),
+            max_visual_trips: req.max_visual_trips.min(150_000),
             seed: req.seed,
             ..Default::default()
         };
@@ -428,11 +428,7 @@ pub async fn run_simulation(
         }
         let router_cache = match existing_router_cache {
             Some(c) if c.matches(&world_bg, &s_cfg) => c,
-            _ => Arc::new(SimRouterCache::build(
-                &world_bg,
-                s_cfg.walk_speed_mps,
-                s_cfg.max_walk_dist_m,
-            )),
+            _ => Arc::new(SimRouterCache::build_for_config(&world_bg, &s_cfg)),
         };
         let transit_opt = if transit_snap.lines.is_empty() {
             None
@@ -1782,8 +1778,8 @@ pub async fn run_optimizer_cmd(
             econ: req.econ.to_econ_config(),
             weights: req.weights,
             allowed_modes: req.allowed_modes,
-            max_new_lines: req.max_new_lines.clamp(1, 24),
-            max_iterations: req.max_iterations.clamp(8, 120),
+            max_new_lines: req.max_new_lines.clamp(1, 60),
+            max_iterations: req.max_iterations.clamp(8, 200),
             pareto_count: req.pareto_count.clamp(2, 6),
             seed: req.seed,
         };
@@ -1793,6 +1789,7 @@ pub async fn run_optimizer_cmd(
             point_queues: req.point_queues,
             equilibrium_iters: req.equilibrium_iters.clamp(1, 20),
             transit_fare_usd: effective_fare,
+            seed: req.seed,
             ..SimConfig::default()
         };
         if req.cordon_enabled && req.cordon_toll_usd > 0.0 && req.cordon_radius_m >= 100.0 {
@@ -2684,6 +2681,7 @@ pub async fn inspect_agent(
                 0 => "Car".into(),
                 1 => "Walk".into(),
                 2 => "Transit".into(),
+                3 => "Bike".into(),
                 _ => "Unreachable".into(),
             }
         };
@@ -2760,7 +2758,7 @@ mod e2e_tests {
         // 1. Synthesize realistic city + estimate auto-population
         let world = Arc::new(build_grid_city(10, 260.0));
         let est_pop = estimate_realistic_population(&world);
-        assert!(est_pop >= 5_000 && est_pop <= 600_000);
+        assert!(est_pop >= 5_000 && est_pop <= 2_000_000);
 
         // 2. Demand synthesis with & without interactive DemandBrush
         let base_demand = generate_demand(
@@ -2803,7 +2801,7 @@ mod e2e_tests {
             seed: 42,
             ..Default::default()
         };
-        let router_cache = SimRouterCache::build(&world, sim_cfg.walk_speed_mps, sim_cfg.max_walk_dist_m);
+        let router_cache = SimRouterCache::build_for_config(&world, &sim_cfg);
         let sim_base = run_meso_simulation_with_transit_and_cache(
             &world,
             &base_demand,

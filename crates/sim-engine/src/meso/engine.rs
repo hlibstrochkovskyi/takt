@@ -1,16 +1,16 @@
 use crate::common::{
-    car_cordon_toll_min, car_generalized_cost_with_parking_min, mnl_choose_3mode, routing_period,
-    transit_generalized_cost_min, walk_generalized_cost_min, LineRidershipSummary,
-    ParkingDensityGrid, SimConfig, SimMetrics, TravelMode, NUM_ROUTING_PERIODS, NUM_TIME_BINS,
-    SECONDS_PER_DAY,
+    bike_generalized_cost_min, car_cordon_toll_min, car_generalized_cost_with_parking_min,
+    mnl_choose_4mode, routing_period, transit_generalized_cost_min, walk_generalized_cost_min,
+    LineRidershipSummary, ParkingDensityGrid, SimConfig, SimMetrics, TravelMode,
+    NUM_ROUTING_PERIODS, NUM_TIME_BINS, SECONDS_PER_DAY,
 };
 use crate::error::SimError;
 use crate::meso::road_queues::{
     run_spatial_fifo_queues_with_workspace, QueueRunResult, QueueWorkspace, RoutedCarBatch,
     SampledTrajectory,
 };
-use crate::raptor::{RaptorNetwork, TransitJourney, TransitLeg};
-use crate::routing::{walk_edge_time_s, CarCch, CchMetric, CchScratch};
+use crate::raptor::{RaptorNetwork, RaptorObjective, TransitJourney, TransitLeg};
+use crate::routing::{bike_edge_time_s, walk_edge_time_s, CarCch, CchMetric, CchScratch};
 use core_types::{AccessMask, CityWorld, EdgeId, MetersXY, NodeId, StageTiming};
 use demand_gen::{DemandModel, SplitMix64};
 use rayon::prelude::*;
@@ -171,6 +171,7 @@ struct TripPlan {
     mode: TravelMode,
     reachable: bool,
     walk_time_s: f32,
+    bike_time_s: f32,
     transit_clock_s: f32,
     transit_transfers: u8,
     transit_legs: Vec<TransitLeg>,
@@ -196,33 +197,69 @@ fn frequency_bucket(sec: u32) -> u32 {
 
 const PERIOD_DURATION_H: [f32; NUM_ROUTING_PERIODS] = [6.0, 4.0, 5.0, 4.0, 3.0, 2.0];
 
-/// Reusable per-city contraction hierarchy & walk-distance cache across repeated simulations
+/// Reusable per-city contraction hierarchy & active-mode distance cache across repeated simulations
 /// (e.g. Baseline -> Edit Transit -> Verify 24h in Desktop UI). 100% immutable road geometry!
 pub struct SimRouterCache {
     pub num_edges: usize,
     pub walk_speed_mps: f32,
     pub max_walk_dist_m: f32,
+    pub bike_speed_mps: f32,
+    pub max_bike_dist_m: f32,
     free_flow_s: Vec<f32>,
     walk_edge_s: Vec<f32>,
+    bike_edge_s: Vec<f32>,
     car_cch: CarCch,
     free_flow_metric: CchMetric,
     walk_cch: CarCch,
     walk_metric: CchMetric,
+    bike_metric: CchMetric,
     walk_pair_cache: Mutex<FastMap<(u32, u32), Option<f32>>>,
+    bike_pair_cache: Mutex<FastMap<(u32, u32), Option<f32>>>,
 }
 
 impl SimRouterCache {
     pub fn build(world: &CityWorld, walk_speed_mps: f32, max_walk_dist_m: f32) -> Self {
+        let def = SimConfig::default();
+        Self::build_with_bike(
+            world,
+            walk_speed_mps,
+            max_walk_dist_m,
+            def.bike_speed_mps,
+            def.max_bike_dist_m,
+        )
+    }
+
+    pub fn build_for_config(world: &CityWorld, config: &SimConfig) -> Self {
+        Self::build_with_bike(
+            world,
+            config.walk_speed_mps,
+            config.max_walk_dist_m,
+            config.bike_speed_mps,
+            config.max_bike_dist_m,
+        )
+    }
+
+    pub fn build_with_bike(
+        world: &CityWorld,
+        walk_speed_mps: f32,
+        max_walk_dist_m: f32,
+        bike_speed_mps: f32,
+        max_bike_dist_m: f32,
+    ) -> Self {
         let graph = &world.graph;
         let num_edges = graph.num_edges();
         let walk_speed = walk_speed_mps.max(0.5);
+        let bike_speed = bike_speed_mps.max(1.5);
         let free_flow_s: Vec<f32> = (0..num_edges)
             .map(|e| graph.free_flow_time_s(EdgeId::new(e as u32)).max(0.5))
             .collect();
         let walk_edge_s: Vec<f32> = (0..num_edges)
             .map(|e| walk_edge_time_s(graph, e, walk_speed))
             .collect();
-        let ((car_cch, free_flow_metric), (walk_cch, walk_metric)) = rayon::join(
+        let bike_edge_s: Vec<f32> = (0..num_edges)
+            .map(|e| bike_edge_time_s(graph, e, bike_speed))
+            .collect();
+        let ((car_cch, free_flow_metric), (walk_cch, walk_metric, bike_metric)) = rayon::join(
             || {
                 let cch = CarCch::build(graph);
                 let m = cch.customize(&free_flow_s);
@@ -230,21 +267,29 @@ impl SimRouterCache {
             },
             || {
                 let cch = CarCch::build_for_access(graph, AccessMask::WALK);
-                let m = cch.customize(&walk_edge_s);
-                (cch, m)
+                let (wm, bm) = rayon::join(|| cch.customize(&walk_edge_s), || cch.customize(&bike_edge_s));
+                (cch, wm, bm)
             },
         );
         Self {
             num_edges,
             walk_speed_mps: walk_speed,
             max_walk_dist_m,
+            bike_speed_mps: bike_speed,
+            max_bike_dist_m,
             free_flow_s,
             walk_edge_s,
+            bike_edge_s,
             car_cch,
             free_flow_metric,
             walk_cch,
             walk_metric,
+            bike_metric,
             walk_pair_cache: Mutex::new(FastMap::with_capacity_and_hasher(
+                16384,
+                Default::default(),
+            )),
+            bike_pair_cache: Mutex::new(FastMap::with_capacity_and_hasher(
                 16384,
                 Default::default(),
             )),
@@ -256,6 +301,8 @@ impl SimRouterCache {
         self.num_edges == world.graph.num_edges()
             && (self.walk_speed_mps - config.walk_speed_mps.max(0.5)).abs() < 1e-4
             && (self.max_walk_dist_m - config.max_walk_dist_m).abs() < 1e-2
+            && (self.bike_speed_mps - config.bike_speed_mps.max(1.5)).abs() < 1e-4
+            && (self.max_bike_dist_m - config.max_bike_dist_m).abs() < 1e-2
     }
 }
 
@@ -354,24 +401,25 @@ pub fn run_meso_simulation_with_transit_and_cache(
         "Precomputing free-flow times and contraction hierarchies".into(),
     );
     let walk_speed = config.walk_speed_mps.max(0.5);
+    let bike_speed = config.bike_speed_mps.max(1.5);
     let max_walk_time_s = (config.max_walk_dist_m / walk_speed) * 1.4;
+    let max_bike_time_s = (config.max_bike_dist_m / bike_speed) * 1.45;
+    let car_unavail_pen_min = config.car_unavailable_penalty_s.max(0.0) / 60.0;
     let owned_cache: Option<SimRouterCache> = match router_cache {
         Some(c) if c.matches(world, config) => None,
-        _ => Some(SimRouterCache::build(
-            world,
-            walk_speed,
-            config.max_walk_dist_m,
-        )),
+        _ => Some(SimRouterCache::build_for_config(world, config)),
     };
     let rc: &SimRouterCache = owned_cache
         .as_ref()
         .unwrap_or_else(|| router_cache.unwrap());
     let free_flow_s: &[f32] = &rc.free_flow_s;
     let walk_edge_s: &[f32] = &rc.walk_edge_s;
+    let bike_edge_s: &[f32] = &rc.bike_edge_s;
     let car_cch: &CarCch = &rc.car_cch;
     let free_flow_metric: &CchMetric = &rc.free_flow_metric;
     let walk_cch: &CarCch = &rc.walk_cch;
     let walk_metric: &CchMetric = &rc.walk_metric;
+    let bike_metric: &CchMetric = &rc.bike_metric;
     timings.push(StageTiming {
         stage: "router_alt_setup".into(),
         duration_ms: t_setup.elapsed().as_secs_f64() * 1000.0,
@@ -389,8 +437,8 @@ pub fn run_meso_simulation_with_transit_and_cache(
     };
 
     // Precompute primary trip per agent_id FIRST!
-    // Exact MNL Walk-Bound Pruning lazily evaluates walk distances ONLY for agents whose MNL draw
-    // can actually pick Walk (skipping ~80% of walk queries with 100% mathematical bit-exactness!).
+    // Exact MNL Active-Mode Lower-Bound Pruning lazily evaluates walk/bike distances ONLY for
+    // agents whose MNL draw can actually pick Walk or Bike (100% mathematically bit-exact!).
     let max_agent_id = demand
         .trips
         .agent_id
@@ -405,10 +453,19 @@ pub fn run_meso_simulation_with_transit_and_cache(
             *slot = ti as u32;
         }
     }
-    // Cached exact primary walk time per agent + cross-iteration/cross-run `(origin, dest)` walk cache!
+    // Cached exact primary walk/bike times per agent + cross-iteration/cross-run `(origin, dest)` caches!
     let mut primary_walk_cache: Vec<f32> = vec![f32::NAN; max_agent_id + 1];
+    let mut primary_bike_cache: Vec<f32> = vec![f32::NAN; max_agent_id + 1];
     let mut walk_pair_cache: FastMap<(u32, u32), Option<f32>> = if owned_cache.is_none() {
         rc.walk_pair_cache
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| FastMap::with_capacity_and_hasher(16384, Default::default()))
+    } else {
+        FastMap::with_capacity_and_hasher(16384, Default::default())
+    };
+    let mut bike_pair_cache: FastMap<(u32, u32), Option<f32>> = if owned_cache.is_none() {
+        rc.bike_pair_cache
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| FastMap::with_capacity_and_hasher(16384, Default::default()))
@@ -421,13 +478,50 @@ pub fn run_meso_simulation_with_transit_and_cache(
         return Err(SimError::Cancelled);
     }
 
-    // Keep distinct access points within an H3 cell. Only journeys sharing the
-    // same physical origin and service period may share a one-to-all query.
+    // Hold demand, packet weights and the replanning stream fixed across iteration budgets.
+    let parking_grid = ParkingDensityGrid::build(world);
+
+    // Deterministic per-agent car & bicycle availability (shared identically with FastEval!):
+    // - External highway commuters always have a car and do not bike from highway gateways.
+    // - Residents' private-car availability scales smoothly with home-neighborhood built density
+    //   (88% in low-density suburbs -> 54% in dense European city cores); non-owners still retain
+    //   taxi/ride-hail car fallback at higher monetary+wait friction so zero trips become unreachable.
+    // - ~42% of urban residents consider cycling on trips up to `max_bike_dist_m`.
+    let mut agent_has_car = vec![true; max_agent_id + 1];
+    let mut agent_has_bike = vec![false; max_agent_id + 1];
+    for aid in 0..=max_agent_id {
+        let ti0 = primary_trip_of_agent[aid];
+        if ti0 == u32::MAX {
+            continue;
+        }
+        let kind0 = demand.trips.kind[ti0 as usize];
+        if kind0 == demand_gen::TripKind::ExternalInbound
+            || kind0 == demand_gen::TripKind::ExternalOutbound
+        {
+            agent_has_car[aid] = true;
+            agent_has_bike[aid] = false;
+        } else {
+            let home_xy = graph.node_xy[demand.trips.origin_node[ti0 as usize].as_usize()];
+            let p_car = parking_grid.car_availability(home_xy);
+            let u_car = SplitMix64::derived(config.seed, aid as u64, 0xCA40_0001).next_f32();
+            let u_bike = SplitMix64::derived(config.seed, aid as u64, 0xB1CE_0001).next_f32();
+            agent_has_car[aid] = u_car < p_car;
+            agent_has_bike[aid] = u_bike < 0.42;
+        }
+    }
+
+    // Keep distinct access points within an H3 cell. Only journeys sharing the same physical origin,
+    // service period, and eligible transit access modes (walk / Bike+Ride / P&R) share a query.
     let scheduled =
         transit.is_some_and(|net| net.lines.iter().any(|line| !line.timetable.is_empty()));
-    let mut origin_groups = BTreeMap::<(NodeId, u32), Vec<usize>>::new();
+    let net_bike_access = transit.is_some_and(|net| net.bike_access_enabled);
+    let net_pnr_access = transit.is_some_and(|net| net.park_and_ride_enabled);
+    let mut origin_groups = BTreeMap::<(NodeId, u32, u8), Vec<usize>>::new();
     if has_transit {
         for ti in 0..num_trips {
+            let aid = demand.trips.agent_id[ti].as_usize();
+            let acc_mask = ((net_bike_access && agent_has_bike[aid]) as u8)
+                | (((net_pnr_access && agent_has_car[aid]) as u8) << 1);
             origin_groups
                 .entry((
                     demand.trips.origin_node[ti],
@@ -436,6 +530,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     } else {
                         frequency_bucket(demand.trips.departure_s[ti])
                     },
+                    acc_mask,
                 ))
                 .or_default()
                 .push(ti);
@@ -452,6 +547,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
             mode: TravelMode::Car,
             reachable: false,
             walk_time_s: f32::INFINITY,
+            bike_time_s: f32::INFINITY,
             transit_clock_s: f32::INFINITY,
             transit_transfers: 0,
             transit_legs: Vec::new(),
@@ -497,9 +593,6 @@ pub fn run_meso_simulation_with_transit_and_cache(
     let mut sra_beta = 1.0f32;
     let mut prev_rel_delta = f32::INFINITY;
     let scale = demand.trips.agent_scale.max(1) as u32;
-
-    // Hold demand, packet weights and the replanning stream fixed across iteration budgets.
-    let parking_grid = ParkingDensityGrid::build(world);
 
     for iter in 0..config.equilibrium_iters {
         if is_cancelled() {
@@ -568,14 +661,20 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 }
                 let eval_chunks: Vec<Vec<(usize, Option<TransitJourney>)>> = origin_groups
                     .par_iter()
-                    .filter_map(|&((z, departure), ref trip_ids)| {
+                    .filter_map(|&((z, departure, acc_mask), ref trip_ids)| {
                         let any_replan = trip_ids
                             .iter()
                             .any(|&ti| agent_replan[demand.trips.agent_id[ti].as_usize()]);
                         if !any_replan {
                             return None;
                         }
-                        let res = rnet.query_one_to_all(graph.node_xy[z.as_usize()], departure);
+                        let res = rnet.query_one_to_all_with_access(
+                            graph.node_xy[z.as_usize()],
+                            departure,
+                            RaptorObjective::Generalized,
+                            (acc_mask & 1) != 0,
+                            (acc_mask & 2) != 0,
+                        );
                         let mut out = Vec::with_capacity(trip_ids.len());
                         for &ti in trip_ids {
                             if !agent_replan[demand.trips.agent_id[ti].as_usize()] {
@@ -695,15 +794,14 @@ pub fn run_meso_simulation_with_transit_and_cache(
             primary_dists.extend_from_slice(&chunk);
         }
 
-        // Exact MNL Walk-Bound Pruning (100% mathematically bit-exact!):
-        // Using the strict physical lower bound `straight / walk_speed`, if `mnl_choose_3mode`
-        // STILL picks Car or Transit even with a teleport-straight flat sidewalk, then by
-        // monotonicity of logit weights the agent is 100% guaranteed to pick Car/Transit for ANY
-        // true walk time >= lower bound! Only the ~15–20% of agents where Walk could win compute
-        // exact walk times (and cache them in `primary_walk_cache` across all future iterations!).
+        // Exact MNL Active-Mode (Walk + Bike) Lower-Bound Pruning (100% mathematically bit-exact!):
+        // Using strict physical lower bounds `straight / walk_speed` and `straight / bike_speed`,
+        // if `mnl_choose_4mode` STILL picks Car or Transit even with teleport-straight flat paths,
+        // then by monotonicity of logit weights the agent is 100% guaranteed to pick Car/Transit!
         let mut tour_mode: Vec<Option<TravelMode>> = vec![None; max_agent_id + 1];
         let mut need_walk_aids: Vec<usize> = Vec::new();
         let inv_walk_speed_lb = 0.995 / walk_speed;
+        let inv_bike_speed_lb = 0.995 / bike_speed;
 
         let prelim: Vec<(usize, Option<TravelMode>, bool)> = (0..=max_agent_id)
             .into_par_iter()
@@ -726,12 +824,19 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 let d_xy = world.graph.node_xy[demand.trips.dest_node[ti].as_usize()];
                 let cordon_min = car_cordon_toll_min(o_xy, d_xy, config);
                 let park_s = parking_grid.overhead_s(d_xy, config.car_parking_overhead_s);
+                let extra_car_min = if agent_has_car[aid] {
+                    0.0
+                } else {
+                    car_unavail_pen_min
+                };
                 let car_cost = primary_keys
                     .binary_search(&key)
                     .ok()
                     .and_then(|idx| primary_dists[idx])
                     .map(|car_s| {
-                        car_generalized_cost_with_parking_min(car_s, park_s, config) + cordon_min
+                        car_generalized_cost_with_parking_min(car_s, park_s, config)
+                            + cordon_min
+                            + extra_car_min
                     });
                 let transit_cost = transit_opts_ref
                     .get(ti)
@@ -741,43 +846,72 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     SplitMix64::derived(config.seed, aid as u64, 0xABCD_0000u64 ^ (iter as u64));
                 let u = mode_rng.next_f32();
 
+                let on = demand.trips.origin_node[ti];
+                let dn = demand.trips.dest_node[ti];
+                let straight =
+                    graph.node_xy[on.as_usize()].distance_to(graph.node_xy[dn.as_usize()]);
+                let can_walk = straight <= config.max_walk_dist_m;
+                let can_bike = agent_has_bike[aid] && straight <= config.max_bike_dist_m;
+
                 let cached_w = primary_walk_cache[aid];
-                if !cached_w.is_nan() {
-                    let walk_cost = if cached_w.is_finite() {
+                let cached_b = primary_bike_cache[aid];
+                let walk_resolved = !can_walk || !cached_w.is_nan();
+                let bike_resolved = !can_bike || !cached_b.is_nan();
+                if walk_resolved && bike_resolved {
+                    let walk_cost = if can_walk && cached_w.is_finite() && cached_w <= max_walk_time_s
+                    {
                         Some(walk_generalized_cost_min(cached_w, config))
                     } else {
                         None
                     };
-                    let chosen = mnl_choose_3mode(
+                    let bike_cost = if can_bike && cached_b.is_finite() && cached_b <= max_bike_time_s
+                    {
+                        Some(bike_generalized_cost_min(cached_b, config))
+                    } else {
+                        None
+                    };
+                    let chosen = mnl_choose_4mode(
                         car_cost,
                         walk_cost,
                         transit_cost,
+                        bike_cost,
                         config.mnl_theta_per_min,
                         u,
                     );
                     return Some((aid, chosen, false));
                 }
 
-                let on = demand.trips.origin_node[ti];
-                let dn = demand.trips.dest_node[ti];
-                let straight =
-                    graph.node_xy[on.as_usize()].distance_to(graph.node_xy[dn.as_usize()]);
-                if straight > config.max_walk_dist_m {
-                    let chosen =
-                        mnl_choose_3mode(car_cost, None, transit_cost, config.mnl_theta_per_min, u);
-                    return Some((aid, chosen, false));
-                }
-
-                // Exact lower-bound test: if Car or Transit wins even against optimistic straight-line walk,
-                // it is 100% mathematically guaranteed to win against the true network walk time!
-                let walk_lb_cost = Some(walk_generalized_cost_min(
-                    straight * inv_walk_speed_lb,
-                    config,
-                ));
-                let optimistic = mnl_choose_3mode(
+                let walk_lb_cost = if can_walk {
+                    if !cached_w.is_nan() {
+                        (cached_w.is_finite() && cached_w <= max_walk_time_s)
+                            .then(|| walk_generalized_cost_min(cached_w, config))
+                    } else {
+                        Some(walk_generalized_cost_min(
+                            straight * inv_walk_speed_lb,
+                            config,
+                        ))
+                    }
+                } else {
+                    None
+                };
+                let bike_lb_cost = if can_bike {
+                    if !cached_b.is_nan() {
+                        (cached_b.is_finite() && cached_b <= max_bike_time_s)
+                            .then(|| bike_generalized_cost_min(cached_b, config))
+                    } else {
+                        Some(bike_generalized_cost_min(
+                            straight * inv_bike_speed_lb,
+                            config,
+                        ))
+                    }
+                } else {
+                    None
+                };
+                let optimistic = mnl_choose_4mode(
                     car_cost,
                     walk_lb_cost,
                     transit_cost,
+                    bike_lb_cost,
                     config.mnl_theta_per_min,
                     u,
                 );
@@ -801,11 +935,25 @@ pub fn run_meso_simulation_with_transit_and_cache(
         if !need_walk_aids.is_empty() {
             let t_w = Instant::now();
             let mut w_pairs: Vec<(u32, u32)> = Vec::with_capacity(need_walk_aids.len());
+            let mut b_pairs: Vec<(u32, u32)> = Vec::with_capacity(need_walk_aids.len());
             for &aid in &need_walk_aids {
                 let ti = primary_trip_of_agent[aid] as usize;
-                let key = (demand.trips.origin_node[ti].0, demand.trips.dest_node[ti].0);
-                if !walk_pair_cache.contains_key(&key) {
+                let on = demand.trips.origin_node[ti];
+                let dn = demand.trips.dest_node[ti];
+                let key = (on.0, dn.0);
+                let straight = graph.node_xy[on.as_usize()].distance_to(graph.node_xy[dn.as_usize()]);
+                if straight <= config.max_walk_dist_m
+                    && primary_walk_cache[aid].is_nan()
+                    && !walk_pair_cache.contains_key(&key)
+                {
                     w_pairs.push(key);
+                }
+                if agent_has_bike[aid]
+                    && straight <= config.max_bike_dist_m
+                    && primary_bike_cache[aid].is_nan()
+                    && !bike_pair_cache.contains_key(&key)
+                {
+                    b_pairs.push(key);
                 }
             }
             if !w_pairs.is_empty() {
@@ -822,12 +970,42 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     walk_pair_cache.insert(key, wt);
                 }
             }
+            if !b_pairs.is_empty() {
+                b_pairs.par_sort_unstable();
+                b_pairs.dedup();
+                let b_times = batch_query_walk_cch_pairs(
+                    walk_cch,
+                    bike_metric,
+                    &b_pairs,
+                    max_bike_time_s,
+                    num_nodes,
+                );
+                for (key, bt) in b_pairs.into_iter().zip(b_times.into_iter()) {
+                    bike_pair_cache.insert(key, bt);
+                }
+            }
 
             for &aid in &need_walk_aids {
                 let ti = primary_trip_of_agent[aid] as usize;
                 let key = (demand.trips.origin_node[ti].0, demand.trips.dest_node[ti].0);
-                let wt = walk_pair_cache.get(&key).copied().flatten();
-                primary_walk_cache[aid] = wt.unwrap_or(f32::INFINITY);
+                let o_xy = world.graph.node_xy[demand.trips.origin_node[ti].as_usize()];
+                let d_xy = world.graph.node_xy[demand.trips.dest_node[ti].as_usize()];
+                let straight = o_xy.distance_to(d_xy);
+
+                let wt = if straight <= config.max_walk_dist_m {
+                    let v = walk_pair_cache.get(&key).copied().flatten();
+                    primary_walk_cache[aid] = v.unwrap_or(f32::INFINITY);
+                    v
+                } else {
+                    None
+                };
+                let bt = if agent_has_bike[aid] && straight <= config.max_bike_dist_m {
+                    let v = bike_pair_cache.get(&key).copied().flatten();
+                    primary_bike_cache[aid] = v.unwrap_or(f32::INFINITY);
+                    v
+                } else {
+                    None
+                };
 
                 let p = if iter == 0 {
                     0u8
@@ -835,28 +1013,39 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     routing_period(demand.trips.departure_s[ti]) as u8
                 };
                 let ckey = (p, key.0, key.1);
-                let o_xy = world.graph.node_xy[demand.trips.origin_node[ti].as_usize()];
-                let d_xy = world.graph.node_xy[demand.trips.dest_node[ti].as_usize()];
                 let cordon_min = car_cordon_toll_min(o_xy, d_xy, config);
                 let park_s = parking_grid.overhead_s(d_xy, config.car_parking_overhead_s);
+                let extra_car_min = if agent_has_car[aid] {
+                    0.0
+                } else {
+                    car_unavail_pen_min
+                };
                 let car_cost = primary_keys
                     .binary_search(&ckey)
                     .ok()
                     .and_then(|idx| primary_dists[idx])
                     .map(|car_s| {
-                        car_generalized_cost_with_parking_min(car_s, park_s, config) + cordon_min
+                        car_generalized_cost_with_parking_min(car_s, park_s, config)
+                            + cordon_min
+                            + extra_car_min
                     });
-                let walk_cost = wt.map(|ws| walk_generalized_cost_min(ws, config));
+                let walk_cost = wt
+                    .filter(|&ws| ws <= max_walk_time_s)
+                    .map(|ws| walk_generalized_cost_min(ws, config));
+                let bike_cost = bt
+                    .filter(|&bs| bs <= max_bike_time_s)
+                    .map(|bs| bike_generalized_cost_min(bs, config));
                 let transit_cost = transit_opts_ref
                     .get(ti)
                     .and_then(|o| o.as_ref())
                     .map(|j| transit_generalized_cost_min(j.total_generalized_s, config));
                 let mut mode_rng =
                     SplitMix64::derived(config.seed, aid as u64, 0xABCD_0000u64 ^ (iter as u64));
-                tour_mode[aid] = mnl_choose_3mode(
+                tour_mode[aid] = mnl_choose_4mode(
                     car_cost,
                     walk_cost,
                     transit_cost,
+                    bike_cost,
                     config.mnl_theta_per_min,
                     mode_rng.next_f32(),
                 );
@@ -864,13 +1053,18 @@ pub fn run_meso_simulation_with_transit_and_cache(
             total_walk_ms += t_w.elapsed().as_secs_f64() * 1000.0;
         }
 
-        // Check walking alternatives for secondary legs without a transit connection.
+        // Check active-mode (walk/bike) alternatives for secondary legs.
         let t_w2 = Instant::now();
         let mut sec_walk_pairs: Vec<(u32, u32)> = Vec::new();
+        let mut sec_bike_pairs: Vec<(u32, u32)> = Vec::new();
         for ti in 0..num_trips {
             let aid = demand.trips.agent_id[ti].as_usize();
-            if !matches!(tour_mode[aid], Some(TravelMode::Walk | TravelMode::Transit))
-                || matches!(transit_opts_ref.get(ti), Some(Some(_)))
+            let tm = tour_mode[aid];
+            if !matches!(
+                tm,
+                Some(TravelMode::Walk | TravelMode::Bike | TravelMode::Transit)
+            ) || (tm != Some(TravelMode::Bike)
+                && matches!(transit_opts_ref.get(ti), Some(Some(_))))
             {
                 continue;
             }
@@ -880,11 +1074,15 @@ pub fn run_meso_simulation_with_transit_and_cache(
             let on = demand.trips.origin_node[ti];
             let dn = demand.trips.dest_node[ti];
             let key = (on.0, dn.0);
-            if !walk_pair_cache.contains_key(&key)
-                && graph.node_xy[on.as_usize()].distance_to(graph.node_xy[dn.as_usize()])
-                    <= config.max_walk_dist_m
-            {
+            let straight = graph.node_xy[on.as_usize()].distance_to(graph.node_xy[dn.as_usize()]);
+            if straight <= config.max_walk_dist_m && !walk_pair_cache.contains_key(&key) {
                 sec_walk_pairs.push(key);
+            }
+            if tm == Some(TravelMode::Bike)
+                && straight <= config.max_bike_dist_m
+                && !bike_pair_cache.contains_key(&key)
+            {
+                sec_bike_pairs.push(key);
             }
         }
         if !sec_walk_pairs.is_empty() {
@@ -901,22 +1099,69 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 walk_pair_cache.insert(key, wt);
             }
         }
+        if !sec_bike_pairs.is_empty() {
+            sec_bike_pairs.par_sort_unstable();
+            sec_bike_pairs.dedup();
+            let sec_times = batch_query_walk_cch_pairs(
+                walk_cch,
+                bike_metric,
+                &sec_bike_pairs,
+                max_bike_time_s,
+                num_nodes,
+            );
+            for (key, bt) in sec_bike_pairs.into_iter().zip(sec_times.into_iter()) {
+                bike_pair_cache.insert(key, bt);
+            }
+        }
         total_walk_ms += t_w2.elapsed().as_secs_f64() * 1000.0;
 
-        // A primary mode choice is infeasible if a later leg has neither
-        // a walk nor a transit path. Switch at home, only if the entire tour
-        // is driveable. Do not spawn a car at the inaccessible destination.
+        // A primary mode choice is infeasible if a later leg has no valid non-car path
+        // (respecting physical bicycle location continuity!). Switch at home only if the entire tour is driveable.
         let mut reconsider = vec![false; max_agent_id + 1];
+        let mut sim_bike_loc: Vec<Option<NodeId>> = vec![None; max_agent_id + 1];
         for &ti in &ordered {
             let a = demand.trips.agent_id[ti].as_usize();
-            if ti == primary_trip_of_agent[a] as usize
-                || !matches!(tour_mode[a], Some(TravelMode::Walk | TravelMode::Transit))
-                || matches!(transit_opts_ref.get(ti), Some(Some(_)))
-            {
+            let tm = tour_mode[a];
+            if !matches!(
+                tm,
+                Some(TravelMode::Walk | TravelMode::Bike | TravelMode::Transit)
+            ) {
                 continue;
             }
-            let key = (demand.trips.origin_node[ti].0, demand.trips.dest_node[ti].0);
-            if !matches!(walk_pair_cache.get(&key), Some(Some(_))) {
+            let on = demand.trips.origin_node[ti];
+            let dn = demand.trips.dest_node[ti];
+            let key = (on.0, dn.0);
+            let straight = graph.node_xy[on.as_usize()].distance_to(graph.node_xy[dn.as_usize()]);
+            let walk_ok = straight <= config.max_walk_dist_m
+                && walk_pair_cache
+                    .get(&key)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|ws| ws <= max_walk_time_s);
+            let has_tr = matches!(transit_opts_ref.get(ti), Some(Some(_)));
+
+            if tm == Some(TravelMode::Bike) {
+                let b_loc = sim_bike_loc[a].get_or_insert(on);
+                let bike_here = *b_loc == on;
+                let bike_ok = bike_here
+                    && straight <= config.max_bike_dist_m
+                    && bike_pair_cache
+                        .get(&key)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|bs| bs <= max_bike_time_s);
+                if bike_ok {
+                    *b_loc = dn;
+                } else if ti != primary_trip_of_agent[a] as usize && !walk_ok && !has_tr {
+                    reconsider[a] = true;
+                }
+                continue;
+            }
+
+            if ti == primary_trip_of_agent[a] as usize || has_tr {
+                continue;
+            }
+            if !walk_ok {
                 reconsider[a] = true;
             }
         }
@@ -1145,24 +1390,48 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 routing_period(demand.trips.departure_s[ti]) as u8
             };
             let resolve_walk = || -> Option<f32> {
-                if ti == primary_trip_of_agent[aid] as usize {
-                    let cw = primary_walk_cache[aid];
-                    if !cw.is_nan() {
-                        return cw.is_finite().then_some(cw);
-                    }
-                }
-                let key = (on.0, dn.0);
-                if let Some(&cached) = walk_pair_cache.get(&key) {
-                    return cached;
-                }
                 let straight =
                     graph.node_xy[on.as_usize()].distance_to(graph.node_xy[dn.as_usize()]);
                 if straight > config.max_walk_dist_m {
                     return None;
                 }
+                if ti == primary_trip_of_agent[aid] as usize {
+                    let cw = primary_walk_cache[aid];
+                    if !cw.is_nan() {
+                        return (cw.is_finite() && cw <= max_walk_time_s).then_some(cw);
+                    }
+                }
+                let key = (on.0, dn.0);
+                if let Some(&cached) = walk_pair_cache.get(&key) {
+                    return cached.filter(|&w| w <= max_walk_time_s);
+                }
                 with_cch_scratch(num_nodes, |scratch| {
                     walk_cch.query_dist_bounded(walk_metric, on, dn, max_walk_time_s, scratch)
                 })
+            };
+            let resolve_bike = || -> Option<f32> {
+                let straight =
+                    graph.node_xy[on.as_usize()].distance_to(graph.node_xy[dn.as_usize()]);
+                if straight > config.max_bike_dist_m {
+                    return None;
+                }
+                if ti == primary_trip_of_agent[aid] as usize {
+                    let cb = primary_bike_cache[aid];
+                    if !cb.is_nan() {
+                        return (cb.is_finite() && cb <= max_bike_time_s)
+                            .then_some(cb + config.bike_overhead_s);
+                    }
+                }
+                let key = (on.0, dn.0);
+                if let Some(&cached) = bike_pair_cache.get(&key) {
+                    return cached
+                        .filter(|&b| b <= max_bike_time_s)
+                        .map(|b| b + config.bike_overhead_s);
+                }
+                with_cch_scratch(num_nodes, |scratch| {
+                    walk_cch.query_dist_bounded(bike_metric, on, dn, max_bike_time_s, scratch)
+                })
+                .map(|b| b + config.bike_overhead_s)
             };
 
             // Preserve tour-level mode consistency: a Transit commuter NEVER spawns a car mid-tour.
@@ -1172,6 +1441,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
                         mode: TravelMode::Transit,
                         reachable: true,
                         walk_time_s: f32::INFINITY,
+                        bike_time_s: f32::INFINITY,
                         transit_clock_s: journey.total_clock_s,
                         transit_transfers: journey.num_transfers,
                         transit_legs: journey.legs.clone(),
@@ -1186,6 +1456,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
                         mode: TravelMode::Walk,
                         reachable: true,
                         walk_time_s: ws,
+                        bike_time_s: f32::INFINITY,
                         transit_clock_s: f32::INFINITY,
                         transit_transfers: 0,
                         transit_legs: Vec::new(),
@@ -1199,6 +1470,69 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     mode: TravelMode::Transit,
                     reachable: false,
                     walk_time_s: f32::INFINITY,
+                    bike_time_s: f32::INFINITY,
+                    transit_clock_s: f32::INFINITY,
+                    transit_transfers: 0,
+                    transit_legs: Vec::new(),
+                    car_edges: Arc::clone(&empty_edges),
+                    car_dist_m: 0.0,
+                    car_ff_s: 0.0,
+                };
+                return;
+            }
+
+            // Preserve tour-level mode consistency: a Bike tour keeps its bicycle across legs!
+            if chosen == TravelMode::Bike {
+                if let Some(bs) = resolve_bike() {
+                    *plan = TripPlan {
+                        mode: TravelMode::Bike,
+                        reachable: true,
+                        walk_time_s: f32::INFINITY,
+                        bike_time_s: bs,
+                        transit_clock_s: f32::INFINITY,
+                        transit_transfers: 0,
+                        transit_legs: Vec::new(),
+                        car_edges: Arc::clone(&empty_edges),
+                        car_dist_m: 0.0,
+                        car_ff_s: 0.0,
+                    };
+                    return;
+                }
+                if let Some(ws) = resolve_walk() {
+                    *plan = TripPlan {
+                        mode: TravelMode::Walk,
+                        reachable: true,
+                        walk_time_s: ws,
+                        bike_time_s: f32::INFINITY,
+                        transit_clock_s: f32::INFINITY,
+                        transit_transfers: 0,
+                        transit_legs: Vec::new(),
+                        car_edges: Arc::clone(&empty_edges),
+                        car_dist_m: 0.0,
+                        car_ff_s: 0.0,
+                    };
+                    return;
+                }
+                if let Some(Some(journey)) = transit_opts_ref.get(ti) {
+                    *plan = TripPlan {
+                        mode: TravelMode::Transit,
+                        reachable: true,
+                        walk_time_s: f32::INFINITY,
+                        bike_time_s: f32::INFINITY,
+                        transit_clock_s: journey.total_clock_s,
+                        transit_transfers: journey.num_transfers,
+                        transit_legs: journey.legs.clone(),
+                        car_edges: Arc::clone(&empty_edges),
+                        car_dist_m: 0.0,
+                        car_ff_s: 0.0,
+                    };
+                    return;
+                }
+                *plan = TripPlan {
+                    mode: TravelMode::Bike,
+                    reachable: false,
+                    walk_time_s: f32::INFINITY,
+                    bike_time_s: f32::INFINITY,
                     transit_clock_s: f32::INFINITY,
                     transit_transfers: 0,
                     transit_legs: Vec::new(),
@@ -1216,6 +1550,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
                         mode: TravelMode::Walk,
                         reachable: true,
                         walk_time_s: ws,
+                        bike_time_s: f32::INFINITY,
                         transit_clock_s: f32::INFINITY,
                         transit_transfers: 0,
                         transit_legs: Vec::new(),
@@ -1230,6 +1565,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
                         mode: TravelMode::Transit,
                         reachable: true,
                         walk_time_s: f32::INFINITY,
+                        bike_time_s: f32::INFINITY,
                         transit_clock_s: journey.total_clock_s,
                         transit_transfers: journey.num_transfers,
                         transit_legs: journey.legs.clone(),
@@ -1243,6 +1579,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     mode: TravelMode::Walk,
                     reachable: false,
                     walk_time_s: f32::INFINITY,
+                    bike_time_s: f32::INFINITY,
                     transit_clock_s: f32::INFINITY,
                     transit_transfers: 0,
                     transit_legs: Vec::new(),
@@ -1277,6 +1614,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     mode: TravelMode::Car,
                     reachable: true,
                     walk_time_s: f32::INFINITY,
+                    bike_time_s: f32::INFINITY,
                     transit_clock_s: f32::INFINITY,
                     transit_transfers: 0,
                     transit_legs: Vec::new(),
@@ -1291,6 +1629,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 mode: TravelMode::Car,
                 reachable: false,
                 walk_time_s: f32::INFINITY,
+                bike_time_s: f32::INFINITY,
                 transit_clock_s: f32::INFINITY,
                 transit_transfers: 0,
                 transit_legs: Vec::new(),
@@ -1305,19 +1644,59 @@ pub fn run_meso_simulation_with_transit_and_cache(
             return Err(SimError::Cancelled);
         }
 
-        // A missing leg cannot teleport the traveller to the next origin. A
-        // skipped errand can still be followed by the normal trip home.
+        // A missing leg cannot teleport the traveller to the next origin, and a cyclist
+        // cannot ride a bicycle that was parked at a different location on an earlier leg.
         departure_s.clone_from(&demand.trips.departure_s);
         let mut locations = vec![None; max_agent_id + 1];
+        let mut bike_locations = vec![None; max_agent_id + 1];
         let mut ready = vec![0u32; max_agent_id + 1];
         for &ti in &ordered {
             let a = demand.trips.agent_id[ti].as_usize();
             let origin = demand.trips.origin_node[ti];
+            let dest = demand.trips.dest_node[ti];
             let location = locations[a].get_or_insert(origin);
+            let b_loc = bike_locations[a].get_or_insert(origin);
             let plan = &mut plans[ti];
             if !plan.reachable || *location != origin {
                 plan.reachable = false;
                 continue;
+            }
+            if plan.mode == TravelMode::Bike && *b_loc != origin {
+                // Bicycle was left at an earlier stop — fall back to Walk or Transit!
+                let straight =
+                    graph.node_xy[origin.as_usize()].distance_to(graph.node_xy[dest.as_usize()]);
+                let walk_opt = if straight <= config.max_walk_dist_m {
+                    let key = (origin.0, dest.0);
+                    if let Some(&cached) = walk_pair_cache.get(&key) {
+                        cached.filter(|&w| w <= max_walk_time_s)
+                    } else {
+                        with_cch_scratch(num_nodes, |scratch| {
+                            walk_cch.query_dist_bounded(
+                                walk_metric,
+                                origin,
+                                dest,
+                                max_walk_time_s,
+                                scratch,
+                            )
+                        })
+                    }
+                } else {
+                    None
+                };
+                if let Some(ws) = walk_opt {
+                    plan.mode = TravelMode::Walk;
+                    plan.walk_time_s = ws;
+                    plan.bike_time_s = f32::INFINITY;
+                } else if let Some(Some(j)) = transit_opts_ref.get(ti) {
+                    plan.mode = TravelMode::Transit;
+                    plan.bike_time_s = f32::INFINITY;
+                    plan.transit_clock_s = j.total_clock_s;
+                    plan.transit_transfers = j.num_transfers;
+                    plan.transit_legs = j.legs.clone();
+                } else {
+                    plan.reachable = false;
+                    continue;
+                }
             }
             departure_s[ti] = departure_s[ti].max(ready[a]);
             if plan.mode == TravelMode::Transit
@@ -1325,10 +1704,16 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 && departure_s[ti] < SECONDS_PER_DAY
             {
                 let rn = raptor_net_opt.as_ref().unwrap();
-                let result = rn.query_one_to_all(graph.node_xy[origin.as_usize()], departure_s[ti]);
+                let result = rn.query_one_to_all_with_access(
+                    graph.node_xy[origin.as_usize()],
+                    departure_s[ti],
+                    RaptorObjective::Generalized,
+                    agent_has_bike[a],
+                    agent_has_car[a],
+                );
                 let Some(j) = rn.evaluate_destination(
                     &result,
-                    graph.node_xy[demand.trips.dest_node[ti].as_usize()],
+                    graph.node_xy[dest.as_usize()],
                 ) else {
                     plan.reachable = false;
                     continue;
@@ -1337,9 +1722,13 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 plan.transit_transfers = j.num_transfers;
                 plan.transit_legs = j.legs;
             }
-            *location = demand.trips.dest_node[ti];
+            *location = dest;
+            if plan.mode == TravelMode::Bike {
+                *b_loc = dest;
+            }
             let duration = match plan.mode {
                 TravelMode::Walk => plan.walk_time_s,
+                TravelMode::Bike => plan.bike_time_s,
                 TravelMode::Transit => plan.transit_clock_s,
                 TravelMode::Car => 0.0, // actual completion schedules its successor below
             };
@@ -1739,10 +2128,15 @@ pub fn run_meso_simulation_with_transit_and_cache(
         }
     }
 
-    // Merge newly solved walk pairs back into shared `SimRouterCache` (for warm Desktop re-sims)
+    // Merge newly solved walk/bike pairs back into shared `SimRouterCache` (for warm Desktop re-sims)
     if owned_cache.is_none() {
         if let Ok(mut guard) = rc.walk_pair_cache.lock() {
             for (k, v) in walk_pair_cache {
+                guard.entry(k).or_insert(v);
+            }
+        }
+        if let Ok(mut guard) = rc.bike_pair_cache.lock() {
+            for (k, v) in bike_pair_cache {
                 guard.entry(k).or_insert(v);
             }
         }
@@ -1779,32 +2173,38 @@ pub fn run_meso_simulation_with_transit_and_cache(
         vec![0u16; num_edges * NUM_TIME_BINS]
     };
 
-    // 6. Visual trajectories: cars + parallel lazy Bidirectional ALT sampled pedestrians + transit!
+    // 6. Visual trajectories: cars + parallel sampled pedestrians & cyclists + transit!
     let mut sampled_trajectories = q_res.sampled_trajectories;
     let remaining_budget = config
         .max_visual_trips
         .saturating_sub(sampled_trajectories.len());
     if remaining_budget > 0 && config.max_visual_trips > 0 {
-        let mut walk_vis_indices: Vec<usize> = Vec::with_capacity(remaining_budget.min(4096));
+        let mut active_vis_indices: Vec<(usize, TravelMode)> =
+            Vec::with_capacity(remaining_budget.min(8192));
         for (ti, plan) in plans.iter().enumerate() {
-            if walk_vis_indices.len() >= remaining_budget {
+            if active_vis_indices.len() >= remaining_budget {
                 break;
             }
             if ti % visual_stride == 0
                 && plan.reachable
-                && plan.mode == TravelMode::Walk
+                && matches!(plan.mode, TravelMode::Walk | TravelMode::Bike)
                 && departure_s[ti] < SECONDS_PER_DAY
             {
-                walk_vis_indices.push(ti);
+                active_vis_indices.push((ti, plan.mode));
             }
         }
-        let walk_trajs: Vec<SampledTrajectory> = walk_vis_indices
+        let active_trajs: Vec<SampledTrajectory> = active_vis_indices
             .par_iter()
-            .filter_map(|&ti| {
+            .filter_map(|&(ti, mode)| {
                 let on = demand.trips.origin_node[ti];
                 let dn = demand.trips.dest_node[ti];
+                let (metric, edge_s) = if mode == TravelMode::Bike {
+                    (bike_metric, bike_edge_s)
+                } else {
+                    (walk_metric, walk_edge_s)
+                };
                 let (_, w_edges) = with_cch_scratch(num_nodes, |scratch| {
-                    walk_cch.query_path(walk_metric, walk_edge_s, on, dn, scratch)
+                    walk_cch.query_path(metric, edge_s, on, dn, scratch)
                 })?;
                 if w_edges.is_empty() {
                     return None;
@@ -1812,18 +2212,18 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 let mut cur_t = departure_s[ti] as f32;
                 let mut edges = Vec::with_capacity(w_edges.len());
                 for e in w_edges {
-                    let dt = walk_edge_s[e.as_usize()].max(1.0);
+                    let dt = edge_s[e.as_usize()].max(0.5);
                     edges.push((e, cur_t, cur_t + dt));
                     cur_t += dt;
                 }
                 Some(SampledTrajectory {
                     trip_index: ti as u32,
-                    mode: TravelMode::Walk as u8,
+                    mode: mode as u8,
                     edges,
                 })
             })
             .collect();
-        sampled_trajectories.extend(walk_trajs);
+        sampled_trajectories.extend(active_trajs);
     }
 
     let transit_trajectories = build_scheduled_transit_trajectories(world, final_raptor.as_ref());
@@ -1831,6 +2231,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
     // 7. Compute comprehensive multi-modal KPIs
     let mut car_trips = 0u32;
     let mut walk_trips = 0u32;
+    let mut bike_trips = 0u32;
     let mut transit_trips = 0u32;
     let mut unreachable_trips = 0u32;
     let mut all_times_s: Vec<f32> = Vec::with_capacity(num_trips);
@@ -1915,6 +2316,19 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 trip_duration_s[ti] = plan.walk_time_s;
                 all_times_s.push(plan.walk_time_s);
             }
+            TravelMode::Bike => {
+                bike_trips += 1;
+                if dep_s as f64 + plan.bike_time_s as f64 >= SECONDS_PER_DAY as f64 {
+                    completed[ti] = false;
+                    if dep_s < SECONDS_PER_DAY {
+                        active += 1;
+                    }
+                    trip_duration_s[ti] = SECONDS_PER_DAY.saturating_sub(dep_s) as f32;
+                    continue;
+                }
+                trip_duration_s[ti] = plan.bike_time_s;
+                all_times_s.push(plan.bike_time_s);
+            }
             TravelMode::Transit => {
                 transit_trips += 1;
                 if dep_s >= SECONDS_PER_DAY {
@@ -1958,7 +2372,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
         (p50, p90)
     };
 
-    let reachable_total = (car_trips + walk_trips + transit_trips).max(1) as f32;
+    let reachable_total = (car_trips + walk_trips + bike_trips + transit_trips).max(1) as f32;
     let avg_car_time_min = if q_res.completed_count > 0 {
         (car_time_sum_s / (q_res.completed_count as f64) / 60.0) as f32
     } else {
@@ -1999,6 +2413,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
         total_trips: (num_trips as u32).saturating_mul(scale),
         car_trips: car_trips.saturating_mul(scale),
         walk_trips: walk_trips.saturating_mul(scale),
+        bike_trips: bike_trips.saturating_mul(scale),
         transit_trips: transit_trips.saturating_mul(scale),
         point_queues: config.point_queues,
         completed_car_trips: completed
@@ -2014,6 +2429,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
         gridlock_releases: q_res.gridlock_releases,
         car_share_pct: (car_trips as f32 / reachable_total) * 100.0,
         walk_share_pct: (walk_trips as f32 / reachable_total) * 100.0,
+        bike_share_pct: (bike_trips as f32 / reachable_total) * 100.0,
         transit_share_pct: (transit_trips as f32 / reachable_total) * 100.0,
         avg_travel_time_min,
         p50_travel_time_min,

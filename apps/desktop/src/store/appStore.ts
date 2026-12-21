@@ -127,6 +127,8 @@ interface AppStoreState {
   optProgress: OptimizerProgress | null;
   optPreviewLines: PreviewLineDto[];
   optResult: OptimizationPayloadDto | null;
+  optInputEpoch: number;
+  optStale: boolean;
   appliedParetoId: number | null;
   pinnedBaselineName: string | null;
   userClearedBaseline: boolean;
@@ -163,6 +165,7 @@ interface AppStoreState {
   selectionMode: boolean;
   selectedBbox: BBox | null;
   cityNameInput: string;
+  cityNameManual: boolean;
   fetchDem: boolean;
   includeBuildings: boolean;
 
@@ -370,6 +373,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   optProgress: null,
   optPreviewLines: [],
   optResult: null,
+  optInputEpoch: 0,
+  optStale: false,
   appliedParetoId: null,
   pinnedBaselineName: null,
   userClearedBaseline: false,
@@ -397,6 +402,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   selectionMode: false,
   selectedBbox: null,
   cityNameInput: "Selected Zone",
+  cityNameManual: false,
   fetchDem: true,
   includeBuildings: true,
 
@@ -478,7 +484,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         optProgress: null,
         optPreviewLines: [],
         optResult: null,
+        optStale: false,
         appliedParetoId: null,
+        cityNameManual: false,
         pinnedBaselineName: null,
         userClearedBaseline: false,
         scenarioDiff: null,
@@ -575,7 +583,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         optProgress: null,
         optPreviewLines: [],
         optResult: null,
+        optStale: false,
         appliedParetoId: null,
+        cityNameManual: false,
         pinnedBaselineName: null,
         userClearedBaseline: false,
         scenarioDiff: null,
@@ -676,7 +686,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         optProgress: null,
         optPreviewLines: [],
         optResult: null,
+        optStale: false,
         appliedParetoId: null,
+        cityNameManual: false,
         pinnedBaselineName: null,
         userClearedBaseline: false,
         scenarioDiff: null,
@@ -762,7 +774,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         optProgress: null,
         optPreviewLines: [],
         optResult: null,
+        optStale: false,
         appliedParetoId: null,
+        cityNameManual: false,
         pinnedBaselineName: null,
         userClearedBaseline: false,
         scenarioDiff: null,
@@ -873,7 +887,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         (acc, b) => acc + Math.round(Math.max(0, b.brush.added_residents)),
         0,
       );
-      const effectivePopAtStart = Math.min(650_000, simPopulation + brushAddedPop);
+      const effectivePopAtStart = Math.min(2_000_000, simPopulation + brushAddedPop);
       const fleet = new Map(
         result.verified_fleet.map(([id, peak_fleet, total_fleet, one_way_time_min]) =>
           [id, { peak_fleet, total_fleet, one_way_time_min }] as const
@@ -940,14 +954,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       simPopulation: pop,
       simInputEpoch: s.simInputEpoch + 1,
       simStale: s.simResult !== null,
+      optInputEpoch: s.optInputEpoch + 1,
+      optStale: s.optResult !== null,
     })),
   setSimIters: (simIters) => set((s) => ({
-    simIters, simInputEpoch: s.simInputEpoch + 1, simStale: s.simResult !== null,
+    simIters,
+    simInputEpoch: s.simInputEpoch + 1,
+    simStale: s.simResult !== null,
+    optInputEpoch: s.optInputEpoch + 1,
+    optStale: s.optResult !== null,
   })),
   setPointQueues: (pointQueues) => set((s) => ({
-    pointQueues, simInputEpoch: s.simInputEpoch + 1, simStale: s.simResult !== null,
+    pointQueues,
+    simInputEpoch: s.simInputEpoch + 1,
+    simStale: s.simResult !== null,
+    optInputEpoch: s.optInputEpoch + 1,
+    optStale: s.optResult !== null,
   })),
-  setMaxVisualTrips: (n) => set({ maxVisualTrips: Math.max(4_000, Math.min(60_000, Math.round(n))) }),
+  setMaxVisualTrips: (n) => set({ maxVisualTrips: Math.max(4_000, Math.min(150_000, Math.round(n))) }),
   setSimProgress: (p) => set({ simProgress: p }),
   setSimTimeSec: (t) => set({ simTimeSec: ((t % 86400) + 86400) % 86400 }),
   setIsPlaying: (playing) => set({ isPlaying: playing }),
@@ -983,6 +1007,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         demandBrushes: brushes,
         simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
+        optInputEpoch: s.optInputEpoch + 1,
+        optStale: s.optResult !== null,
         error: null,
       }));
     } catch (err) {
@@ -996,6 +1022,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         demandBrushes: [],
         simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
+        optInputEpoch: s.optInputEpoch + 1,
+        optStale: s.optResult !== null,
         error: null,
       }));
     } catch (err) {
@@ -1301,6 +1329,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         appliedParetoId: null,
         simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
+        optInputEpoch: s.optInputEpoch + 1,
+        optStale: s.optResult !== null,
         error: null,
       }));
     } catch (err) {
@@ -1408,6 +1438,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         econParams,
         simInputEpoch: s.simInputEpoch + Number(fareChanged),
         simStale: s.simStale || (fareChanged && s.simResult !== null),
+        optInputEpoch: s.optInputEpoch + 1,
+        optStale: s.optResult !== null,
       };
     });
     void get().refreshEconomics();
@@ -1421,12 +1453,28 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         optAllowedModes: has
           ? s.optAllowedModes.filter((m) => m !== mode)
           : [...s.optAllowedModes, mode],
+        optInputEpoch: s.optInputEpoch + 1,
+        optStale: s.optResult !== null,
       };
     }),
-  setOptMaxNewLines: (n) => set({ optMaxNewLines: n }),
-  setOptIterations: (n) => set({ optIterations: n }),
+  setOptMaxNewLines: (n) =>
+    set((s) => ({
+      optMaxNewLines: n,
+      optInputEpoch: s.optInputEpoch + 1,
+      optStale: s.optResult !== null,
+    })),
+  setOptIterations: (n) =>
+    set((s) => ({
+      optIterations: n,
+      optInputEpoch: s.optInputEpoch + 1,
+      optStale: s.optResult !== null,
+    })),
   setOptWeight: (key, val) =>
-    set((s) => ({ optWeights: { ...s.optWeights, [key]: val } })),
+    set((s) => ({
+      optWeights: { ...s.optWeights, [key]: val },
+      optInputEpoch: s.optInputEpoch + 1,
+      optStale: s.optResult !== null,
+    })),
   setOptProgress: (p) =>
     set((s) => {
       if (!p) return { optProgress: null, optPreviewLines: [] };
@@ -1444,18 +1492,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       cordonEnabled: v,
       simInputEpoch: s.simInputEpoch + 1,
       simStale: s.simResult !== null,
+      optInputEpoch: s.optInputEpoch + 1,
+      optStale: s.optResult !== null,
     })),
   setCordonRadiusM: (r) =>
     set((s) => ({
       cordonRadiusM: r,
       simInputEpoch: s.cordonEnabled ? s.simInputEpoch + 1 : s.simInputEpoch,
       simStale: s.simStale || (s.simResult !== null && s.cordonEnabled),
+      optInputEpoch: s.cordonEnabled ? s.optInputEpoch + 1 : s.optInputEpoch,
+      optStale: s.optStale || (s.optResult !== null && s.cordonEnabled),
     })),
   setCordonTollUsd: (toll) =>
     set((s) => ({
       cordonTollUsd: toll,
       simInputEpoch: s.cordonEnabled ? s.simInputEpoch + 1 : s.simInputEpoch,
       simStale: s.simStale || (s.simResult !== null && s.cordonEnabled),
+      optInputEpoch: s.cordonEnabled ? s.optInputEpoch + 1 : s.optInputEpoch,
+      optStale: s.optStale || (s.optResult !== null && s.cordonEnabled),
     })),
 
   refreshEconomics: async () => {
@@ -1492,10 +1546,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
     const startCityId = activeCity.meta.id;
+    const startOptEpoch = get().optInputEpoch;
     const { loadedPolicy, useRlPolicy, cordonEnabled, cordonRadiusM, cordonTollUsd } = get();
     set({
       error: null,
       isOptimizing: true,
+      optStale: false,
       optPreviewLines: [],
       optProgress: {
         iteration: 0,
@@ -1527,8 +1583,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (get().activeCity?.meta.id !== startCityId) {
         return;
       }
+      const changedInFlight = get().optInputEpoch !== startOptEpoch;
       set({
         optResult: res,
+        optStale: changedInFlight,
         appliedParetoId: null,
         isOptimizing: false,
         optProgress: null,
@@ -1547,6 +1605,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   applyParetoAlt: async (solutionId) => {
+    if (get().optStale) return;
     try {
       const res = await api.applyParetoSolution(solutionId);
       transitAccessSeqCounter++;
@@ -1666,7 +1725,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const path = await api.pickPolicyFile();
       if (!path) return;
       const sum = await api.loadRlPolicy(path);
-      set({ loadedPolicy: sum, useRlPolicy: true, error: null });
+      set((s) => ({
+        loadedPolicy: sum,
+        useRlPolicy: true,
+        optInputEpoch: s.optInputEpoch + 1,
+        optStale: s.optResult !== null,
+        error: null,
+      }));
     } catch (err) {
       set({ error: String(err) });
     }
@@ -1675,7 +1740,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   unloadPolicy: async () => {
     try {
       await api.clearRlPolicy();
-      set({ loadedPolicy: null, useRlPolicy: false, error: null });
+      set((s) => ({
+        loadedPolicy: null,
+        useRlPolicy: false,
+        optInputEpoch: s.optInputEpoch + 1,
+        optStale: s.optResult !== null,
+        error: null,
+      }));
     } catch (err) {
       set({ error: String(err) });
     }
@@ -1693,7 +1764,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  setUseRlPolicy: (use) => set({ useRlPolicy: use }),
+  setUseRlPolicy: (use) =>
+    set((s) => ({
+      useRlPolicy: use,
+      optInputEpoch: s.optInputEpoch + 1,
+      optStale: s.optResult !== null,
+    })),
 
   runSelectLinkAt: async (lon, lat) => {
     const { activeCity, simResult } = get();
@@ -1865,7 +1941,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setSelectionMode: (active) =>
     set({ selectionMode: active, editorTool: active ? "inspect" : get().editorTool }),
   setSelectedBbox: (bbox) => set({ selectedBbox: bbox }),
-  setCityNameInput: (name) => set({ cityNameInput: name }),
+  setCityNameInput: (name) => set({ cityNameInput: name, cityNameManual: name.trim().length > 0 }),
   setFetchDem: (v) => set({ fetchDem: v }),
   setIncludeBuildings: (v) => set({ includeBuildings: v }),
   setIngestProgress: (p) => set({ ingestProgress: p }),
@@ -1882,10 +1958,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set((s) => ({
       followAgent: false,
       cameraJumpTarget: { lon, lat, zoom, nonce: Date.now(), smooth: true },
-      // When browsing before loading a city, also pre-fill the import name with the searched city
-      cityNameInput:
-        !s.activeCity && label && (!s.cityNameInput || s.cityNameInput === "Selected Zone")
-          ? label
-          : s.cityNameInput,
+      // Auto-populate the pending import name unless the user manually edited it
+      cityNameInput: !s.cityNameManual && label ? label : s.cityNameInput,
     })),
 }));

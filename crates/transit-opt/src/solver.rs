@@ -433,9 +433,15 @@ fn compute_genome_overlap_penalty(
                 if ov > 0.32 {
                     pen += ((ov - 0.32) as f64) * 58.0;
                 }
-            } else if ov > 0.42 {
-                // Allow healthy trunk convergence (< 42% shared core edges), penalize duplicate parallel lines!
-                pen += ((ov - 0.42) as f64) * 18.0;
+            } else if specs[i].mode == specs[j].mode {
+                // Same-tier surface lines sharing >48% of street length are redundant
+                if ov > 0.48 {
+                    pen += ((ov - 0.48) as f64) * 14.0;
+                }
+            } else if ov > 0.65 {
+                // Cross-tier convergence (e.g. local bus feeder sharing an approach avenue with express Tram/BRT)
+                // is healthy up to 65%; only penalize extreme corridor duplication.
+                pen += ((ov - 0.65) as f64) * 7.0;
             }
         }
     }
@@ -709,10 +715,12 @@ pub fn optimize_transit_network_with_policy(
         .ok_or(OptError::Cancelled)?,
     );
 
-    // Project baseline OD demand onto urban arterial edges (< 2ms!) to discover real hubs & diameters!
+    // Project baseline OD demand onto urban arterial edges (< 2ms!) to discover real polycentric hubs & spines!
     let edge_flows = fast_ctx.baseline_car_edge_flows(world.graph.num_edges());
+    let max_new = config.max_new_lines.min(60);
+    let num_corridors = (max_new * 3).clamp(64, 128);
     let (corridors, hubs) =
-        discover_candidate_corridors_with_flows(world, demand, Some(&edge_flows), 48);
+        discover_candidate_corridors_with_flows(world, demand, Some(&edge_flows), num_corridors);
     if corridors.is_empty() {
         return Err(OptError::NoCorridors);
     }
@@ -755,7 +763,6 @@ pub fn optimize_transit_network_with_policy(
         .collect();
 
     let retained_base = extract_retained_base(base_network);
-    let max_new = config.max_new_lines.min(24);
     let mut rng = SplitMix64::new(config.seed ^ 0x4F50_5434);
 
     let mut evaluated_count = 0u32;
@@ -826,7 +833,8 @@ pub fn optimize_transit_network_with_policy(
             // Seed 1b: Full-Coverage Bus Network (up to max_new lines across Trunks + Rings + Feeders)
             if max_new >= 8 {
                 let mut g_full = Vec::new();
-                for &c in trunk_corridors.iter().take(max_new.min(8)) {
+                let bus_trunk_cap = (max_new / 2).clamp(6, 22);
+                for &c in trunk_corridors.iter().take(bus_trunk_cap) {
                     if g_full.len() >= max_new {
                         break;
                     }
@@ -838,7 +846,7 @@ pub fn optimize_transit_network_with_policy(
                             false,
                             false,
                             420,
-                            0.58,
+                            0.62,
                         );
                     }
                 }
@@ -854,7 +862,7 @@ pub fn optimize_transit_network_with_policy(
                             false,
                             false,
                             450,
-                            0.55,
+                            0.60,
                         );
                     }
                 }
@@ -864,10 +872,10 @@ pub fn optimize_transit_network_with_policy(
             }
         }
 
-        // Seed 2: European Pulse-Hub Tram Core + Bus Feeders (Darmstadt / Zurich archetype!)
+        // Seed 2: European Pulse-Hub Tram Core + Rings + Bus Feeders (Darmstadt / Zurich / Frankfurt VGF archetype!)
         if allowed.contains(&TransitMode::Tram) {
             let mut g = Vec::new();
-            let tram_cap = max_new.min(6);
+            let tram_cap = (max_new / 3).clamp(4, 14).min(max_new);
             for &c in &trunk_corridors {
                 if g.len() >= tram_cap {
                     break;
@@ -880,12 +888,13 @@ pub fn optimize_transit_network_with_policy(
                         matches!(m, TransitMode::Tram | TransitMode::Brt),
                         true,
                         if m == TransitMode::Tram { 300 } else { 360 },
-                        0.50,
+                        0.55,
                     );
                 }
             }
-            for &rid in &ring_ids {
-                if g.len() >= max_new || g.len() >= tram_cap + 2 {
+            let ring_cap = (max_new / 5).clamp(2, 8);
+            for &rid in ring_ids.iter().take(ring_cap) {
+                if g.len() >= max_new {
                     break;
                 }
                 let pref = if allowed.contains(&TransitMode::Bus) {
@@ -894,7 +903,7 @@ pub fn optimize_transit_network_with_policy(
                     TransitMode::Tram
                 };
                 if let Some(m) = pick_cached_mode(rid, &route_cache, &allowed, pref) {
-                    add_non_overlapping(&mut g, rid, m, m == TransitMode::Brt, true, 420, 0.50);
+                    add_non_overlapping(&mut g, rid, m, m == TransitMode::Brt, true, 420, 0.58);
                 }
             }
             if allowed.contains(&TransitMode::Bus) {
@@ -903,26 +912,25 @@ pub fn optimize_transit_network_with_policy(
                         break;
                     }
                     if route_cache.supports(fid, TransitMode::Bus) {
-                        add_non_overlapping(&mut g, fid, TransitMode::Bus, false, false, 480, 0.45);
+                        add_non_overlapping(&mut g, fid, TransitMode::Bus, false, false, 480, 0.58);
                     }
                 }
             }
             if !g.is_empty() {
                 seed_genomes.push(g);
             }
-
         }
 
         // Seed 3: Cost-Effective BRT + Bus Trunk-Feeder Network
         if allowed.contains(&TransitMode::Brt) {
             let mut g = Vec::new();
-            let brt_cap = max_new.min(4);
+            let brt_cap = (max_new / 3).clamp(3, 10).min(max_new);
             for &c in &trunk_corridors {
                 if g.len() >= brt_cap {
                     break;
                 }
                 if let Some(m) = pick_cached_mode(c.id, &route_cache, &allowed, TransitMode::Brt) {
-                    add_non_overlapping(&mut g, c.id, m, m == TransitMode::Brt, true, 240, 0.50);
+                    add_non_overlapping(&mut g, c.id, m, m == TransitMode::Brt, true, 240, 0.55);
                 }
             }
             if allowed.contains(&TransitMode::Bus) {
@@ -931,14 +939,13 @@ pub fn optimize_transit_network_with_policy(
                         break;
                     }
                     if route_cache.supports(cid, TransitMode::Bus) {
-                        add_non_overlapping(&mut g, cid, TransitMode::Bus, false, false, 420, 0.50);
+                        add_non_overlapping(&mut g, cid, TransitMode::Bus, false, false, 420, 0.58);
                     }
                 }
             }
             if !g.is_empty() {
                 seed_genomes.push(g);
             }
-
         }
 
         // Seed 4: Full-Coverage Multimodal Web (Tram/BRT Trunks + Rings + Dense Bus Feeders up to max_new!)
@@ -951,11 +958,13 @@ pub fn optimize_transit_network_with_policy(
             } else {
                 allowed[0]
             };
+            let trunk_cap = (max_new / 2).clamp(6, 20).min(max_new);
+            let rapid_cap = (trunk_cap / 2).clamp(4, 10);
             for (i, &c) in trunk_corridors.iter().enumerate() {
-                if g.len() >= max_new.min(8) {
+                if g.len() >= trunk_cap {
                     break;
                 }
-                let pref = if i < 5 {
+                let pref = if i < rapid_cap {
                     trunk_pref
                 } else if allowed.contains(&TransitMode::Bus) {
                     TransitMode::Bus
@@ -970,16 +979,17 @@ pub fn optimize_transit_network_with_policy(
                         matches!(m, TransitMode::Tram | TransitMode::Brt),
                         true,
                         if m == TransitMode::Bus { 420 } else { 300 },
-                        0.48,
+                        0.55,
                     );
                 }
             }
-            for &rid in ring_ids.iter().take(3) {
+            let ring_cap = (max_new / 4).clamp(3, 10);
+            for &rid in ring_ids.iter().take(ring_cap) {
                 if g.len() >= max_new {
                     break;
                 }
                 if let Some(m) = pick_cached_mode(rid, &route_cache, &allowed, TransitMode::Bus) {
-                    add_non_overlapping(&mut g, rid, m, m == TransitMode::Brt, true, 420, 0.48);
+                    add_non_overlapping(&mut g, rid, m, m == TransitMode::Brt, true, 420, 0.58);
                 }
             }
             if allowed.contains(&TransitMode::Bus) {
@@ -988,74 +998,111 @@ pub fn optimize_transit_network_with_policy(
                         break;
                     }
                     if route_cache.supports(fid, TransitMode::Bus) {
-                        add_non_overlapping(&mut g, fid, TransitMode::Bus, false, false, 480, 0.45);
+                        add_non_overlapping(&mut g, fid, TransitMode::Bus, false, false, 480, 0.58);
                     }
                 }
             }
             if !g.is_empty() {
                 seed_genomes.push(g);
             }
-
         }
 
-        // Seed 5: High-Capacity Metro Spine + Tram/Bus Surface Web
+        // Seed 5: Metropolitan Multi-Line Metro Backbone (2..5 crossing spines!) + Tram/BRT + Bus Web up to max_new!
         if allowed.contains(&TransitMode::Metro) {
-            let mut g = Vec::new();
-            let mut metro_added = 0usize;
-            for &c in &trunk_corridors {
-                if g.len() >= max_new {
-                    break;
+            let metro_target = (max_new / 6).clamp(2, 5).min(max_new);
+            let rapid_target = (max_new / 3).clamp(3, 12);
+            for metro_cap in [metro_target.min(2), metro_target] {
+                if metro_cap == 0 {
+                    continue;
                 }
-                let pref = if metro_added < 2 && route_cache.supports(c.id, TransitMode::Metro) {
-                    TransitMode::Metro
-                } else if allowed.contains(&TransitMode::Tram) {
-                    TransitMode::Tram
-                } else if allowed.contains(&TransitMode::Bus) {
-                    TransitMode::Bus
-                } else {
-                    allowed[0]
-                };
-                if let Some(m) = pick_cached_mode(c.id, &route_cache, &allowed, pref) {
-                    let prev_len = g.len();
-                    add_non_overlapping(
-                        &mut g,
-                        c.id,
-                        m,
-                        matches!(m, TransitMode::Tram | TransitMode::Brt),
-                        true,
-                        if m == TransitMode::Metro { 360 } else { 360 },
-                        if m == TransitMode::Metro { 0.36 } else { 0.50 },
-                    );
-                    if g.len() > prev_len && m == TransitMode::Metro {
-                        metro_added += 1;
+                let mut g = Vec::new();
+                let mut metro_added = 0usize;
+                let mut rapid_added = 0usize;
+                // Prioritize the longest clean multi-hub corridors for underground Metro spines!
+                let mut metro_ranked: Vec<&CandidateCorridor> = trunk_corridors.clone();
+                metro_ranked.sort_by(|a, b| {
+                    let la = route_cache
+                        .get(a.id, TransitMode::Metro)
+                        .map(|t| t.length_m * (1.0 + 0.25 * a.hub_points.len() as f32))
+                        .unwrap_or(0.0);
+                    let lb = route_cache
+                        .get(b.id, TransitMode::Metro)
+                        .map(|t| t.length_m * (1.0 + 0.25 * b.hub_points.len() as f32))
+                        .unwrap_or(0.0);
+                    lb.total_cmp(&la)
+                });
+                for &c in &metro_ranked {
+                    if metro_added >= metro_cap || g.len() >= max_new {
+                        break;
+                    }
+                    if route_cache.supports(c.id, TransitMode::Metro) {
+                        let prev = g.len();
+                        add_non_overlapping(&mut g, c.id, TransitMode::Metro, false, false, 300, 0.34);
+                        if g.len() > prev {
+                            metro_added += 1;
+                        }
                     }
                 }
-                if g.len() >= max_new {
-                    break;
-                }
-            }
-            for &rid in ring_ids.iter().take(3) {
-                if g.len() >= max_new {
-                    break;
-                }
-                if let Some(m) = pick_cached_mode(rid, &route_cache, &allowed, TransitMode::Bus) {
-                    add_non_overlapping(&mut g, rid, m, m == TransitMode::Brt, true, 420, 0.52);
-                }
-            }
-            if allowed.contains(&TransitMode::Bus) {
-                for &fid in &feeder_ids {
+                for &c in &trunk_corridors {
                     if g.len() >= max_new {
                         break;
                     }
-                    if route_cache.supports(fid, TransitMode::Bus) {
-                        add_non_overlapping(&mut g, fid, TransitMode::Bus, false, false, 450, 0.52);
+                    let pref = if rapid_added < rapid_target && allowed.contains(&TransitMode::Tram) {
+                        TransitMode::Tram
+                    } else if rapid_added < rapid_target && allowed.contains(&TransitMode::Brt) {
+                        TransitMode::Brt
+                    } else if allowed.contains(&TransitMode::Bus) {
+                        TransitMode::Bus
+                    } else {
+                        allowed[0]
+                    };
+                    if let Some(m) = pick_cached_mode(c.id, &route_cache, &allowed, pref) {
+                        let prev = g.len();
+                        add_non_overlapping(
+                            &mut g,
+                            c.id,
+                            m,
+                            matches!(m, TransitMode::Tram | TransitMode::Brt),
+                            true,
+                            if m == TransitMode::Bus { 420 } else { 300 },
+                            0.58,
+                        );
+                        if g.len() > prev && matches!(m, TransitMode::Tram | TransitMode::Brt) {
+                            rapid_added += 1;
+                        }
                     }
                 }
+                let ring_cap = (max_new / 4).clamp(3, 12);
+                for &rid in ring_ids.iter().take(ring_cap) {
+                    if g.len() >= max_new {
+                        break;
+                    }
+                    let pref = if allowed.contains(&TransitMode::Bus) {
+                        TransitMode::Bus
+                    } else {
+                        allowed[0]
+                    };
+                    if let Some(m) = pick_cached_mode(rid, &route_cache, &allowed, pref) {
+                        add_non_overlapping(&mut g, rid, m, m == TransitMode::Brt, true, 420, 0.58);
+                    }
+                }
+                if allowed.contains(&TransitMode::Bus) {
+                    for &fid in &feeder_ids {
+                        if g.len() >= max_new {
+                            break;
+                        }
+                        if route_cache.supports(fid, TransitMode::Bus) {
+                            add_non_overlapping(&mut g, fid, TransitMode::Bus, false, false, 450, 0.60);
+                        }
+                    }
+                }
+                if !g.is_empty() {
+                    seed_genomes.push(g);
+                }
+                if metro_cap == metro_target {
+                    break;
+                }
             }
-            if !g.is_empty() {
-                seed_genomes.push(g);
-            }
-
         }
     }
 
@@ -1180,13 +1227,13 @@ pub fn optimize_transit_network_with_policy(
                 let gentle_cost = (ev.economics.npv_net_cost_m.max(0.0) / 250.0).ln_1p() * 1.8;
                 let ov_pen = compute_genome_overlap_penalty(genome, &route_cache);
                 let ghost_pen = crate::pareto::ghost_rail_penalty(&ev.network, &ev.fast_metrics);
-                pt * 2.2 + time_gain * 0.9 + p90_gain * 0.5
-                    - gentle_cost
+                pt * 2.4 + time_gain * 1.0 + p90_gain * 0.55
+                    - gentle_cost * 0.75
                     - crowd_pen
                     - ov_pen
                     - ghost_pen
                     - co2_deficit_pen
-                    - (ev.validation.warning_count as f64) * 0.5
+                    - (ev.validation.warning_count as f64) * 0.12
                     - feas_pen
             }
             2 => {
@@ -2061,7 +2108,7 @@ pub(crate) fn select_verification_indices(
     pool: &[(Vec<UnlockedLineSpec>, EvaluatedCandidate)],
     econ: &econ_model::EconConfig,
 ) -> Vec<usize> {
-    const LIMIT: usize = 24;
+    const LIMIT: usize = 32;
     let mut selected = Vec::with_capacity(LIMIT);
     if let Some(i) = pool.iter().position(|(genome, _)| genome.is_empty()) {
         selected.push(i);

@@ -55,8 +55,10 @@ impl DemandConfig {
             1
         } else if self.population <= 400_000 {
             2
-        } else {
+        } else if self.population <= 1_000_000 {
             4
+        } else {
+            8
         }
     }
 }
@@ -176,7 +178,7 @@ mod tests {
     fn realistic_population_estimator_is_bounded_and_rounded() {
         let mut city = build_grid_city(8, 250.0);
         let est = estimate_realistic_population(&city);
-        assert!(est >= 5_000 && est <= 600_000, "unexpected pop estimate {est}");
+        assert!(est >= 5_000 && est <= 2_000_000, "unexpected pop estimate {est}");
         assert_eq!(est % 5_000, 0, "population estimate must be rounded to 5k steps");
 
         // Regression: tiny (<0.3125 km²) and huge (>400 km²) areas must NEVER panic in clamp!
@@ -185,7 +187,7 @@ mod tests {
         assert_eq!(tiny, 5_000);
         city.meta.area_km2 = 500.0;
         let huge = estimate_realistic_population(&city);
-        assert!(huge >= 5_000 && huge <= 600_000);
+        assert!(huge >= 5_000 && huge <= 2_000_000);
     }
 }
 

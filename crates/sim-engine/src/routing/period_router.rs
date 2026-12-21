@@ -757,6 +757,26 @@ pub fn walk_edge_time_s(graph: &RoadGraph, edge_idx: usize, walk_speed_mps: f32)
     (graph.edge_length_m[edge_idx] / walk_speed_mps.max(0.5)) * grade_mult
 }
 
+/// Shared per-edge bicycle traversal time in seconds:
+/// - `RoadClass::Steps` is priced as dismounted bike-carrying (`0.55 m/s + 18s` carry overhead)
+///   so cyclists route around staircases instead of riding up steps at cycling speed.
+/// - Uphill grades (`> 2%`) incur a realistic cycling climbing penalty (`+14%` per `%` grade).
+/// - Always `>= edge_length_m / bike_speed_mps`, preserving the strict Euclidean lower bound!
+#[inline]
+pub fn bike_edge_time_s(graph: &RoadGraph, edge_idx: usize, bike_speed_mps: f32) -> f32 {
+    let len_m = graph.edge_length_m[edge_idx];
+    if graph.edge_road_class[edge_idx] == core_types::RoadClass::Steps {
+        return (len_m / 0.55) + 18.0;
+    }
+    let grade = graph.edge_grade_pct[edge_idx];
+    let grade_mult = if grade > 2.0 {
+        1.0 + 0.14 * (grade - 2.0)
+    } else {
+        1.0
+    };
+    (len_m / bike_speed_mps.max(1.5)) * grade_mult
+}
+
 const WALK_LANDMARKS: usize = 8;
 
 /// Fast Bidirectional 8-Landmark ALT & batched One-to-Many pedestrian router backed by a precomputed WALK-only CSR.

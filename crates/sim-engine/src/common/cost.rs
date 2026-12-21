@@ -65,6 +65,32 @@ impl ParkingDensityGrid {
         let s = t * t * (3.0 - 2.0 * t);
         base_s * (0.85 + 1.00 * s)
     }
+
+    /// Returns realistic private-car availability probability `[0.54 .. 0.88]` at a residential
+    /// origin based on local 750m×750m built-up floor-area density (Destatis / MiD / Eurostat).
+    /// Low-density suburbs (~88% car-available) transition smoothly to dense European city cores
+    /// (~54% car-available), shared identically by Meso and FastEval!
+    #[inline]
+    pub fn car_availability(&self, home_xy: MetersXY) -> f32 {
+        if !self.has_buildings {
+            return 0.80;
+        }
+        let inv = 1.0 / Self::CELL_M;
+        let cx = (home_xy.x * inv).floor() as i32;
+        let cy = (home_xy.y * inv).floor() as i32;
+        let mut gfa_sum = 0.0f32;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(&v) = self.cell_gfa_m2.get(&(cx + dx, cy + dy)) {
+                    gfa_sum += v;
+                }
+            }
+        }
+        let density_m2_per_km2 = gfa_sum / 0.5625;
+        let t = ((density_m2_per_km2 - 120_000.0) / 1_080_000.0).clamp(0.0, 1.0);
+        let s = t * t * (3.0 - 2.0 * t);
+        0.88 - 0.34 * s
+    }
 }
 
 /// Empirical perceived in-vehicle time multiplier by transit mode (TRB TCRP 118 / ETH Zurich VSS).
@@ -86,6 +112,7 @@ pub enum TravelMode {
     Car = 0,
     Walk = 1,
     Transit = 2,
+    Bike = 3,
 }
 
 /// Maps integer second-of-day (`0..86400`) to one of 6 directional routing periods:
@@ -189,6 +216,12 @@ pub fn walk_generalized_cost_min(walk_s: f32, cfg: &SimConfig) -> f32 {
     (walk_s * cfg.walk_discomfort_mult) / 60.0
 }
 
+/// Computes generalized cost in equivalent minutes for Bicycle travel (riding + lock/unlock overhead).
+#[inline]
+pub fn bike_generalized_cost_min(bike_s: f32, cfg: &SimConfig) -> f32 {
+    (bike_s * cfg.bike_discomfort_mult + cfg.bike_overhead_s) / 60.0
+}
+
 /// Computes generalized cost in equivalent minutes for Transit travel (access + wait + ride + transfers + fare).
 /// Shared identically by BOTH full 24h Meso simulation and `FastEvalContext` so Optimizer & Verify always agree!
 #[inline]
@@ -205,8 +238,7 @@ pub fn mnl_walk_probability(car_cost_min: f32, walk_cost_min: f32, theta: f32) -
     1.0 / (1.0 + diff.exp())
 }
 
-/// 3-mode Multinomial Logit choice (`Car`, `Walk`, `Transit`) stabilized via log-sum-exp shift.
-/// Any mode with `None` or non-finite cost receives zero probability.
+/// 3-mode Multinomial Logit choice (`Car`, `Walk`, `Transit`), delegating to `mnl_choose_4mode`.
 #[inline]
 pub fn mnl_choose_3mode(
     car_cost_min: Option<f32>,
@@ -215,12 +247,72 @@ pub fn mnl_choose_3mode(
     theta: f32,
     u: f32,
 ) -> Option<TravelMode> {
+    mnl_choose_4mode(car_cost_min, walk_cost_min, transit_cost_min, None, theta, u)
+}
+
+/// 4-mode Multinomial Logit probabilities `(p_car, p_walk, p_transit, p_bike)` from generalized
+/// costs in minutes, stabilized via log-sum-exp shift.
+#[inline]
+pub fn mnl_probs_4mode(
+    car_cost_min: Option<f32>,
+    walk_cost_min: Option<f32>,
+    transit_cost_min: Option<f32>,
+    bike_cost_min: Option<f32>,
+    theta: f32,
+) -> (f32, f32, f32, f32) {
     let c_car = car_cost_min.filter(|v| v.is_finite());
     let c_walk = walk_cost_min.filter(|v| v.is_finite());
     let c_tr = transit_cost_min.filter(|v| v.is_finite());
+    let c_bike = bike_cost_min.filter(|v| v.is_finite());
 
     let mut min_c = f32::INFINITY;
-    for c in [c_car, c_walk, c_tr].into_iter().flatten() {
+    for c in [c_car, c_walk, c_tr, c_bike].into_iter().flatten() {
+        if c < min_c {
+            min_c = c;
+        }
+    }
+    if !min_c.is_finite() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+
+    let w_car = c_car
+        .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
+        .unwrap_or(0.0);
+    let w_walk = c_walk
+        .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
+        .unwrap_or(0.0);
+    let w_tr = c_tr
+        .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
+        .unwrap_or(0.0);
+    let w_bike = c_bike
+        .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
+        .unwrap_or(0.0);
+    let sum = w_car + w_walk + w_tr + w_bike;
+    if sum <= 1e-12 {
+        (0.0, 0.0, 0.0, 0.0)
+    } else {
+        (w_car / sum, w_walk / sum, w_tr / sum, w_bike / sum)
+    }
+}
+
+/// 4-mode Multinomial Logit choice (`Car`, `Walk`, `Transit`, `Bike`) stabilized via log-sum-exp shift.
+/// Any mode with `None` or non-finite cost receives zero probability.
+#[inline]
+pub fn mnl_choose_4mode(
+    car_cost_min: Option<f32>,
+    walk_cost_min: Option<f32>,
+    transit_cost_min: Option<f32>,
+    bike_cost_min: Option<f32>,
+    theta: f32,
+    u: f32,
+) -> Option<TravelMode> {
+    let c_car = car_cost_min.filter(|v| v.is_finite());
+    let c_walk = walk_cost_min.filter(|v| v.is_finite());
+    let c_tr = transit_cost_min.filter(|v| v.is_finite());
+    let c_bike = bike_cost_min.filter(|v| v.is_finite());
+
+    let mut min_c = f32::INFINITY;
+    for c in [c_car, c_walk, c_tr, c_bike].into_iter().flatten() {
         if c < min_c {
             min_c = c;
         }
@@ -229,20 +321,38 @@ pub fn mnl_choose_3mode(
         return None;
     }
 
-    let w_car = c_car.map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp()).unwrap_or(0.0);
-    let w_walk = c_walk.map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp()).unwrap_or(0.0);
-    let w_tr = c_tr.map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp()).unwrap_or(0.0);
-    let sum = w_car + w_walk + w_tr;
+    let w_car = c_car
+        .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
+        .unwrap_or(0.0);
+    let w_walk = c_walk
+        .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
+        .unwrap_or(0.0);
+    let w_tr = c_tr
+        .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
+        .unwrap_or(0.0);
+    let w_bike = c_bike
+        .map(|c| (-theta * (c - min_c)).clamp(-30.0, 0.0).exp())
+        .unwrap_or(0.0);
+    let sum = w_car + w_walk + w_tr + w_bike;
     if sum <= 0.0 {
         return None;
     }
     let draw = u.clamp(0.0, 0.999_999) * sum;
+    // Draw order: Car -> Walk -> Bike -> Transit.
+    // Putting Car FIRST and Transit LAST guarantees that lower-bound pruning on active modes
+    // (Walk + Bike) is 100% mathematically exact: when true Walk/Bike costs increase (weights
+    // shrink), both the lower tail [0, w_car/Z) and the upper tail [1 - w_tr/Z, 1) strictly
+    // expand, so an optimistic Car or Transit draw can NEVER flip to another mode!
     if draw < w_car && c_car.is_some() {
         Some(TravelMode::Car)
     } else if draw < w_car + w_walk && c_walk.is_some() {
         Some(TravelMode::Walk)
+    } else if draw < w_car + w_walk + w_bike && c_bike.is_some() {
+        Some(TravelMode::Bike)
     } else if c_tr.is_some() {
         Some(TravelMode::Transit)
+    } else if c_bike.is_some() {
+        Some(TravelMode::Bike)
     } else if c_car.is_some() {
         Some(TravelMode::Car)
     } else {

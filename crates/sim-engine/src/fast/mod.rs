@@ -1,19 +1,31 @@
 use crate::common::{
-    car_cordon_toll_min, car_generalized_cost_with_parking_min, routing_period,
+    bike_generalized_cost_min, bpr_travel_time_s, car_cordon_toll_min,
+    car_generalized_cost_with_parking_min, mnl_probs_4mode, routing_period,
     transit_generalized_cost_min, walk_generalized_cost_min, LineRidershipSummary,
     ParkingDensityGrid, SimConfig, NUM_ROUTING_PERIODS,
 };
-use crate::raptor::{RaptorNetwork, TransitJourney};
+use crate::raptor::{CompactJourney, RaptorNetwork, RaptorObjective, RaptorScratch};
+use crate::routing::{bike_edge_time_s, walk_edge_time_s};
 use core_types::{AccessMask, CityWorld, EdgeId, MetersXY, NodeId};
-use demand_gen::DemandModel;
+use demand_gen::{DemandModel, SplitMix64, TripKind};
 use rayon::prelude::*;
 use rstar::{PointDistance, RTree, RTreeObject, AABB};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use transit_model::TransitNetwork;
+
+thread_local! {
+    static THREAD_RAPTOR_SCRATCHES: RefCell<[RaptorScratch; 4]> = RefCell::new([
+        RaptorScratch::new(),
+        RaptorScratch::new(),
+        RaptorScratch::new(),
+        RaptorScratch::new(),
+    ]);
+}
 
 const FAST_PERIOD_REP_SECS: [u32; NUM_ROUTING_PERIODS] = [
     3 * 3600,
@@ -78,10 +90,11 @@ impl PartialOrd for DijkItem {
 #[derive(Debug, Clone)]
 struct OdEntry {
     dest_zone: u16,
-    dest_xy: MetersXY,
-    dest_sigma_m: f32,
     represented_trips: f32,
-    /// Baseline car travel time in this period (using measured Meso period times if supplied).
+    /// Exact trip breakdown across the 4 demographic availability classes matching Meso:
+    /// `[0]=(has_car,has_bike), [1]=(has_car,!has_bike), [2]=(!has_car,has_bike), [3]=(!has_car,!has_bike)`.
+    seg_trips: [f32; 4],
+    /// Baseline car travel time in this period (measured Meso OR static BPR estimate).
     car_period_s: Option<f32>,
     /// Strict free-flow car travel time lower bound (BPR congestion relief NEVER undercuts free flow!).
     car_free_flow_s: Option<f32>,
@@ -89,6 +102,7 @@ struct OdEntry {
     /// Shared immutable directed road edges on the baseline car route (zero-copy across periods!).
     car_edges: Arc<[EdgeId]>,
     walk_time_s: Option<f32>,
+    bike_time_s: Option<f32>,
     /// Density-scaled destination parking/access overhead in seconds (shared identically with Meso!).
     parking_overhead_s: f32,
     /// Pre-classified per-trip cordon toll in generalized minutes (computed from exact road nodes,
@@ -99,8 +113,6 @@ struct OdEntry {
 #[derive(Debug, Clone)]
 struct ZonePeriodBucket {
     origin_zone: u16,
-    origin_xy: MetersXY,
-    origin_sigma_m: f32,
     period: usize,
     entries: Vec<OdEntry>,
 }
@@ -115,6 +127,8 @@ pub struct FastEvalMetrics {
     pub daily_boardings: u32,
     pub car_share_pct: f32,
     pub walk_share_pct: f32,
+    #[serde(default)]
+    pub bike_share_pct: f32,
     pub transit_share_pct: f32,
     pub avg_travel_time_min: f32,
     pub p90_travel_time_min: f32,
@@ -129,7 +143,7 @@ pub struct FastEvalMetrics {
 }
 
 /// Reusable precomputed zone-to-zone OD & baseline road travel-time context for rapid
-/// (~5–40ms) multi-modal candidate evaluation inside `transit-opt`.
+/// (~2–15ms) multi-modal candidate evaluation inside `transit-opt`.
 pub struct FastEvalContext {
     pub sim_config: SimConfig,
     pub baseline_period_tt: Vec<Vec<f32>>,
@@ -141,6 +155,8 @@ pub struct FastEvalContext {
     surrogate_baseline_period_car_vkt_km: [f64; NUM_ROUTING_PERIODS],
     pub total_trips: f64,
     pub num_zones: usize,
+    zone_centers: Vec<MetersXY>,
+    zone_sigma_m: Vec<f32>,
     /// Generalized time penalty (minutes) added to transit trips to reflect fare elasticity.
     pub transit_fare_equiv_min: f32,
     surrogate_bucket_indices: Vec<usize>,
@@ -148,48 +164,128 @@ pub struct FastEvalContext {
     buckets: Vec<ZonePeriodBucket>,
 }
 
-/// Exact 3-mode MNL probabilities `(p_car, p_walk, p_transit)` from generalized costs in minutes.
-fn mnl_probs_3mode(
-    car_min: Option<f32>,
+/// Evaluates the exact 4-segment demographic mixture `(n_car, n_walk, n_tr_by_seg, n_bike)`
+/// matching Meso's per-agent `(has_car, has_bike)` populations and vehicle-gated transit access!
+#[inline]
+fn eval_4seg_probs(
+    seg_trips: &[f32; 4],
+    car_own_min: Option<f32>,
+    car_unavail_pen_min: f32,
     walk_min: Option<f32>,
-    transit_min: Option<f32>,
+    transit_by_seg: [Option<f32>; 4],
+    bike_min: Option<f32>,
     theta: f32,
-) -> (f32, f32, f32) {
-    let mut best = f32::INFINITY;
-    for c in [car_min, walk_min, transit_min].into_iter().flatten() {
-        if c.is_finite() && c < best {
-            best = c;
-        }
+) -> (f64, f64, [f64; 4], f64) {
+    let mut n_car = 0.0f64;
+    let mut n_walk = 0.0f64;
+    let mut n_tr = [0.0f64; 4];
+    let mut n_bike = 0.0f64;
+    let car_no_own = car_own_min.map(|c| c + car_unavail_pen_min);
+
+    if seg_trips[0] > 0.0 {
+        let w = seg_trips[0] as f64;
+        let (pc, pw, pt, pb) =
+            mnl_probs_4mode(car_own_min, walk_min, transit_by_seg[0], bike_min, theta);
+        n_car += w * pc as f64;
+        n_walk += w * pw as f64;
+        n_tr[0] = w * pt as f64;
+        n_bike += w * pb as f64;
     }
-    if !best.is_finite() {
-        return (0.0, 0.0, 0.0);
+    if seg_trips[1] > 0.0 {
+        let w = seg_trips[1] as f64;
+        let (pc, pw, pt, _) = mnl_probs_4mode(car_own_min, walk_min, transit_by_seg[1], None, theta);
+        n_car += w * pc as f64;
+        n_walk += w * pw as f64;
+        n_tr[1] = w * pt as f64;
     }
-    let w_car = car_min
-        .filter(|c| c.is_finite())
-        .map(|c| (-theta * (c - best)).exp())
-        .unwrap_or(0.0);
-    let w_walk = walk_min
-        .filter(|c| c.is_finite())
-        .map(|c| (-theta * (c - best)).exp())
-        .unwrap_or(0.0);
-    let w_tr = transit_min
-        .filter(|c| c.is_finite())
-        .map(|c| (-theta * (c - best)).exp())
-        .unwrap_or(0.0);
-    let sum = w_car + w_walk + w_tr;
-    if sum <= 1e-12 {
-        (0.0, 0.0, 0.0)
-    } else {
-        (w_car / sum, w_walk / sum, w_tr / sum)
+    if seg_trips[2] > 0.0 {
+        let w = seg_trips[2] as f64;
+        let (pc, pw, pt, pb) =
+            mnl_probs_4mode(car_no_own, walk_min, transit_by_seg[2], bike_min, theta);
+        n_car += w * pc as f64;
+        n_walk += w * pw as f64;
+        n_tr[2] = w * pt as f64;
+        n_bike += w * pb as f64;
     }
+    if seg_trips[3] > 0.0 {
+        let w = seg_trips[3] as f64;
+        let (pc, pw, pt, _) = mnl_probs_4mode(car_no_own, walk_min, transit_by_seg[3], None, theta);
+        n_car += w * pc as f64;
+        n_walk += w * pw as f64;
+        n_tr[3] = w * pt as f64;
+    }
+    (n_car, n_walk, n_tr, n_bike)
 }
 
-/// Runs ONE forward car Dijkstra tree from `start` over `free_flow_s`, returning `(dist, parent_edge)`
-/// so ALL destination zones from `start` are extracted in O(Z) trees instead of O(Z^2) ALT pairs!
+/// Runs ONE bounded forward active-mode (WALK/BIKE) Dijkstra tree from `start` over `edge_weights`,
+/// stopping early as soon as `cost > max_cost_s` or every required target node is settled!
+fn single_source_active_tree(
+    world: &CityWorld,
+    edge_weights: &[f32],
+    start: NodeId,
+    targets: &[NodeId],
+    max_cost_s: f32,
+) -> Vec<f32> {
+    let g = &world.graph;
+    let n = g.num_nodes();
+    let mut dist = vec![f32::INFINITY; n];
+    let s = start.as_usize();
+    if s >= n || targets.is_empty() || max_cost_s <= 0.0 {
+        return dist;
+    }
+    let mut is_target = vec![false; n];
+    let mut rem_targets = 0usize;
+    for &t in targets {
+        let ti = t.as_usize();
+        if ti < n && !is_target[ti] {
+            is_target[ti] = true;
+            rem_targets += 1;
+        }
+    }
+    if rem_targets == 0 {
+        return dist;
+    }
+    dist[s] = 0.0;
+    let mut heap = BinaryHeap::new();
+    heap.push(DijkItem { cost: 0.0, node: s });
+    while let Some(DijkItem { cost, node: u }) = heap.pop() {
+        if cost > max_cost_s {
+            break;
+        }
+        if cost > dist[u] {
+            continue;
+        }
+        if is_target[u] {
+            is_target[u] = false;
+            rem_targets -= 1;
+            if rem_targets == 0 {
+                break;
+            }
+        }
+        for e in g.outgoing_edge_range(NodeId::new(u as u32)) {
+            if !g.edge_access[e].contains(AccessMask::WALK) {
+                continue;
+            }
+            let cand = cost + edge_weights[e];
+            if cand <= max_cost_s {
+                let v = g.edge_targets[e].as_usize();
+                if cand < dist[v] {
+                    dist[v] = cand;
+                    heap.push(DijkItem { cost: cand, node: v });
+                }
+            }
+        }
+    }
+    dist
+}
+
+/// Runs ONE forward car Dijkstra tree from `start` over `edge_weights`, stopping early as soon
+/// as every required target node in `targets` has been settled!
 fn single_source_car_tree(
     world: &CityWorld,
     edge_weights: &[f32],
     start: NodeId,
+    targets: &[NodeId],
 ) -> (Vec<f32>, Vec<EdgeId>) {
     let g = &world.graph;
     let n = g.num_nodes();
@@ -199,12 +295,28 @@ fn single_source_car_tree(
     if s >= n {
         return (dist, parent_e);
     }
+    let mut is_target = vec![false; n];
+    let mut rem_targets = 0usize;
+    for &t in targets {
+        let ti = t.as_usize();
+        if ti < n && !is_target[ti] {
+            is_target[ti] = true;
+            rem_targets += 1;
+        }
+    }
     dist[s] = 0.0;
     let mut heap = BinaryHeap::new();
     heap.push(DijkItem { cost: 0.0, node: s });
     while let Some(DijkItem { cost, node: u }) = heap.pop() {
         if cost > dist[u] {
             continue;
+        }
+        if is_target[u] {
+            is_target[u] = false;
+            rem_targets -= 1;
+            if rem_targets == 0 {
+                break;
+            }
         }
         for e in g.outgoing_edge_range(NodeId::new(u as u32)) {
             if !g.edge_access[e].contains(AccessMask::CAR) {
@@ -259,17 +371,11 @@ impl FastEvalContext {
             .map(|e| g.free_flow_time_s(EdgeId::new(e as u32)).max(0.5))
             .collect();
 
-        let baseline_period_tt: Vec<Vec<f32>> = if let Some(pts) = measured_period_tt {
-            if pts.len() == NUM_ROUTING_PERIODS && pts.iter().all(|v| v.len() == num_edges) {
-                pts.to_vec()
-            } else {
-                (0..NUM_ROUTING_PERIODS)
-                    .map(|p| {
-                        let m = PERIOD_ROAD_CONG_MULT[p];
-                        free_flow_s.iter().map(|&t| t * m).collect()
-                    })
-                    .collect()
-            }
+        let has_measured_tt = measured_period_tt
+            .map(|pts| pts.len() == NUM_ROUTING_PERIODS && pts.iter().all(|v| v.len() == num_edges))
+            .unwrap_or(false);
+        let mut baseline_period_tt: Vec<Vec<f32>> = if has_measured_tt {
+            measured_period_tt.unwrap().to_vec()
         } else {
             (0..NUM_ROUTING_PERIODS)
                 .map(|p| {
@@ -279,7 +385,7 @@ impl FastEvalContext {
                 .collect()
         };
 
-        // Build R-tree of car-accessible road nodes ONCE -> O(Z log N) zone snapping!
+        // Build R-trees of car-accessible & walk-accessible road nodes ONCE -> O(Z log N) zone snapping!
         let car_items: Vec<CarNodeItem> = (0..num_nodes)
             .filter(|&u| {
                 g.outgoing_edge_range(NodeId::new(u as u32))
@@ -291,6 +397,18 @@ impl FastEvalContext {
             })
             .collect();
         let car_tree = RTree::bulk_load(car_items);
+
+        let walk_items: Vec<CarNodeItem> = (0..num_nodes)
+            .filter(|&u| {
+                g.outgoing_edge_range(NodeId::new(u as u32))
+                    .any(|e| g.edge_access[e].contains(AccessMask::WALK))
+            })
+            .map(|u| CarNodeItem {
+                node: NodeId::new(u as u32),
+                xy: [g.node_xy[u].x, g.node_xy[u].y],
+            })
+            .collect();
+        let walk_tree = RTree::bulk_load(walk_items);
 
         let max_z = demand
             .patterns
@@ -347,12 +465,62 @@ impl FastEvalContext {
                     .unwrap_or(NodeId::new(0))
             })
             .collect();
+        let zone_walk_nodes: Vec<Option<NodeId>> = zone_centers
+            .iter()
+            .map(|&xy| {
+                walk_tree.nearest_neighbor(&[xy.x, xy.y]).and_then(|item| {
+                    let d = xy.distance_to(MetersXY::new(item.xy[0], item.xy[1]));
+                    (d <= 450.0).then_some(item.node)
+                })
+            })
+            .collect();
 
-        // Use the same destination node as Meso. Cache its density lookup across trips.
+        // Use the same destination node & per-agent `(has_car, has_bike)` availability as Meso!
         let parking_grid = ParkingDensityGrid::build(world);
         let mut parking_by_node = vec![None; num_nodes];
+        let max_aid = demand
+            .trips
+            .agent_id
+            .iter()
+            .map(|a| a.as_usize())
+            .max()
+            .unwrap_or(0);
+        let mut primary_trip_of_agent = vec![u32::MAX; max_aid + 1];
+        for (ti, &aid) in demand.trips.agent_id.iter().enumerate() {
+            let slot = &mut primary_trip_of_agent[aid.as_usize()];
+            if *slot == u32::MAX {
+                *slot = ti as u32;
+            }
+        }
+        let mut agent_seg = vec![0u8; max_aid + 1];
+        for aid in 0..=max_aid {
+            let ti0 = primary_trip_of_agent[aid];
+            if ti0 == u32::MAX {
+                continue;
+            }
+            let kind0 = demand.trips.kind[ti0 as usize];
+            let (has_car, has_bike) =
+                if kind0 == TripKind::ExternalInbound || kind0 == TripKind::ExternalOutbound {
+                    (true, false)
+                } else {
+                    let home_xy = world.graph.node_xy[demand.trips.origin_node[ti0 as usize].as_usize()];
+                    let p_car = parking_grid.car_availability(home_xy);
+                    let u_car =
+                        SplitMix64::derived(sim_config.seed, aid as u64, 0xCA40_0001).next_f32();
+                    let u_bike =
+                        SplitMix64::derived(sim_config.seed, aid as u64, 0xB1CE_0001).next_f32();
+                    (u_car < p_car, u_bike < 0.42)
+                };
+            agent_seg[aid] = match (has_car, has_bike) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (false, false) => 3,
+            };
+        }
+
         let scale = demand.trips.agent_scale.max(1) as f32;
-        let mut od_counts: BTreeMap<(u16, u16, usize, bool), (f32, f64)> = BTreeMap::new();
+        let mut od_counts: BTreeMap<(u16, u16, usize, bool), ([f32; 4], f64)> = BTreeMap::new();
         let mut origin_dests: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
         let mut total_trips = 0.0f64;
         let toll_min_if_crossed = if sim_config.cordon_toll_usd > 0.0
@@ -378,8 +546,9 @@ impl FastEvalContext {
             let trip_park_s = *parking_by_node[dest].get_or_insert_with(|| {
                 parking_grid.overhead_s(d_xy, sim_config.car_parking_overhead_s)
             });
-            let entry = od_counts.entry((oz, dz, p, tolled)).or_insert((0.0, 0.0));
-            entry.0 += scale;
+            let seg = agent_seg[demand.trips.agent_id[ti].as_usize()] as usize;
+            let entry = od_counts.entry((oz, dz, p, tolled)).or_insert(([0.0; 4], 0.0));
+            entry.0[seg] += scale;
             entry.1 += (trip_park_s as f64) * (scale as f64);
             origin_dests.entry(oz).or_default().push(dz);
             total_trips += scale as f64;
@@ -393,16 +562,35 @@ impl FastEvalContext {
             return None;
         }
 
-        // Run ONE Dijkstra tree per active origin zone in parallel -> O(Z) instead of O(Z^2)!
+        // Precompute exact street-network Walk & Bike edge times matching Meso (including stairs/hills)!
+        let walk_speed = sim_config.walk_speed_mps.max(0.5);
+        let bike_speed = sim_config.bike_speed_mps.max(1.5);
+        let max_walk_time_s = (sim_config.max_walk_dist_m / walk_speed) * 1.4;
+        let max_bike_time_s = (sim_config.max_bike_dist_m / bike_speed) * 1.45;
+        let walk_edge_s: Vec<f32> = (0..num_edges)
+            .map(|e| walk_edge_time_s(g, e, walk_speed))
+            .collect();
+        let bike_edge_s: Vec<f32> = (0..num_edges)
+            .map(|e| bike_edge_time_s(g, e, bike_speed))
+            .collect();
+
+        // Run ONE Car Dijkstra tree + bounded Walk/Bike active trees per active origin zone in parallel -> O(Z)!
         let active_origins: Vec<(u16, Vec<u16>)> = origin_dests.into_iter().collect();
-        let routed_by_origin: Vec<Vec<((u16, u16), Option<(Vec<EdgeId>, f32)>)>> = active_origins
+        let routed_by_origin: Vec<(
+            Vec<((u16, u16), Option<(Vec<EdgeId>, f32)>)>,
+            Vec<((u16, u16), (Option<f32>, Option<f32>))>,
+        )> = active_origins
             .par_iter()
             .map(|(oz, dests)| {
                 if is_cancelled() {
-                    return Vec::new();
+                    return (Vec::new(), Vec::new());
                 }
                 let on = zone_car_nodes[*oz as usize];
-                let (dist, parent_e) = single_source_car_tree(world, &free_flow_s, on);
+                let target_nodes: Vec<NodeId> = dests
+                    .iter()
+                    .map(|&dz| zone_car_nodes[dz as usize])
+                    .collect();
+                let (dist, parent_e) = single_source_car_tree(world, &free_flow_s, on, &target_nodes);
                 let mut pairs = Vec::with_capacity(dests.len());
                 for &dz in dests {
                     let dn = zone_car_nodes[dz as usize];
@@ -432,7 +620,83 @@ impl FastEvalContext {
                     edges.reverse();
                     pairs.push(((*oz, dz), Some((edges, total_d.max(100.0)))));
                 }
-                pairs
+
+                // Exact bounded active-mode (Walk + Bike) network connectivity & travel time!
+                let mut active_pairs = Vec::with_capacity(dests.len());
+                let o_xy = zone_centers[*oz as usize];
+                if let Some(won) = zone_walk_nodes[*oz as usize] {
+                    let mut walk_targets = Vec::new();
+                    let mut bike_targets = Vec::new();
+                    for &dz in dests {
+                        if dz == *oz {
+                            continue;
+                        }
+                        let Some(wdn) = zone_walk_nodes[dz as usize] else {
+                            continue;
+                        };
+                        let straight = o_xy.distance_to(zone_centers[dz as usize]);
+                        if straight <= sim_config.max_walk_dist_m {
+                            walk_targets.push(wdn);
+                        }
+                        if straight <= sim_config.max_bike_dist_m {
+                            bike_targets.push(wdn);
+                        }
+                    }
+                    let w_dist = if !walk_targets.is_empty() {
+                        Some(single_source_active_tree(
+                            world,
+                            &walk_edge_s,
+                            won,
+                            &walk_targets,
+                            max_walk_time_s,
+                        ))
+                    } else {
+                        None
+                    };
+                    let b_dist = if !bike_targets.is_empty() {
+                        Some(single_source_active_tree(
+                            world,
+                            &bike_edge_s,
+                            won,
+                            &bike_targets,
+                            max_bike_time_s,
+                        ))
+                    } else {
+                        None
+                    };
+                    for &dz in dests {
+                        if dz == *oz {
+                            let ws = (sim_config.max_walk_dist_m > 0.0)
+                                .then(|| 350.0 / walk_speed + 30.0);
+                            let bs = (sim_config.max_bike_dist_m > 0.0).then(|| 350.0 / bike_speed);
+                            active_pairs.push(((*oz, dz), (ws, bs)));
+                            continue;
+                        }
+                        let Some(wdn) = zone_walk_nodes[dz as usize] else {
+                            active_pairs.push(((*oz, dz), (None, None)));
+                            continue;
+                        };
+                        let straight = o_xy.distance_to(zone_centers[dz as usize]);
+                        let ws = if straight <= sim_config.max_walk_dist_m {
+                            w_dist
+                                .as_ref()
+                                .map(|d| d[wdn.as_usize()])
+                                .filter(|&t| t.is_finite() && t <= max_walk_time_s)
+                        } else {
+                            None
+                        };
+                        let bs = if straight <= sim_config.max_bike_dist_m {
+                            b_dist
+                                .as_ref()
+                                .map(|d| d[wdn.as_usize()])
+                                .filter(|&t| t.is_finite() && t <= max_bike_time_s)
+                        } else {
+                            None
+                        };
+                        active_pairs.push(((*oz, dz), (ws, bs)));
+                    }
+                }
+                (pairs, active_pairs)
             })
             .collect();
 
@@ -441,9 +705,13 @@ impl FastEvalContext {
         }
 
         let mut pair_paths: BTreeMap<(u16, u16), Option<(Vec<EdgeId>, f32)>> = BTreeMap::new();
-        for chunk in routed_by_origin {
+        let mut pair_active: BTreeMap<(u16, u16), (Option<f32>, Option<f32>)> = BTreeMap::new();
+        for (chunk, a_chunk) in routed_by_origin {
             for (k, v) in chunk {
                 pair_paths.insert(k, v);
+            }
+            for (k, v) in a_chunk {
+                pair_active.insert(k, v);
             }
         }
 
@@ -466,19 +734,84 @@ impl FastEvalContext {
             })
             .collect();
 
-        // Build `(oz, period)` buckets using period-specific road times (measured Meso OR BPR baseline!)
+        // When no measured 24h Meso road times were supplied, compute an analytical static BPR
+        // congestion estimate directly from baseline car OD volumes vs physical street capacities
+        // (< 15ms!) so dense cities immediately reflect peak bottleneck speeds instead of flat free-flow!
+        if !has_measured_tt && num_edges > 0 {
+            let car_unavail_pen = sim_config.car_unavailable_penalty_s.max(0.0) / 60.0;
+            let occ = crate::meso::road_queues::DEFAULT_CAR_OCCUPANCY;
+            let mut period_edge_vol = vec![vec![0.0f32; num_edges]; NUM_ROUTING_PERIODS];
+            for (&(oz, dz, p, tolled), &(segs, park_sum_s)) in &od_counts {
+                let reps: f32 = segs.iter().sum();
+                if reps <= 0.0 {
+                    continue;
+                }
+                let Some((edges, _, ff_s)) = pair_paths_arc.get(&(oz, dz)) else {
+                    continue;
+                };
+                if edges.is_empty() {
+                    continue;
+                }
+                let (walk_s, bike_s) = pair_active.get(&(oz, dz)).copied().unwrap_or((None, None));
+                let walk_min = walk_s.map(|ws| walk_generalized_cost_min(ws, &sim_config));
+                let bike_min = bike_s.map(|bs| bike_generalized_cost_min(bs, &sim_config));
+                let park_s = (park_sum_s / (reps as f64)) as f32;
+                let car_min = Some(
+                    car_generalized_cost_with_parking_min(
+                        ff_s * PERIOD_ROAD_CONG_MULT[p],
+                        park_s,
+                        &sim_config,
+                    ) + if tolled { toll_min_if_crossed } else { 0.0 },
+                );
+                let (n_car, _, _, _) = eval_4seg_probs(
+                    &segs,
+                    car_min,
+                    car_unavail_pen,
+                    walk_min,
+                    [None; 4],
+                    bike_min,
+                    sim_config.mnl_theta_per_min,
+                );
+                // Convert person-trips to vehicles and damp by 0.60 to reflect Wardrop multi-route spreading
+                let veh = (n_car as f32) / occ * 0.60;
+                if veh > 0.0 {
+                    let pv = &mut period_edge_vol[p];
+                    for &eid in edges.iter() {
+                        let ei = eid.as_usize();
+                        if ei < num_edges {
+                            pv[ei] += veh;
+                        }
+                    }
+                }
+            }
+            for p in 0..NUM_ROUTING_PERIODS {
+                let dur_h = FAST_PERIOD_DURATION_H[p];
+                let pk = PERIOD_PEAK_CONCENTRATION[p];
+                let hm = PERIOD_ROAD_CONG_MULT[p];
+                for e in 0..num_edges {
+                    let ff = free_flow_s[e];
+                    let cap_vph = g.edge_outflow_capacity_vps(EdgeId::new(e as u32)) * 3600.0;
+                    // Apply the exact same blend to ALL positive-capacity car edges (including vol == 0)
+                    // so travel time is strictly monotonically non-decreasing in volume!
+                    if cap_vph > 1.0 && g.edge_access[e].contains(AccessMask::CAR) {
+                        let vph = (period_edge_vol[p][e] / dur_h) * pk;
+                        let bpr_t = bpr_travel_time_s(ff, vph, cap_vph).clamp(ff, ff * 5.0);
+                        baseline_period_tt[p][e] =
+                            (0.30 * (ff * hm) + 0.70 * bpr_t).clamp(ff, ff * 5.0);
+                    }
+                }
+            }
+        }
+
+        // Build `(oz, period)` buckets using period-specific road times (measured Meso OR static BPR!)
         let mut grouped: BTreeMap<(u16, usize), Vec<OdEntry>> = BTreeMap::new();
-        for ((oz, dz, p, tolled), (reps, park_sum_s)) in od_counts {
+        for ((oz, dz, p, tolled), (seg_trips, park_sum_s)) in od_counts {
+            let reps: f32 = seg_trips.iter().sum();
             let o_xy = zone_centers[oz as usize];
             let d_xy = zone_centers[dz as usize];
             let straight = o_xy.distance_to(d_xy);
-            // For intrazonal trips (straight == 0), assume realistic ~350m intra-cell walk (~5 min)
-            let eff_walk_d = if oz == dz { 350.0 } else { straight * 1.20 };
-            let walk_time_s = if straight <= sim_config.max_walk_dist_m {
-                Some(eff_walk_d / sim_config.walk_speed_mps.max(0.5) + 30.0)
-            } else {
-                None
-            };
+            let (walk_time_s, bike_time_s) =
+                pair_active.get(&(oz, dz)).copied().unwrap_or((None, None));
 
             let (car_period_s, car_free_flow_s, car_dist_m, car_edges) =
                 match pair_paths_arc.get(&(oz, dz)) {
@@ -504,14 +837,14 @@ impl FastEvalContext {
             };
             grouped.entry((oz, p)).or_default().push(OdEntry {
                 dest_zone: dz,
-                dest_xy: d_xy,
-                dest_sigma_m: zone_sigma_m[dz as usize],
                 represented_trips: reps,
+                seg_trips,
                 car_period_s,
                 car_free_flow_s,
                 car_dist_m,
                 car_edges,
                 walk_time_s,
+                bike_time_s,
                 parking_overhead_s,
                 cordon_toll_min: if tolled { toll_min_if_crossed } else { 0.0 },
             });
@@ -521,8 +854,6 @@ impl FastEvalContext {
             .into_iter()
             .map(|((oz, p), entries)| ZonePeriodBucket {
                 origin_zone: oz,
-                origin_xy: zone_centers[oz as usize],
-                origin_sigma_m: zone_sigma_m[oz as usize],
                 period: p,
                 entries,
             })
@@ -567,6 +898,8 @@ impl FastEvalContext {
             surrogate_baseline_period_car_vkt_km: [0.0; NUM_ROUTING_PERIODS],
             total_trips,
             num_zones: zone_centers.len(),
+            zone_centers,
+            zone_sigma_m,
             transit_fare_equiv_min,
             surrogate_bucket_indices,
             surrogate_trip_scale,
@@ -730,6 +1063,41 @@ impl FastEvalContext {
             None
         };
 
+        // Precompute lossless zone access & egress stop lists ONCE per candidate per active
+        // vehicle-eligibility mask (`0=walk`, `1=bike`, `2=pnr`, `3=bike+pnr`). When both Bike+Ride
+        // and P&R are disabled (default), only mask 0 is computed (zero overhead!).
+        let bike_on = rnet_opt.as_ref().is_some_and(|r| r.bike_access_enabled);
+        let pnr_on = rnet_opt.as_ref().is_some_and(|r| r.park_and_ride_enabled);
+        let seg_to_mask: [usize; 4] = [
+            (bike_on as usize) | ((pnr_on as usize) << 1), // seg 0: car + bike
+            (pnr_on as usize) << 1,                        // seg 1: car only
+            bike_on as usize,                              // seg 2: bike only
+            0,                                             // seg 3: walk only
+        ];
+        let mut active_masks: Vec<usize> = Vec::with_capacity(4);
+        for &m in &seg_to_mask {
+            if !active_masks.contains(&m) {
+                active_masks.push(m);
+            }
+        }
+        let mut zone_access_by_mask: [Vec<Vec<(usize, f32, f32)>>; 4] = Default::default();
+        let mut zone_egress: Vec<Vec<(usize, f32, f32)>> = Vec::new();
+        if let Some(rn) = rnet_opt.as_ref() {
+            for (mi, &mask) in active_masks.iter().enumerate() {
+                let (acc, egr) = rn.precompute_zone_access_egress_with_options(
+                    &self.zone_centers,
+                    &self.zone_sigma_m,
+                    RaptorObjective::Generalized,
+                    (mask & 1) != 0,
+                    (mask & 2) != 0,
+                );
+                zone_access_by_mask[mask] = acc;
+                if mi == 0 {
+                    zone_egress = egr;
+                }
+            }
+        }
+
         let line_id_to_idx: BTreeMap<u16, usize> = transit
             .lines
             .iter()
@@ -788,13 +1156,17 @@ impl FastEvalContext {
             Vec::new()
         };
 
-        // Cached Pass-0 RAPTOR journeys so Pass 1 skips redundant RAPTOR queries whenever `peak_crowding <= 0.75`!
-        let mut cached_pass0_journeys: Vec<Vec<Option<TransitJourney>>> = Vec::new();
+        // Cached Pass-0 stack `CompactJourney`s per access mask so Pass 1 skips redundant RAPTOR queries whenever `peak_crowding <= 0.75`!
+        let mut cached_pass0_journeys: Vec<Vec<[Option<CompactJourney>; 4]>> = Vec::new();
         let mut needs_raptor_pass2 = true;
+        let car_unavail_pen_min = self.sim_config.car_unavailable_penalty_s.max(0.0) / 60.0;
 
         for pass in 0..passes {
             let is_last_pass = pass + 1 == passes;
             let rnet_ref = rnet_opt.as_ref();
+            let zone_acc_ref = &zone_access_by_mask;
+            let zone_egr_ref = &zone_egress;
+            let active_masks_ref = &active_masks;
             let ded_buckets_ref = &bucket_ded_penalties;
             let reuse_cached = pass == 1 && !needs_raptor_pass2 && !cached_pass0_journeys.is_empty();
             let cache_ref = &cached_pass0_journeys;
@@ -805,23 +1177,13 @@ impl FastEvalContext {
                 .enumerate()
                 .map(|(slot, &bi)| {
                     let b = &self.buckets[bi];
-                    let rap_res = if reuse_cached {
-                        None
-                    } else {
-                        rnet_ref.map(|rn| {
-                            rn.query_one_to_all_with_dispersion(
-                                b.origin_xy,
-                                FAST_PERIOD_REP_SECS[b.period],
-                                b.origin_sigma_m,
-                            )
-                        })
-                    };
                     let p_relief = period_car_relief[b.period];
                     let bpr_delay_scale = (p_relief.powi(4)).clamp(0.15, 2.2);
                     let ded_slice = ded_buckets_ref.get(slot).map(|v| v.as_slice());
 
                     let mut b_car = 0.0f64;
                     let mut b_walk = 0.0f64;
+                    let mut b_bike = 0.0f64;
                     let mut b_tr = 0.0f64;
                     let mut b_vkt_m = 0.0f64;
                     let mut b_time_sum_s = 0.0f64;
@@ -829,130 +1191,180 @@ impl FastEvalContext {
                     let mut time_samples: Vec<(f32, f64)> = Vec::new();
                     let mut leg_flows: Vec<(u32, u16, u16, usize, f32)> = Vec::new();
                     let mut unmet_pairs: Vec<(u16, u16, f32)> = Vec::new();
-                    let mut slot_journeys: Vec<Option<TransitJourney>> = if save_cache {
+                    let mut slot_journeys: Vec<[Option<CompactJourney>; 4]> = if save_cache {
                         Vec::with_capacity(b.entries.len())
                     } else {
                         Vec::new()
                     };
 
-                    for (ei_od, e) in b.entries.iter().enumerate() {
-                        let car_s = match (e.car_period_s, e.car_free_flow_s) {
-                            (Some(base_s), Some(ff_s)) => {
-                                let extra_ded = ded_slice.map(|s| s[ei_od]).unwrap_or(0.0);
-                                let squeezed = base_s + extra_ded;
-                                let cong_delay = (squeezed - ff_s).max(0.0);
-                                Some(ff_s + cong_delay * bpr_delay_scale)
-                            }
-                            (Some(base_s), None) => Some(base_s),
-                            _ => None,
-                        };
-                        let car_gen = car_s.map(|s| {
-                            car_generalized_cost_with_parking_min(
-                                s,
-                                e.parking_overhead_s,
-                                &self.sim_config,
-                            ) + e.cordon_toll_min
-                        });
-                        let walk_gen = e
-                            .walk_time_s
-                            .map(|ws| walk_generalized_cost_min(ws, &self.sim_config));
-
-                        let journey_borrowed: Option<&TransitJourney>;
-                        let mut journey_owned: Option<TransitJourney> = None;
-                        if reuse_cached {
-                            journey_borrowed = cache_ref[slot][ei_od].as_ref();
-                        } else {
-                            journey_owned = if e.dest_zone == b.origin_zone {
-                                None
-                            } else {
-                                match (rnet_ref, rap_res.as_ref()) {
-                                    (Some(rn), Some(res)) => rn
-                                        .evaluate_destination_with_dispersion(
-                                            res,
-                                            e.dest_xy,
-                                            e.dest_sigma_m,
-                                        ),
-                                    _ => None,
+                    THREAD_RAPTOR_SCRATCHES.with(|cell| {
+                        let mut scratches = cell.borrow_mut();
+                        let mut ran_mask = [false; 4];
+                        if !reuse_cached {
+                            if let Some(rn) = rnet_ref {
+                                for &mask in active_masks_ref {
+                                    let acc = &zone_acc_ref[mask][b.origin_zone as usize];
+                                    if !acc.is_empty() {
+                                        rn.query_one_to_all_into_scratch(
+                                            acc,
+                                            FAST_PERIOD_REP_SECS[b.period],
+                                            RaptorObjective::Generalized,
+                                            &mut scratches[mask],
+                                        );
+                                        ran_mask[mask] = true;
+                                    }
                                 }
+                            }
+                        }
+
+                        for (ei_od, e) in b.entries.iter().enumerate() {
+                            let car_s = match (e.car_period_s, e.car_free_flow_s) {
+                                (Some(base_s), Some(ff_s)) => {
+                                    let extra_ded = ded_slice.map(|s| s[ei_od]).unwrap_or(0.0);
+                                    let squeezed = base_s + extra_ded;
+                                    let cong_delay = (squeezed - ff_s).max(0.0);
+                                    Some(ff_s + cong_delay * bpr_delay_scale)
+                                }
+                                (Some(base_s), None) => Some(base_s),
+                                _ => None,
                             };
-                            journey_borrowed = journey_owned.as_ref();
-                        }
+                            let car_gen = car_s.map(|s| {
+                                car_generalized_cost_with_parking_min(
+                                    s,
+                                    e.parking_overhead_s,
+                                    &self.sim_config,
+                                ) + e.cordon_toll_min
+                            });
+                            let walk_gen = e
+                                .walk_time_s
+                                .map(|ws| walk_generalized_cost_min(ws, &self.sim_config));
+                            let bike_gen = e
+                                .bike_time_s
+                                .map(|bs| bike_generalized_cost_min(bs, &self.sim_config));
 
-                        let tr_gen = journey_borrowed.map(|j| {
-                            transit_generalized_cost_min(j.total_generalized_s, &self.sim_config)
-                        });
-
-                        let (pc, pw, pt) = mnl_probs_3mode(
-                            car_gen,
-                            walk_gen,
-                            tr_gen,
-                            self.sim_config.mnl_theta_per_min,
-                        );
-                        // Period-local trips (for true crowding load factors) vs scaled daily totals
-                        let reps_period = e.represented_trips as f64;
-                        let n_car_p = reps_period * (pc as f64);
-                        let n_walk_p = reps_period * (pw as f64);
-                        let n_tr_p = reps_period * (pt as f64);
-
-                        let n_car = n_car_p * daily_scale;
-                        let n_walk = n_walk_p * daily_scale;
-                        let n_tr = n_tr_p * daily_scale;
-
-                        b_car += n_car;
-                        b_walk += n_walk;
-                        b_tr += n_tr;
-                        b_vkt_m += n_car * (e.car_dist_m as f64);
-
-                        if is_last_pass && collect_unmet && n_car > 0.1 {
-                            let vkt_km = (n_car as f32) * (e.car_dist_m * 0.001).clamp(0.4, 8.0);
-                            unmet_pairs.push((b.origin_zone, e.dest_zone, vkt_km));
-                        }
-
-                        if let Some(cs) = car_s {
-                            if n_car > 0.0 {
-                                let door_car_s = cs + e.parking_overhead_s;
-                                b_time_sum_s += n_car * (door_car_s as f64);
-                                if is_last_pass {
-                                    time_samples.push((door_car_s, n_car));
+                            let mut mask_journeys: [Option<CompactJourney>; 4] = [None; 4];
+                            if reuse_cached {
+                                mask_journeys = cache_ref[slot][ei_od];
+                            } else if e.dest_zone != b.origin_zone {
+                                if let Some(rn) = rnet_ref {
+                                    let egr = &zone_egr_ref[e.dest_zone as usize];
+                                    if !egr.is_empty() {
+                                        for &mask in active_masks_ref {
+                                            if ran_mask[mask] {
+                                                mask_journeys[mask] = rn
+                                                    .evaluate_destination_from_scratch(
+                                                        &scratches[mask],
+                                                        egr,
+                                                    );
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        if let Some(ws) = e.walk_time_s {
-                            if n_walk > 0.0 {
-                                b_time_sum_s += n_walk * (ws as f64);
-                                if is_last_pass {
-                                    time_samples.push((ws, n_walk));
+
+                            let tr_gen_by_seg: [Option<f32>; 4] = std::array::from_fn(|s| {
+                                mask_journeys[seg_to_mask[s]].map(|j| {
+                                    transit_generalized_cost_min(
+                                        j.total_generalized_s,
+                                        &self.sim_config,
+                                    )
+                                })
+                            });
+
+                            let (n_car_p, n_walk_p, n_tr_by_seg, n_bike_p) = eval_4seg_probs(
+                                &e.seg_trips,
+                                car_gen,
+                                car_unavail_pen_min,
+                                walk_gen,
+                                tr_gen_by_seg,
+                                bike_gen,
+                                self.sim_config.mnl_theta_per_min,
+                            );
+
+                            let n_tr_p: f64 = n_tr_by_seg.iter().sum();
+                            let n_car = n_car_p * daily_scale;
+                            let n_walk = n_walk_p * daily_scale;
+                            let n_bike = n_bike_p * daily_scale;
+                            let n_tr = n_tr_p * daily_scale;
+
+                            b_car += n_car;
+                            b_walk += n_walk;
+                            b_bike += n_bike;
+                            b_tr += n_tr;
+                            b_vkt_m += n_car * (e.car_dist_m as f64);
+
+                            if is_last_pass && collect_unmet && n_car > 0.1 {
+                                let vkt_km = (n_car as f32) * (e.car_dist_m * 0.001).clamp(0.4, 8.0);
+                                unmet_pairs.push((b.origin_zone, e.dest_zone, vkt_km));
+                            }
+
+                            if let Some(cs) = car_s {
+                                if n_car > 0.0 {
+                                    let door_car_s = cs + e.parking_overhead_s;
+                                    b_time_sum_s += n_car * (door_car_s as f64);
+                                    if is_last_pass {
+                                        time_samples.push((door_car_s, n_car));
+                                    }
                                 }
                             }
-                        }
-                        if let Some(j) = journey_borrowed {
+                            if let Some(ws) = e.walk_time_s {
+                                if n_walk > 0.0 {
+                                    b_time_sum_s += n_walk * (ws as f64);
+                                    if is_last_pass {
+                                        time_samples.push((ws, n_walk));
+                                    }
+                                }
+                            }
+                            if let Some(bs) = e.bike_time_s {
+                                if n_bike > 0.0 {
+                                    let door_bike_s = bs + self.sim_config.bike_overhead_s;
+                                    b_time_sum_s += n_bike * (door_bike_s as f64);
+                                    if is_last_pass {
+                                        time_samples.push((door_bike_s, n_bike));
+                                    }
+                                }
+                            }
                             if n_tr_p > 0.0 {
-                                b_time_sum_s += n_tr * (j.total_clock_s as f64);
-                                b_xfers_sum += n_tr * (j.num_transfers as f64);
-                                if is_last_pass {
-                                    time_samples.push((j.total_clock_s, n_tr));
-                                }
-                                for leg in &j.legs {
-                                    leg_flows.push((
-                                        leg.route_idx,
-                                        leg.board_pos,
-                                        leg.alight_pos,
-                                        leg.service_period,
-                                        n_tr_p as f32,
-                                    ));
+                                for &mask in active_masks_ref {
+                                    let mut mask_pax = 0.0f64;
+                                    for s in 0..4 {
+                                        if seg_to_mask[s] == mask {
+                                            mask_pax += n_tr_by_seg[s];
+                                        }
+                                    }
+                                    if mask_pax > 0.0 {
+                                        if let Some(j) = mask_journeys[mask] {
+                                            let scaled_pax = mask_pax * daily_scale;
+                                            b_time_sum_s += scaled_pax * (j.total_clock_s as f64);
+                                            b_xfers_sum += scaled_pax * (j.num_transfers() as f64);
+                                            if is_last_pass {
+                                                time_samples.push((j.total_clock_s, scaled_pax));
+                                            }
+                                            for leg in j.leg_slice() {
+                                                leg_flows.push((
+                                                    leg.route_idx,
+                                                    leg.board_pos,
+                                                    leg.alight_pos,
+                                                    leg.service_period,
+                                                    mask_pax as f32,
+                                                ));
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                        }
 
-                        if save_cache {
-                            slot_journeys.push(journey_owned);
+                            if save_cache {
+                                slot_journeys.push(mask_journeys);
+                            }
                         }
-                    }
+                    });
 
                     (
                         b.period,
                         b_car,
                         b_walk,
+                        b_bike,
                         b_tr,
                         b_vkt_m,
                         b_time_sum_s,
@@ -967,6 +1379,7 @@ impl FastEvalContext {
 
             let mut tot_car = 0.0f64;
             let mut tot_walk = 0.0f64;
+            let mut tot_bike = 0.0f64;
             let mut tot_tr = 0.0f64;
             let mut tot_vkt_m = 0.0f64;
             let mut tot_time_s = 0.0f64;
@@ -1008,6 +1421,7 @@ impl FastEvalContext {
                 p,
                 bc,
                 bw,
+                bb,
                 bt,
                 bvkt,
                 bts,
@@ -1020,6 +1434,7 @@ impl FastEvalContext {
             {
                 tot_car += bc;
                 tot_walk += bw;
+                tot_bike += bb;
                 tot_tr += bt;
                 tot_vkt_m += bvkt;
                 tot_time_s += bts;
@@ -1185,7 +1600,7 @@ impl FastEvalContext {
             }
 
             if is_last_pass {
-                let reachable = (tot_car + tot_walk + tot_tr).max(1.0);
+                let reachable = (tot_car + tot_walk + tot_bike + tot_tr).max(1.0);
                 all_samples.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
                 let total_sample_w: f64 = all_samples.iter().map(|(_, w)| *w).sum();
                 let target_w = total_sample_w * 0.90;
@@ -1227,6 +1642,7 @@ impl FastEvalContext {
                     daily_boardings: daily_boardings_sum.round() as u32,
                     car_share_pct: ((tot_car / reachable) * 100.0) as f32,
                     walk_share_pct: ((tot_walk / reachable) * 100.0) as f32,
+                    bike_share_pct: ((tot_bike / reachable) * 100.0) as f32,
                     transit_share_pct: ((tot_tr / reachable) * 100.0) as f32,
                     avg_travel_time_min: ((tot_time_s / reachable) / 60.0) as f32,
                     p90_travel_time_min: p90_s / 60.0,

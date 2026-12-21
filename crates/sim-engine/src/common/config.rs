@@ -30,6 +30,22 @@ pub struct SimConfig {
     pub mnl_theta_per_min: f32,
     /// Value-of-time multiplier for walking discomfort relative to in-vehicle car time.
     pub walk_discomfort_mult: f32,
+    /// Urban cycling speed in m/s (~15.5 km/h).
+    #[serde(default = "default_bike_speed_mps")]
+    pub bike_speed_mps: f32,
+    /// Maximum straight-line distance in meters considered for bicycle trips.
+    #[serde(default = "default_max_bike_dist_m")]
+    pub max_bike_dist_m: f32,
+    /// Fixed bicycle lock/unlock & access overhead in seconds.
+    #[serde(default = "default_bike_overhead_s")]
+    pub bike_overhead_s: f32,
+    /// Value-of-time multiplier for cycling effort/exposure relative to in-vehicle time.
+    #[serde(default = "default_bike_discomfort_mult")]
+    pub bike_discomfort_mult: f32,
+    /// Extra generalized time penalty (seconds) for car trips by non-car-owning households
+    /// (representing taxi / ride-hail / car-share wait & fare friction).
+    #[serde(default = "default_car_unavailable_penalty_s")]
+    pub car_unavailable_penalty_s: f32,
     /// Effective per-trip transit fare in USD used identically by BOTH Meso and FastEval MNL choice.
     #[serde(default = "default_transit_fare_usd")]
     pub transit_fare_usd: f32,
@@ -56,6 +72,26 @@ fn default_value_of_time_usd_per_hr() -> f32 {
     30.0
 }
 
+fn default_bike_speed_mps() -> f32 {
+    3.7
+}
+
+fn default_max_bike_dist_m() -> f32 {
+    5_500.0
+}
+
+fn default_bike_overhead_s() -> f32 {
+    240.0
+}
+
+fn default_bike_discomfort_mult() -> f32 {
+    1.65
+}
+
+fn default_car_unavailable_penalty_s() -> f32 {
+    1020.0
+}
+
 impl Default for SimConfig {
     fn default() -> Self {
         Self {
@@ -70,6 +106,11 @@ impl Default for SimConfig {
             car_monetary_equiv_s: 630.0,
             mnl_theta_per_min: 0.18,
             walk_discomfort_mult: 1.35,
+            bike_speed_mps: default_bike_speed_mps(),
+            max_bike_dist_m: default_max_bike_dist_m(),
+            bike_overhead_s: default_bike_overhead_s(),
+            bike_discomfort_mult: default_bike_discomfort_mult(),
+            car_unavailable_penalty_s: default_car_unavailable_penalty_s(),
             transit_fare_usd: default_transit_fare_usd(),
             value_of_time_usd_per_hr: default_value_of_time_usd_per_hr(),
             cordon_center: None,

@@ -67,15 +67,16 @@ fn sample_polyline_at_s(pts: &[MetersXY], cum_s: &[f32], target_s: f32) -> Meter
 /// - Eliminates false-positive `2m` radii from 1–4m OSM crosswalk/intersection digitization nodes.
 /// Hard curve-radius error threshold on raw 30m-chord OSM street centerlines.
 ///
-/// An isolated 90° urban arterial intersection measures `0.5 * 30 * cot(45°) = 15m` on raw
-/// OSM centerlines even though real trams/BRTs curve smoothly across the intersection box
-/// (BOStrab urban tram turns). Genuine acute hairpins (>103°), U-turns (0m), and tight
-/// S-chicanes fall below these thresholds and remain hard engineering errors.
+/// An isolated 90°–105° urban arterial intersection measures `11.5–15m` on raw sharp OSM
+/// centerline vertices even though real European trams/BRTs curve smoothly across the intersection
+/// box (`R >= 18–22m` physical track, BOStrab urban tram curves). Genuine acute hairpins
+/// (`>127°` for Tram at `7.5m`, `>133°` for BRT at `6.5m` on a 30m chord), U-turns (`0m`),
+/// and tight S-chicanes fall below these thresholds and remain hard engineering errors.
 #[inline]
 pub(crate) fn surface_hard_curve_error_radius_m(mode: TransitMode) -> f32 {
     match mode {
-        TransitMode::Tram => 12.0,
-        TransitMode::Brt => 10.0,
+        TransitMode::Tram => 7.5,
+        TransitMode::Brt => 6.5,
         _ => 0.0,
     }
 }

@@ -206,10 +206,10 @@ export function buildDeckTripsBinarySplit(traj: DecodedTrajectories): SplitTrips
       }
       subOffsets[tCursor++] = vCursor;
 
-      // Car = luminous ice-cyan (#7dd3fc), Walk = soft emerald (#34d399), Transit = bright magenta-violet (#f472b6)
-      const r = isPt ? 244 : modes[i] === 0 ? 125 : 52;
-      const g = isPt ? 114 : modes[i] === 0 ? 211 : 211;
-      const b = isPt ? 255 : modes[i] === 0 ? 252 : 153;
+      // Car = luminous ice-cyan (#7dd3fc), Walk = soft emerald (#34d399), Bike = amber-gold (#fbbf24), Transit = bright magenta-violet (#f472b6)
+      const r = isPt ? 244 : modes[i] === 0 ? 125 : modes[i] === 3 ? 251 : 52;
+      const g = isPt ? 114 : modes[i] === 0 ? 211 : modes[i] === 3 ? 191 : 211;
+      const b = isPt ? 255 : modes[i] === 0 ? 252 : modes[i] === 3 ? 36 : 153;
 
       subPos.set(positions.subarray(start * 2, end * 2), vCursor * 2);
       subTs.set(timestamps.subarray(start, end), vCursor);
@@ -327,11 +327,11 @@ export function buildDeckTripsBinary(traj: DecodedTrajectories): DeckBinaryTrips
     const start = offsets[i];
     const end = offsets[i + 1];
     const mode = modes[i];
-    // Crisp high-contrast palette that never collides with yellow Primary Roads or Traffic:Slow:
-    // Car = luminous ice-cyan (#7dd3fc), Walk = soft emerald (#34d399), Transit = vivid magenta (#e879f9)
-    const r = mode === 0 ? 125 : mode === 1 ? 52 : 232;
-    const g = mode === 0 ? 211 : mode === 1 ? 211 : 121;
-    const b = mode === 0 ? 252 : mode === 1 ? 153 : 249;
+    // Crisp high-contrast palette:
+    // Car = ice-cyan (#7dd3fc), Walk = emerald (#34d399), Bike = warm amber (#fbbf24), Transit = magenta (#e879f9)
+    const r = mode === 0 ? 125 : mode === 1 ? 52 : mode === 3 ? 251 : 232;
+    const g = mode === 0 ? 211 : mode === 1 ? 211 : mode === 3 ? 191 : 121;
+    const b = mode === 0 ? 252 : mode === 1 ? 153 : mode === 3 ? 36 : 249;
 
     for (let v = start; v < end; v++) {
       const cOff = v * 3;

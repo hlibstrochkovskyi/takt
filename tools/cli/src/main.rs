@@ -358,7 +358,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &world,
                     &dem,
                     Some(&flows),
-                    48,
+                    128,
                 );
                 println!("Discovered hubs ({}):", hubs.len());
                 for (hi, h) in hubs.iter().enumerate() {
@@ -464,8 +464,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 m.unreachable_trips
             );
             println!(
-                "Mode Share:      Car {:.1}% ({}) | Walk {:.1}% ({})",
-                m.car_share_pct, m.car_trips, m.walk_share_pct, m.walk_trips
+                "Mode Share:      Car {:.1}% ({}) | Bike {:.1}% ({}) | Walk {:.1}% ({})",
+                m.car_share_pct,
+                m.car_trips,
+                m.bike_share_pct,
+                m.bike_trips,
+                m.walk_share_pct,
+                m.walk_trips
             );
             println!(
                 "Completed trips: Avg {:.1} min | P50 {:.1} min | P90 {:.1} min",
@@ -551,11 +556,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             };
             let cache = (verify_iters > 0).then(|| {
-                sim_engine::SimRouterCache::build(
-                    &world,
-                    sim_cfg.walk_speed_mps,
-                    sim_cfg.max_walk_dist_m,
-                )
+                sim_engine::SimRouterCache::build_for_config(&world, &sim_cfg)
             });
             let simulate = |net| {
                 sim_engine::run_meso_simulation_with_transit_and_cache(
@@ -734,11 +735,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             };
             let t_base = Instant::now();
-            let router_cache = sim_engine::SimRouterCache::build(
-                &world,
-                sim_cfg.walk_speed_mps,
-                sim_cfg.max_walk_dist_m,
-            );
+            let router_cache = sim_engine::SimRouterCache::build_for_config(&world, &sim_cfg);
             let base_sim = sim_engine::run_meso_simulation_with_transit_and_cache(
                 &world,
                 &demand,
@@ -750,10 +747,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             let base_ms = t_base.elapsed().as_secs_f64() * 1000.0;
             println!(
-                "3. Baseline 24h Sim ({} it):  {:>8.1} ms | Car {:.1}% | Walk {:.1}% | Avg {:.1}m | {:.1} km/h | Queue exchanges {}",
+                "3. Baseline 24h Sim ({} it):  {:>8.1} ms | Car {:.1}% | Bike {:.1}% | Walk {:.1}% | Avg {:.1}m | {:.1} km/h | Queue exchanges {}",
                 iters,
                 base_ms,
                 base_sim.metrics.car_share_pct,
+                base_sim.metrics.bike_share_pct,
                 base_sim.metrics.walk_share_pct,
                 base_sim.metrics.avg_travel_time_min,
                 base_sim.metrics.avg_car_speed_kmh,
@@ -778,7 +776,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &world,
                 &demand,
                 &empty_net,
-                sim_engine::SimConfig::default(),
+                sim_cfg.clone(),
                 Some(&base_sim.period_road_tt),
                 &opt_cfg,
                 None,
@@ -822,11 +820,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             let mm_ms = t_mm.elapsed().as_secs_f64() * 1000.0;
             println!(
-                "5. MultiModal Sim ({} lines): {:>8.1} ms | Car {:.1}% | PT {:.1}% | Walk {:.1}% | Avg {:.1}m | {:.1} km/h | PeakLoad {:.2}",
+                "5. MultiModal Sim ({} lines): {:>8.1} ms | Car {:.1}% | PT {:.1}% | Bike {:.1}% | Walk {:.1}% | Avg {:.1}m | {:.1} km/h | PeakLoad {:.2}",
                 transit_net.lines.len(),
                 mm_ms,
                 mm_sim.metrics.car_share_pct,
                 mm_sim.metrics.transit_share_pct,
+                mm_sim.metrics.bike_share_pct,
                 mm_sim.metrics.walk_share_pct,
                 mm_sim.metrics.avg_travel_time_min,
                 mm_sim.metrics.avg_car_speed_kmh,
