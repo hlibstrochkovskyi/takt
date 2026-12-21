@@ -718,9 +718,280 @@ pub struct LineProfileDto {
     pub stations: Vec<ProfileStationDto>,
 }
 
+/// Computes cartographic parallel-offset centerlines for surface transit lines sharing the same
+/// undirected street segments so overlapping Bus/BRT/Tram routes render side-by-side like a real
+/// transit diagram instead of Z-fighting on top of each other. Solo streets stay dead-center (0m).
+fn build_bundled_surface_paths(
+    world: &CityWorld,
+    net: &TransitNetwork,
+) -> Vec<Option<(Vec<[f32; 3]>, f32)>> {
+    use std::collections::BTreeMap;
+
+    let g = &world.graph;
+    let mode_rank = |m: TransitMode| -> u8 {
+        match m {
+            TransitMode::Tram => 0,
+            TransitMode::Brt => 1,
+            TransitMode::Bus => 2,
+            TransitMode::Metro => 3,
+        }
+    };
+    let ribbon_slot_m = |m: TransitMode| -> f32 {
+        match m {
+            TransitMode::Tram | TransitMode::Brt => 10.5, // 9m ribbon + 1.5m hairline gap
+            TransitMode::Bus => 7.5,                      // 6m ribbon + 1.5m hairline gap
+            TransitMode::Metro => 12.0,
+        }
+    };
+
+    // 1) Group all surface lines traversing each canonical undirected street segment `(min(u,v), max(u,v))`.
+    // Each entry: `(line_idx, dir_min_to_max, mode_rank, line_id_raw)`.
+    let mut bundles: BTreeMap<(u32, u32), Vec<(usize, bool, u8, u16)>> = BTreeMap::new();
+    for (li, line) in net.lines.iter().enumerate() {
+        if line.metro_profile.is_some() || line.forward_edges.is_empty() {
+            continue;
+        }
+        let mr = mode_rank(line.mode);
+        let lid = line.id.0;
+        for &e in &line.forward_edges {
+            let ei = e.as_usize();
+            if ei >= g.num_edges() {
+                continue;
+            }
+            let u = g.edge_sources[ei].0;
+            let v = g.edge_targets[ei].0;
+            let key = if u <= v { (u, v) } else { (v, u) };
+            let dir_min_to_max = u <= v;
+            let list = bundles.entry(key).or_default();
+            if !list.iter().any(|x| x.0 == li) {
+                list.push((li, dir_min_to_max, mr, lid));
+            }
+        }
+    }
+
+    // 2) Deterministically order each shared street bundle by `(mode_rank, line_id)` and use
+    //    `bundle[0]`'s traversal direction as the canonical orientation of that edge so co-routed
+    //    lines NEVER swap sides around bends or across arbitrary OSM node IDs!
+    //    Store `(canon_dir, offsets_by_line_idx)` per shared undirected segment.
+    let mut bundle_offsets: BTreeMap<(u32, u32), (bool, Vec<(usize, f32)>)> = BTreeMap::new();
+    for (key, mut list) in bundles {
+        if list.len() <= 1 {
+            continue;
+        }
+        list.sort_by_key(|&(_, _, mr, lid)| (mr, lid));
+        let canon_dir = list[0].1;
+        let total_w: f32 = list
+            .iter()
+            .map(|&(li, _, _, _)| ribbon_slot_m(net.lines[li].mode))
+            .sum();
+        let compress = if total_w > 38.0 { 38.0 / total_w } else { 1.0 };
+        let mut cursor = -0.5 * total_w;
+        let mut offs = Vec::with_capacity(list.len());
+        for &(li, _, _, _) in &list {
+            let w = ribbon_slot_m(net.lines[li].mode);
+            let center = (cursor + 0.5 * w) * compress;
+            cursor += w;
+            offs.push((li, center));
+        }
+        bundle_offsets.insert(key, (canon_dir, offs));
+    }
+
+    // 3) Build miter-clamped parallel-offset polylines with smooth junction transitions.
+    let mut out = vec![None; net.lines.len()];
+    for (li, line) in net.lines.iter().enumerate() {
+        if line.metro_profile.is_some() || line.forward_edges.is_empty() {
+            continue;
+        }
+        let mut edge_offs: Vec<f32> = Vec::with_capacity(line.forward_edges.len());
+        let mut mg = 0.0f32;
+        for &e in &line.forward_edges {
+            let ei = e.as_usize();
+            if ei >= g.num_edges() {
+                edge_offs.push(0.0);
+                continue;
+            }
+            mg = mg.max(g.edge_max_grade_pct[ei]);
+            let u = g.edge_sources[ei].0;
+            let v = g.edge_targets[ei].0;
+            let key = if u <= v { (u, v) } else { (v, u) };
+            let my_dir = u <= v;
+            let off = bundle_offsets
+                .get(&key)
+                .and_then(|(canon_dir, offs)| {
+                    offs.iter().find(|&&(idx, _)| idx == li).map(|&(_, c)| {
+                        if my_dir == *canon_dir {
+                            c
+                        } else {
+                            -c
+                        }
+                    })
+                })
+                .unwrap_or(0.0);
+            edge_offs.push(off);
+        }
+        for &e in &line.reverse_edges {
+            let ei = e.as_usize();
+            if ei < g.num_edges() {
+                mg = mg.max(g.edge_max_grade_pct[ei]);
+            }
+        }
+
+        // Assemble `(MetersXY, target_offset_m)` polyline with ~10m smooth ramp anchors at
+        // junctions where a route enters/leaves a shared corridor.
+        let mut raw_xy: Vec<core_types::MetersXY> = Vec::new();
+        let mut raw_off: Vec<f32> = Vec::new();
+        let push_pt = |xy: core_types::MetersXY,
+                       off: f32,
+                       rxy: &mut Vec<core_types::MetersXY>,
+                       roff: &mut Vec<f32>| {
+            if let Some(last) = rxy.last() {
+                if last.distance_sq(xy) < 1e-4 {
+                    if let Some(lo) = roff.last_mut() {
+                        *lo = 0.5 * (*lo + off);
+                    }
+                    return;
+                }
+            }
+            rxy.push(xy);
+            roff.push(off);
+        };
+
+        let n_edges = line.forward_edges.len();
+        for (idx_e, &e) in line.forward_edges.iter().enumerate() {
+            let ei = e.as_usize();
+            if ei >= g.num_edges() {
+                continue;
+            }
+            let p0 = world.geometry.point_offsets[ei] as usize;
+            let p1 = world.geometry.point_offsets[ei + 1] as usize;
+            let slice = &world.geometry.points_xy[p0..p1];
+            if slice.is_empty() {
+                continue;
+            }
+            let off_e = edge_offs[idx_e];
+            let prev_off = if idx_e > 0 { edge_offs[idx_e - 1] } else { off_e };
+            let next_off = if idx_e + 1 < n_edges {
+                edge_offs[idx_e + 1]
+            } else {
+                off_e
+            };
+            let start_changed = (prev_off - off_e).abs() > 0.25;
+            let end_changed = (next_off - off_e).abs() > 0.25;
+            let off_start = if start_changed {
+                0.5 * (prev_off + off_e)
+            } else {
+                off_e
+            };
+            let off_end = if end_changed {
+                0.5 * (off_e + next_off)
+            } else {
+                off_e
+            };
+
+            if slice.len() == 2 && (start_changed || end_changed) {
+                let a = slice[0];
+                let b = slice[1];
+                let seg_len = a.distance_to(b);
+                push_pt(a, off_start, &mut raw_xy, &mut raw_off);
+                if seg_len > 22.0 {
+                    let ramp = (10.0 / seg_len).min(0.32);
+                    if start_changed {
+                        push_pt(
+                            core_types::MetersXY::new(
+                                a.x + (b.x - a.x) * ramp,
+                                a.y + (b.y - a.y) * ramp,
+                            ),
+                            off_e,
+                            &mut raw_xy,
+                            &mut raw_off,
+                        );
+                    }
+                    if end_changed {
+                        let t = 1.0 - ramp;
+                        push_pt(
+                            core_types::MetersXY::new(
+                                a.x + (b.x - a.x) * t,
+                                a.y + (b.y - a.y) * t,
+                            ),
+                            off_e,
+                            &mut raw_xy,
+                            &mut raw_off,
+                        );
+                    }
+                }
+                push_pt(b, off_end, &mut raw_xy, &mut raw_off);
+            } else {
+                let last_k = slice.len() - 1;
+                for (k, &xy) in slice.iter().enumerate() {
+                    let off = if k == 0 {
+                        off_start
+                    } else if k == last_k {
+                        off_end
+                    } else {
+                        off_e
+                    };
+                    push_pt(xy, off, &mut raw_xy, &mut raw_off);
+                }
+            }
+        }
+
+        // Apply miter-clamped lateral normal offset per vertex (fast-path zero work when all 0)
+        let has_any_offset = raw_off.iter().any(|&o| o.abs() > 1e-3);
+        let n_pts = raw_xy.len();
+        let mut pts = Vec::with_capacity(n_pts);
+        if !has_any_offset || n_pts < 2 {
+            for xy in raw_xy {
+                pts.push([xy.x, xy.y, 0.0]);
+            }
+        } else {
+            let unit_right_normal =
+                |a: core_types::MetersXY, b: core_types::MetersXY| -> (f32, f32) {
+                    let dx = b.x - a.x;
+                    let dy = b.y - a.y;
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len > 1e-4 {
+                        (dy / len, -dx / len)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                };
+            for i in 0..n_pts {
+                let xy = raw_xy[i];
+                let off = raw_off[i];
+                if off.abs() <= 1e-3 {
+                    pts.push([xy.x, xy.y, 0.0]);
+                    continue;
+                }
+                let (nx, ny) = if i == 0 {
+                    unit_right_normal(raw_xy[0], raw_xy[1])
+                } else if i + 1 == n_pts {
+                    unit_right_normal(raw_xy[n_pts - 2], raw_xy[n_pts - 1])
+                } else {
+                    let n1 = unit_right_normal(raw_xy[i - 1], raw_xy[i]);
+                    let n2 = unit_right_normal(raw_xy[i], raw_xy[i + 1]);
+                    let mx = n1.0 + n2.0;
+                    let my = n1.1 + n2.1;
+                    let mlen = (mx * mx + my * my).sqrt();
+                    if mlen > 0.25 {
+                        let hx = mx / mlen;
+                        let hy = my / mlen;
+                        let dot = (hx * n2.0 + hy * n2.1).max(0.55);
+                        let miter = (1.0 / dot).min(1.55);
+                        (hx * miter, hy * miter)
+                    } else {
+                        n2
+                    }
+                };
+                pts.push([xy.x + nx * off, xy.y + ny * off, 0.0]);
+            }
+        }
+        out[li] = Some((pts, mg));
+    }
+    out
+}
+
 fn build_transit_snapshot(world: &CityWorld, net: &TransitNetwork) -> TransitNetworkSnapshotDto {
     let validation = validate_transit_network(world, net);
-    let g = &world.graph;
 
     let stops: Vec<TransitStopDto> = net
         .stops
@@ -737,10 +1008,13 @@ fn build_transit_snapshot(world: &CityWorld, net: &TransitNetwork) -> TransitNet
         })
         .collect();
 
+    let mut bundled_surface = build_bundled_surface_paths(world, net);
+
     let lines: Vec<TransitLineDto> = net
         .lines
         .iter()
-        .map(|line| {
+        .enumerate()
+        .map(|(li, line)| {
             let round_trip_s = line.planning_round_trip_s(world, &net.stops);
             let one_way_s = if line.planning_cycle_s.is_some() {
                 if line.is_loop || line.reverse_stops.is_empty() {
@@ -768,27 +1042,7 @@ fn build_transit_snapshot(world: &CityWorld, net: &TransitNetwork) -> TransitNet
                         prof.max_depth_m,
                         prof.max_grade_pct,
                     )
-                } else if !line.forward_edges.is_empty() {
-                    let mut pts = Vec::new();
-                    let mut mg = 0.0f32;
-                    for &e in &line.forward_edges {
-                        let ei = e.as_usize();
-                        mg = mg.max(g.edge_max_grade_pct[ei]);
-                        let p0 = world.geometry.point_offsets[ei] as usize;
-                        let p1 = world.geometry.point_offsets[ei + 1] as usize;
-                        for (k, &xy) in world.geometry.points_xy[p0..p1].iter().enumerate() {
-                            if k == 0 && !pts.is_empty() {
-                                continue;
-                            }
-                            pts.push([xy.x, xy.y, 0.0]);
-                        }
-                    }
-                    for &e in &line.reverse_edges {
-                        let ei = e.as_usize();
-                        if ei < g.num_edges() {
-                            mg = mg.max(g.edge_max_grade_pct[ei]);
-                        }
-                    }
+                } else if let Some((pts, mg)) = bundled_surface[li].take() {
                     (pts, 0.0, 0.0, 0.0, mg)
                 } else {
                     let pts: Vec<[f32; 3]> = line
@@ -3017,4 +3271,60 @@ fn paired_times_exclude_unfinished_and_fares_exclude_transfers() {
         ..Default::default()
     };
     assert_eq!(m.fare_journeys(), 8);
+}
+
+#[cfg(test)]
+#[test]
+fn shared_street_lines_offset_side_by_side_even_in_opposite_directions() {
+    let city = core_types::synthetic::build_grid_city(6, 300.0);
+    let a = city.graph.node_xy[0];
+    let b = city.graph.node_xy[4];
+    let mut net = TransitNetwork::default();
+    net.add_line_from_waypoints(
+        &city,
+        "BRT1".into(),
+        TransitMode::Brt,
+        &[a, b],
+        true,
+        true,
+        LockState::Proposed,
+        None,
+    )
+    .unwrap();
+    // Solo line must stay dead-center along the road (y == a.y)
+    let solo_snap = build_transit_snapshot(&city, &net);
+    for pt in &solo_snap.lines[0].path_xy_depth {
+        assert!((pt[1] - a.y).abs() < 1e-3, "solo line must not offset laterally");
+    }
+
+    // Add a Bus traversing the EXACT SAME street in the OPPOSITE direction (b -> a)
+    net.add_line_from_waypoints(
+        &city,
+        "B1".into(),
+        TransitMode::Bus,
+        &[b, a],
+        false,
+        false,
+        LockState::Proposed,
+        None,
+    )
+    .unwrap();
+    let shared_snap = build_transit_snapshot(&city, &net);
+    let brt_y = shared_snap.lines[0].path_xy_depth[1][1];
+    let bus_y = shared_snap.lines[1].path_xy_depth[1][1];
+    let sep = (brt_y - bus_y).abs();
+    assert!(
+        sep >= 8.0 && sep <= 11.0,
+        "shared BRT + opposite-direction Bus must separate cleanly (~9m), got sep={sep:.2}m (brt_y={brt_y:.2}, bus_y={bus_y:.2})"
+    );
+    // Verify consistent side along the entire shared street (no spurious mid-corridor crossings!)
+    let sign0 = (brt_y - a.y).signum();
+    for pt in &shared_snap.lines[0].path_xy_depth {
+        assert_eq!((pt[1] - a.y).signum(), sign0, "BRT must stay on the same side of centerline");
+    }
+    let bus_sign0 = (bus_y - a.y).signum();
+    assert_eq!(bus_sign0, -sign0, "Bus must sit on the opposite side of centerline from BRT");
+    for pt in &shared_snap.lines[1].path_xy_depth {
+        assert_eq!((pt[1] - a.y).signum(), bus_sign0, "Bus must stay on its side without crossing");
+    }
 }

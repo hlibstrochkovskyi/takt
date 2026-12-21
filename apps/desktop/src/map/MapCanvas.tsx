@@ -79,6 +79,7 @@ export function MapCanvas() {
   const draftWaypoints = useAppStore((s) => s.draftWaypoints);
   const transitSnapshot = useAppStore((s) => s.transitSnapshot);
   const selectedLineId = useAppStore((s) => s.selectedLineId);
+  const [hoveredLineId, setHoveredLineId] = useState<number | null>(null);
   const isochroneResult = useAppStore((s) => s.isochroneResult);
   const cameraJumpTarget = useAppStore((s) => s.cameraJumpTarget);
   const setSelectedBbox = useAppStore((s) => s.setSelectedBbox);
@@ -986,7 +987,10 @@ export function MapCanvas() {
       }
 
       if (layers.transit && transitSnapshot) {
+        const focusLineId = selectedLineId ?? hoveredLineId;
         if (surfaceLines.length > 0) {
+          const surfaceOrder = new Map<number, number>();
+          surfaceLines.forEach((l, idx) => surfaceOrder.set(l.id, idx));
           afterTrips.push(
             new PathLayer<TransitLineDto>({
               id: "transit-surface-lines",
@@ -997,6 +1001,7 @@ export function MapCanvas() {
               onHover: (info) => {
                 if (info.object) {
                   const l = info.object;
+                  setHoveredLineId((prev) => (prev === l.id ? prev : l.id));
                   setHoveredEntity({
                     title: `${l.name} (${l.mode})`,
                     subtitle: `${l.length_km.toFixed(1)} km · ${l.stop_count} stops · ${Math.round(l.peak_headway_s / 60)}m headway`,
@@ -1005,6 +1010,7 @@ export function MapCanvas() {
                     y: info.y,
                   });
                 } else {
+                  setHoveredLineId((prev) => (prev === null ? prev : null));
                   setHoveredEntity(null);
                 }
               },
@@ -1014,30 +1020,46 @@ export function MapCanvas() {
                   void selectLineForProfile(info.object.id);
                 }
               },
-              getPath: (d) =>
-                d.path_xy_depth.map(([x, y]): [number, number, number] => [x, y, 7]),
+              getPath: (d) => {
+                const isFocused = focusLineId === d.id;
+                const z = isFocused ? 10.5 : 7.0 + (surfaceOrder.get(d.id) ?? 0) * 0.06;
+                return d.path_xy_depth.map(([x, y]): [number, number, number] => [x, y, z]);
+              },
               getColor: (d) => [
                 d.color[0],
                 d.color[1],
                 d.color[2],
-                selectedLineId === null || selectedLineId === d.id ? 240 : 120,
+                focusLineId === null
+                  ? 242
+                  : focusLineId === d.id
+                    ? 255
+                    : selectedLineId !== null
+                      ? 110
+                      : 145,
               ],
-              getWidth: (d) =>
-                selectedLineId === d.id ? 14 : d.mode === "Tram" || d.mode === "Brt" ? 9 : 6,
+              getWidth: (d) => {
+                const base = d.mode === "Tram" || d.mode === "Brt" ? 9 : 6;
+                if (selectedLineId === d.id) return Math.max(13, base + 4);
+                if (hoveredLineId === d.id) return base + 2.5;
+                return base;
+              },
               widthUnits: "meters",
-              widthMinPixels: 3,
+              widthMinPixels: 2.5,
               widthMaxPixels: 14,
               capRounded: true,
               jointRounded: true,
               updateTriggers: {
-                getColor: [selectedLineId],
-                getWidth: [selectedLineId],
+                getPath: [focusLineId],
+                getColor: [focusLineId, selectedLineId],
+                getWidth: [selectedLineId, hoveredLineId],
               },
             }),
           );
         }
 
         if (metroLines.length > 0) {
+          const metroOrder = new Map<number, number>();
+          metroLines.forEach((l, idx) => metroOrder.set(l.id, idx));
           // True subterranean X-Ray: draw underground metro tunnels at genuine negative Z (-depth * 1.5)
           // BELOW the z=0 street grid (inserted before translucent roads when X-Ray is ON), with
           // vertical elevator/escalator shafts descending straight from street entrances (z=0) to platforms!
@@ -1050,6 +1072,7 @@ export function MapCanvas() {
             onHover: (info) => {
               if (info.object) {
                 const l = info.object;
+                setHoveredLineId((prev) => (prev === l.id ? prev : l.id));
                 setHoveredEntity({
                   title: `${l.name} (${l.mode})`,
                   subtitle: `${l.length_km.toFixed(1)} km · ${l.stop_count} stops · ${Math.round(l.peak_headway_s / 60)}m headway`,
@@ -1058,6 +1081,7 @@ export function MapCanvas() {
                   y: info.y,
                 });
               } else {
+                setHoveredLineId((prev) => (prev === null ? prev : null));
                 setHoveredEntity(null);
               }
             },
@@ -1067,30 +1091,40 @@ export function MapCanvas() {
                 void selectLineForProfile(info.object.id);
               }
             },
-            getPath: (d) =>
-              d.path_xy_depth.map(
+            getPath: (d) => {
+              const isFocused = focusLineId === d.id;
+              const topZ = isFocused ? 10.8 : 9.0 + (metroOrder.get(d.id) ?? 0) * 0.06;
+              return d.path_xy_depth.map(
                 ([x, y, depth]): [number, number, number] => [
                   x,
                   y,
-                  layers.xray ? -Math.max(12, depth * 1.5) : 9,
+                  layers.xray ? -Math.max(12, depth * 1.5) : topZ,
                 ],
-              ),
+              );
+            },
             getColor: (d) => [
               d.color[0],
               d.color[1],
               d.color[2],
-              selectedLineId === null || selectedLineId === d.id ? 255 : 130,
+              focusLineId === null
+                ? 255
+                : focusLineId === d.id
+                  ? 255
+                  : selectedLineId !== null
+                    ? 120
+                    : 150,
             ],
-            getWidth: (d) => (selectedLineId === d.id ? 18 : 13),
+            getWidth: (d) =>
+              selectedLineId === d.id ? 18 : hoveredLineId === d.id ? 15.5 : 13,
             widthUnits: "meters",
             widthMinPixels: 4,
             widthMaxPixels: 16,
             capRounded: true,
             jointRounded: true,
             updateTriggers: {
-              getPath: [layers.xray],
-              getColor: [selectedLineId],
-              getWidth: [selectedLineId],
+              getPath: [layers.xray, focusLineId],
+              getColor: [focusLineId, selectedLineId],
+              getWidth: [selectedLineId, hoveredLineId],
             },
           });
 
@@ -1486,6 +1520,7 @@ export function MapCanvas() {
     draftBbox,
     transitSnapshot,
     selectedLineId,
+    hoveredLineId,
     isochroneResult,
     demandBrushes,
     isOptimizing,
