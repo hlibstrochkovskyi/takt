@@ -1,6 +1,6 @@
 use crate::common::{
     agent_vot_class, bike_generalized_cost_min, bpr_travel_time_s, car_cordon_toll_min,
-    car_generalized_cost_with_parking_vot_min, nested_logit_probs_4mode, routing_period,
+    car_generalized_cost_with_parking_vot_min, nested_logit_probs_and_logsum_4mode, routing_period,
     transit_generalized_cost_vot_min, walk_generalized_cost_min, LineRidershipSummary,
     ParkingDensityGrid, SimConfig, NUM_ROUTING_PERIODS, NUM_VOT_CLASSES, VOT_CLASS_MULTS,
 };
@@ -133,6 +133,16 @@ pub struct FastEvalMetrics {
     pub transit_share_pct: f32,
     pub avg_travel_time_min: f32,
     pub p90_travel_time_min: f32,
+    /// Mean Nested Logit composite generalized cost across all evaluated trips (min/trip, lower is better).
+    #[serde(default)]
+    pub avg_logsum_cost_min: f32,
+    /// Exact Williams/McFadden Consumer Surplus gain vs baseline (`base_logsum - cand_logsum`, min/trip).
+    #[serde(default)]
+    pub welfare_gain_min: f32,
+    /// Exact heterogeneous-VOT daily monetary Consumer Surplus gain vs baseline (USD/day):
+    /// `sum_s w_s * (L_base,s - L_cand,s) * (VOT_s / 60)`.
+    #[serde(default)]
+    pub daily_welfare_gain_usd: f64,
     pub avg_transit_transfers: f32,
     pub peak_crowding_ratio: f32,
     pub denied_boardings: u32,
@@ -165,8 +175,12 @@ pub struct FastEvalContext {
     surrogate_baseline_edge_vol: Vec<Vec<f32>>,
     pub baseline_car_vkt_km: f64,
     pub baseline_avg_time_min: f32,
+    pub baseline_avg_logsum_cost_min: Option<f32>,
+    pub baseline_daily_cs_cost_usd: Option<f64>,
     pub surrogate_baseline_car_vkt_km: f64,
     pub surrogate_baseline_avg_time_min: f32,
+    pub surrogate_baseline_avg_logsum_cost_min: Option<f32>,
+    pub surrogate_baseline_daily_cs_cost_usd: Option<f64>,
     baseline_period_car_vkt_km: [f64; NUM_ROUTING_PERIODS],
     surrogate_baseline_period_car_vkt_km: [f64; NUM_ROUTING_PERIODS],
     pub total_trips: f64,
@@ -180,9 +194,13 @@ pub struct FastEvalContext {
     buckets: Vec<ZonePeriodBucket>,
 }
 
+/// Consistent outside-option generalized cost (min) for OD segments with no available mode,
+/// ensuring newly connected travelers always register a positive welfare gain over a fixed population.
+const UNREACHABLE_LOGSUM_COST_MIN: f64 = 180.0;
+
 /// Evaluates the exact 12-segment demographic × log-normal VOT Nested Logit mixture
-/// `(n_car, n_walk, n_tr_by_veh_seg, n_bike)` matching Meso's per-agent `(has_car, has_bike, vot_class)`
-/// populations and vehicle-gated transit access bit-for-bit!
+/// `(n_car, n_walk, n_tr_by_veh_seg, n_bike, logsum_sum_min, logsum_sum_usd)` matching Meso's
+/// per-agent `(has_car, has_bike, vot_class)` populations and vehicle-gated transit access bit-for-bit!
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn eval_12seg_probs(
@@ -195,13 +213,16 @@ fn eval_12seg_probs(
     transit_gen_s_by_seg: [Option<f32>; 4],
     bike_min: Option<f32>,
     cfg: &SimConfig,
-) -> (f64, f64, [f64; 4], f64) {
+) -> (f64, f64, [f64; 4], f64, f64, f64) {
     let mut n_car = 0.0f64;
     let mut n_walk = 0.0f64;
     let mut n_tr = [0.0f64; 4];
     let mut n_bike = 0.0f64;
+    let mut logsum_sum_min = 0.0f64;
+    let mut logsum_sum_usd = 0.0f64;
     let theta = cfg.mnl_theta_per_min;
     let active_mu = cfg.active_nest_mu;
+    let base_vot_per_min = (cfg.value_of_time_usd_per_hr.max(5.0) as f64) / 60.0;
 
     for v in 0..NUM_VOT_CLASSES {
         let w0 = seg_trips[v];
@@ -212,6 +233,7 @@ fn eval_12seg_probs(
             continue;
         }
         let vot_mult = VOT_CLASS_MULTS[v];
+        let seg_vot_per_min = base_vot_per_min * (vot_mult as f64);
         let car_own_min = car_in_veh_s.map(|s| {
             car_generalized_cost_with_parking_vot_min(s, parking_overhead_s, vot_mult, cfg)
                 + cordon_base_min / vot_mult
@@ -222,46 +244,98 @@ fn eval_12seg_probs(
             let w = w0 as f64;
             let tr = transit_gen_s_by_seg[0]
                 .map(|gs| transit_generalized_cost_vot_min(gs, vot_mult, cfg));
-            let (pc, pw, pt, pb) =
-                nested_logit_probs_4mode(car_own_min, walk_min, tr, bike_min, theta, active_mu);
+            let (pc, pw, pt, pb, ls) = nested_logit_probs_and_logsum_4mode(
+                car_own_min,
+                walk_min,
+                tr,
+                bike_min,
+                theta,
+                active_mu,
+            );
             n_car += w * pc as f64;
             n_walk += w * pw as f64;
             n_tr[0] += w * pt as f64;
             n_bike += w * pb as f64;
+            let ls_eff = if ls.is_finite() {
+                ls as f64
+            } else {
+                UNREACHABLE_LOGSUM_COST_MIN
+            };
+            logsum_sum_min += w * ls_eff;
+            logsum_sum_usd += w * ls_eff * seg_vot_per_min;
         }
         if w1 > 0.0 {
             let w = w1 as f64;
             let tr = transit_gen_s_by_seg[1]
                 .map(|gs| transit_generalized_cost_vot_min(gs, vot_mult, cfg));
-            let (pc, pw, pt, _) =
-                nested_logit_probs_4mode(car_own_min, walk_min, tr, None, theta, active_mu);
+            let (pc, pw, pt, _, ls) = nested_logit_probs_and_logsum_4mode(
+                car_own_min,
+                walk_min,
+                tr,
+                None,
+                theta,
+                active_mu,
+            );
             n_car += w * pc as f64;
             n_walk += w * pw as f64;
             n_tr[1] += w * pt as f64;
+            let ls_eff = if ls.is_finite() {
+                ls as f64
+            } else {
+                UNREACHABLE_LOGSUM_COST_MIN
+            };
+            logsum_sum_min += w * ls_eff;
+            logsum_sum_usd += w * ls_eff * seg_vot_per_min;
         }
         if w2 > 0.0 {
             let w = w2 as f64;
             let tr = transit_gen_s_by_seg[2]
                 .map(|gs| transit_generalized_cost_vot_min(gs, vot_mult, cfg));
-            let (pc, pw, pt, pb) =
-                nested_logit_probs_4mode(car_no_own, walk_min, tr, bike_min, theta, active_mu);
+            let (pc, pw, pt, pb, ls) = nested_logit_probs_and_logsum_4mode(
+                car_no_own,
+                walk_min,
+                tr,
+                bike_min,
+                theta,
+                active_mu,
+            );
             n_car += w * pc as f64;
             n_walk += w * pw as f64;
             n_tr[2] += w * pt as f64;
             n_bike += w * pb as f64;
+            let ls_eff = if ls.is_finite() {
+                ls as f64
+            } else {
+                UNREACHABLE_LOGSUM_COST_MIN
+            };
+            logsum_sum_min += w * ls_eff;
+            logsum_sum_usd += w * ls_eff * seg_vot_per_min;
         }
         if w3 > 0.0 {
             let w = w3 as f64;
             let tr = transit_gen_s_by_seg[3]
                 .map(|gs| transit_generalized_cost_vot_min(gs, vot_mult, cfg));
-            let (pc, pw, pt, _) =
-                nested_logit_probs_4mode(car_no_own, walk_min, tr, None, theta, active_mu);
+            let (pc, pw, pt, _, ls) = nested_logit_probs_and_logsum_4mode(
+                car_no_own,
+                walk_min,
+                tr,
+                None,
+                theta,
+                active_mu,
+            );
             n_car += w * pc as f64;
             n_walk += w * pw as f64;
             n_tr[3] += w * pt as f64;
+            let ls_eff = if ls.is_finite() {
+                ls as f64
+            } else {
+                UNREACHABLE_LOGSUM_COST_MIN
+            };
+            logsum_sum_min += w * ls_eff;
+            logsum_sum_usd += w * ls_eff * seg_vot_per_min;
         }
     }
-    (n_car, n_walk, n_tr, n_bike)
+    (n_car, n_walk, n_tr, n_bike, logsum_sum_min, logsum_sum_usd)
 }
 
 /// Runs ONE bounded forward active-mode (WALK/BIKE) Dijkstra tree from `start` over `edge_weights`,
@@ -816,7 +890,7 @@ impl FastEvalContext {
                             .sum::<f32>()
                             .max(*ff_s)
                     };
-                    let (n_car, _, _, _) = eval_12seg_probs(
+                    let (n_car, _, _, _, _, _) = eval_12seg_probs(
                         &segs,
                         Some(est_car_s),
                         park_s,
@@ -957,8 +1031,12 @@ impl FastEvalContext {
             surrogate_baseline_edge_vol: vec![vec![0.0f32; num_edges]; NUM_ROUTING_PERIODS],
             baseline_car_vkt_km: 0.0,
             baseline_avg_time_min: 0.0,
+            baseline_avg_logsum_cost_min: None,
+            baseline_daily_cs_cost_usd: None,
             surrogate_baseline_car_vkt_km: 0.0,
             surrogate_baseline_avg_time_min: 0.0,
+            surrogate_baseline_avg_logsum_cost_min: None,
+            surrogate_baseline_daily_cs_cost_usd: None,
             baseline_period_car_vkt_km: [0.0; NUM_ROUTING_PERIODS],
             surrogate_baseline_period_car_vkt_km: [0.0; NUM_ROUTING_PERIODS],
             total_trips,
@@ -971,15 +1049,20 @@ impl FastEvalContext {
             buckets,
         };
         let empty = TransitNetwork::default();
-        let (base, _, base_pvkt, base_evol) = ctx.evaluate_internal(world, &empty, false, false, true);
+        let (base, _, base_pvkt, base_evol, base_cs_usd) =
+            ctx.evaluate_internal(world, &empty, false, false, true);
         ctx.baseline_car_vkt_km = base.car_vkt_km;
         ctx.baseline_avg_time_min = base.avg_travel_time_min;
+        ctx.baseline_avg_logsum_cost_min = Some(base.avg_logsum_cost_min);
+        ctx.baseline_daily_cs_cost_usd = Some(base_cs_usd);
         ctx.baseline_period_car_vkt_km = base_pvkt;
         ctx.baseline_edge_vol = base_evol;
-        let (base_surr, _, surr_pvkt, surr_evol) =
+        let (base_surr, _, surr_pvkt, surr_evol, surr_cs_usd) =
             ctx.evaluate_internal(world, &empty, true, false, true);
         ctx.surrogate_baseline_car_vkt_km = base_surr.car_vkt_km;
         ctx.surrogate_baseline_avg_time_min = base_surr.avg_travel_time_min;
+        ctx.surrogate_baseline_avg_logsum_cost_min = Some(base_surr.avg_logsum_cost_min);
+        ctx.surrogate_baseline_daily_cs_cost_usd = Some(surr_cs_usd);
         ctx.surrogate_baseline_period_car_vkt_km = surr_pvkt;
         ctx.surrogate_baseline_edge_vol = surr_evol;
         Some(ctx)
@@ -1018,7 +1101,7 @@ impl FastEvalContext {
         world: &CityWorld,
         tnet: &TransitNetwork,
     ) -> (FastEvalMetrics, Vec<Vec<f32>>) {
-        let (m, _, _, edge_vol) = self.evaluate_internal(world, tnet, false, false, true);
+        let (m, _, _, edge_vol, _) = self.evaluate_internal(world, tnet, false, false, true);
         (m, edge_vol)
     }
 
@@ -1048,7 +1131,7 @@ impl FastEvalContext {
         world: &CityWorld,
         transit: &TransitNetwork,
     ) -> (FastEvalMetrics, Vec<f32>) {
-        let (m, unmet, _, _) = self.evaluate_internal(world, transit, true, true, false);
+        let (m, unmet, _, _, _) = self.evaluate_internal(world, transit, true, true, false);
         (m, unmet)
     }
 
@@ -1198,6 +1281,7 @@ impl FastEvalContext {
         Vec<f32>,
         [f64; NUM_ROUTING_PERIODS],
         Vec<Vec<f32>>,
+        f64,
     ) {
         let t0 = std::time::Instant::now();
         let g = &world.graph;
@@ -1320,6 +1404,7 @@ impl FastEvalContext {
         // Per-edge, per-period local BPR delay scale computed after Pass 0 from actual corridor car removal!
         let mut edge_local_bpr_scale: Option<Vec<Vec<f32>>> = None;
         let mut exported_edge_vol: Vec<Vec<f32>> = Vec::new();
+        let mut exported_daily_cs_cost_usd = 0.0f64;
 
         for pass in 0..passes {
             let is_last_pass = pass + 1 == passes;
@@ -1350,6 +1435,9 @@ impl FastEvalContext {
                     let mut b_tr = 0.0f64;
                     let mut b_vkt_m = 0.0f64;
                     let mut b_time_sum_s = 0.0f64;
+                    let mut b_logsum_sum_min = 0.0f64;
+                    let mut b_logsum_sum_usd = 0.0f64;
+                    let mut b_trips_all = 0.0f64;
                     let mut b_xfers_sum = 0.0f64;
                     let mut time_samples: Vec<(f32, f64)> = Vec::new();
                     let mut leg_flows: Vec<(u32, u16, u16, usize, f32)> = Vec::new();
@@ -1451,17 +1539,18 @@ impl FastEvalContext {
                                 mask_journeys[seg_to_mask[s]].map(|j| j.total_generalized_s)
                             });
 
-                            let (n_car_p, n_walk_p, n_tr_by_seg, n_bike_p) = eval_12seg_probs(
-                                &e.seg_trips,
-                                car_s,
-                                e.parking_overhead_s,
-                                e.cordon_toll_min,
-                                car_unavail_pen_min,
-                                walk_gen,
-                                tr_gen_s_by_seg,
-                                bike_gen,
-                                &self.sim_config,
-                            );
+                            let (n_car_p, n_walk_p, n_tr_by_seg, n_bike_p, ls_min_p, ls_usd_p) =
+                                eval_12seg_probs(
+                                    &e.seg_trips,
+                                    car_s,
+                                    e.parking_overhead_s,
+                                    e.cordon_toll_min,
+                                    car_unavail_pen_min,
+                                    walk_gen,
+                                    tr_gen_s_by_seg,
+                                    bike_gen,
+                                    &self.sim_config,
+                                );
 
                             let n_tr_p: f64 = n_tr_by_seg.iter().sum();
                             let n_car = n_car_p * daily_scale;
@@ -1473,6 +1562,9 @@ impl FastEvalContext {
                             b_walk += n_walk;
                             b_bike += n_bike;
                             b_tr += n_tr;
+                            b_logsum_sum_min += ls_min_p * daily_scale;
+                            b_logsum_sum_usd += ls_usd_p * daily_scale;
+                            b_trips_all += (e.represented_trips as f64) * daily_scale;
                             b_vkt_m += n_car * (e.car_dist_m as f64);
 
                             if is_last_pass && collect_unmet && n_car > 0.1 {
@@ -1569,6 +1661,9 @@ impl FastEvalContext {
                         b_tr,
                         b_vkt_m,
                         b_time_sum_s,
+                        b_logsum_sum_min,
+                        b_logsum_sum_usd,
+                        b_trips_all,
                         b_xfers_sum,
                         time_samples,
                         leg_flows,
@@ -1585,6 +1680,9 @@ impl FastEvalContext {
             let mut tot_tr = 0.0f64;
             let mut tot_vkt_m = 0.0f64;
             let mut tot_time_s = 0.0f64;
+            let mut tot_logsum_min = 0.0f64;
+            let mut tot_logsum_usd = 0.0f64;
+            let mut tot_trips_eval = 0.0f64;
             let mut tot_xfers = 0.0f64;
             let mut period_car_vkt_m = [0.0f64; NUM_ROUTING_PERIODS];
             let mut all_samples: Vec<(f32, f64)> = Vec::new();
@@ -1634,6 +1732,9 @@ impl FastEvalContext {
                 bt,
                 bvkt,
                 bts,
+                bls,
+                bls_usd,
+                btrips,
                 bxf,
                 samples,
                 legs,
@@ -1648,6 +1749,9 @@ impl FastEvalContext {
                 tot_tr += bt;
                 tot_vkt_m += bvkt;
                 tot_time_s += bts;
+                tot_logsum_min += bls;
+                tot_logsum_usd += bls_usd;
+                tot_trips_eval += btrips;
                 tot_xfers += bxf;
                 period_car_vkt_m[p] += bvkt;
                 if collect_edge_vol {
@@ -1974,6 +2078,27 @@ impl FastEvalContext {
                 let served_transit_riders = transit_riders.saturating_sub(total_denied);
                 let vkt_saved = base_vkt_km - car_vkt_km;
 
+                let avg_logsum_cost_min = (tot_logsum_min / tot_trips_eval.max(1.0)) as f32;
+                let base_logsum = if surrogate_only {
+                    self.surrogate_baseline_avg_logsum_cost_min
+                } else {
+                    self.baseline_avg_logsum_cost_min
+                };
+                let welfare_gain_min = match base_logsum {
+                    Some(base) if base.is_finite() => base - avg_logsum_cost_min,
+                    _ => 0.0,
+                };
+                let base_cs_usd = if surrogate_only {
+                    self.surrogate_baseline_daily_cs_cost_usd
+                } else {
+                    self.baseline_daily_cs_cost_usd
+                };
+                let daily_welfare_gain_usd = match base_cs_usd {
+                    Some(base) if base.is_finite() => base - tot_logsum_usd,
+                    _ => 0.0,
+                };
+                exported_daily_cs_cost_usd = tot_logsum_usd;
+
                 final_metrics = FastEvalMetrics {
                     total_trips: self.total_trips,
                     transit_riders,
@@ -1985,6 +2110,9 @@ impl FastEvalContext {
                     transit_share_pct: ((tot_tr / reachable) * 100.0) as f32,
                     avg_travel_time_min: ((tot_time_s / reachable) / 60.0) as f32,
                     p90_travel_time_min: p90_s / 60.0,
+                    avg_logsum_cost_min,
+                    welfare_gain_min,
+                    daily_welfare_gain_usd,
                     avg_transit_transfers: if tot_tr > 1.0 {
                         (tot_xfers / tot_tr) as f32
                     } else {
@@ -2007,6 +2135,7 @@ impl FastEvalContext {
             unmet_car_by_zone,
             final_period_car_vkt_km,
             exported_edge_vol,
+            exported_daily_cs_cost_usd,
         )
     }
 }

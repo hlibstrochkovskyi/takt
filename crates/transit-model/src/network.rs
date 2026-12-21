@@ -136,6 +136,10 @@ pub struct Depot {
     /// True if this depot already existed prior to new investment ($0 initial construction CAPEX).
     #[serde(default)]
     pub is_existing: bool,
+    /// True if this depot was auto-synthesized by the optimizer (eligible for orphan cleanup
+    /// on subsequent optimization runs if unreferenced by any retained line).
+    #[serde(default)]
+    pub is_optimizer_generated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2022,6 +2026,7 @@ impl TransitNetwork {
             },
             land_cost_mult,
             is_existing,
+            is_optimizer_generated: false,
         });
         id
     }

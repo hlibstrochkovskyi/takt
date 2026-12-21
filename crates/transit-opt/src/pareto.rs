@@ -1,4 +1,5 @@
 use crate::config::{ObjectiveWeights, ParetoAlternative};
+use core_types::CityWorld;
 use econ_model::EconomicsSummary;
 use sim_engine::FastEvalMetrics;
 use transit_model::{TransitNetwork, ValidationReport};
@@ -46,6 +47,9 @@ pub fn compute_weighted_score(
     let base_t = baseline_avg_time_min.max(5.0) as f64;
 
     let time_gain = ((base_t - (metrics.avg_travel_time_min as f64)) / base_t) * 100.0;
+    // Exact Williams/McFadden Nested Logit Consumer Surplus gain (generalized minutes/trip as % of baseline)
+    let welfare_gain = ((metrics.welfare_gain_min as f64) / base_t) * 100.0;
+    let combined_mobility = 0.55 * time_gain + 0.45 * welfare_gain;
     let p90_score =
         ((base_t * 1.8 - (metrics.p90_travel_time_min as f64)) / (base_t * 1.8)) * 100.0;
     let pt_share = metrics.transit_share_pct as f64;
@@ -58,7 +62,7 @@ pub fn compute_weighted_score(
     };
     let co2_gain = (econ.annual_co2_saved_tons / 1000.0).clamp(-30.0, 80.0);
 
-    let mut score = w.travel_time * time_gain
+    let mut score = w.travel_time * combined_mobility
         + w.transit_share * pt_share
         + w.equity_p90 * p90_score
         + w.co2_reduction * co2_gain
@@ -73,9 +77,9 @@ pub fn compute_weighted_score(
     if validation.error_count > 0 {
         score -= 500.0 + (validation.error_count as f64) * 150.0;
     }
-    // Gentle engineering-cleanliness penalty for soft warnings (sharp curves, narrow roads)
+    // Engineering-cleanliness penalty for soft warnings (sharp curves, narrow roads, spacing)
     if validation.warning_count > 0 {
-        score -= (validation.warning_count as f64) * 1.15;
+        score -= (validation.warning_count as f64) * 1.35;
     }
     if !econ.within_budget {
         let over_c = (econ.capex_utilization_pct - 100.0).max(0.0);
@@ -99,16 +103,25 @@ fn dominates(a: &[f64; 5], b: &[f64; 5]) -> bool {
     strictly_better
 }
 
-/// Penalizes severe mode-to-demand mismatches on *proposed* lines (ghost heavy rail, dead bus
-/// routes carrying a handful of riders, and empty hyper-frequency trains burning OPEX & CO2),
+/// Penalizes severe mode-to-demand mismatches on *proposed* lines using scale-invariant physical
+/// boarding intensity (`pax/km/day`) and peak load utilization across ALL 4 modes (preventing
+/// ghost heavy rail in mid-size cities and empty hyper-frequency surface routes burning OPEX/CO2),
 /// while leaving locked/user lines untouched and scaling down gracefully on tiny synthetic cities.
-pub fn ghost_rail_penalty(network: &TransitNetwork, metrics: &FastEvalMetrics) -> f64 {
+pub fn ghost_rail_penalty(
+    world: &CityWorld,
+    network: &TransitNetwork,
+    metrics: &FastEvalMetrics,
+) -> f64 {
     if metrics.total_trips < 20_000.0 {
         return 0.0;
     }
-    let min_metro_riders = (metrics.total_trips * 0.012).clamp(2_500.0, 6_000.0);
-    let min_medium_riders = (metrics.total_trips * 0.0025).clamp(600.0, 1_500.0);
-    let min_bus_riders = (metrics.total_trips * 0.0008).clamp(250.0, 500.0);
+    // Smooth urban-scale ramp from small test grids (40k trips) to real cities (>= 250k trips).
+    let urban_ramp = ((metrics.total_trips - 40_000.0) / 210_000.0).clamp(0.0, 1.0);
+    let min_metro_riders = (metrics.total_trips * 0.035).clamp(2_500.0, 22_000.0);
+    let min_metro_pax_per_km = 2_400.0 * urban_ramp;
+    let min_medium_riders = (metrics.total_trips * 0.0045).clamp(600.0, 3_500.0);
+    let min_medium_pax_per_km = 520.0 * urban_ramp;
+    let min_bus_riders = (metrics.total_trips * 0.0012).clamp(250.0, 900.0);
     let mut pen = 0.0f64;
     for (li, line) in network.lines.iter().enumerate() {
         if line.lock_state != transit_model::LockState::Proposed {
@@ -118,35 +131,57 @@ pub fn ghost_rail_penalty(network: &TransitNetwork, metrics: &FastEvalMetrics) -
         let boardings = lr.map(|r| r.daily_boardings as f64).unwrap_or(0.0);
         let load = lr.map(|r| r.peak_load_factor as f64).unwrap_or(0.0);
         let hw = line.service.peak_headway_s;
+        // Exact routed/profile physical one-way length (matches Stage C & economics!)
+        let raw_len_m = line.one_way_length_m(world, &network.stops) as f64;
+        let len_km = if raw_len_m > 1.0 {
+            (raw_len_m * 0.001).max(1.0)
+        } else {
+            0.0
+        };
         match line.mode {
             transit_model::TransitMode::Metro => {
-                if boardings < min_metro_riders {
-                    let short = (min_metro_riders - boardings) / min_metro_riders;
-                    pen += 22.0 * short * short + 10.0 * short;
+                let target_riders = if len_km > 0.0 {
+                    min_metro_riders.max(min_metro_pax_per_km * len_km)
+                } else {
+                    min_metro_riders
+                };
+                if boardings < target_riders {
+                    let short = (target_riders - boardings) / target_riders;
+                    pen += 34.0 * short * short + 16.0 * short;
                 }
-                // Empty hyper-frequency guard: running 950-seat metro trains every 2-4 min at <8%
+                // Empty hyper-frequency guard: running 950-seat metro trains every 2-5.5 min at <16%
                 // peak load wastes fleet CAPEX, OPEX, and traction CO2 for trivial wait-time gain.
-                if hw < 300 && load < 0.08 - 1e-5 {
-                    let over_freq = (300 - hw) as f64 / 180.0;
-                    let empty_frac = (0.08 - load).max(0.0) / 0.08;
-                    pen += 12.0 * over_freq * empty_frac;
+                if hw < 360 && load < 0.16 - 1e-5 {
+                    let over_freq = (360 - hw) as f64 / 240.0;
+                    let empty_frac = (0.16 - load).max(0.0) / 0.16;
+                    pen += 16.0 * over_freq * empty_frac;
                 }
             }
             transit_model::TransitMode::Tram | transit_model::TransitMode::Brt => {
-                if boardings < min_medium_riders {
-                    let short = (min_medium_riders - boardings) / min_medium_riders;
-                    pen += 4.5 * short * short + 1.5 * short;
+                let target_riders = if len_km > 0.0 {
+                    min_medium_riders.max(min_medium_pax_per_km * len_km)
+                } else {
+                    min_medium_riders
+                };
+                if boardings < target_riders {
+                    let short = (target_riders - boardings) / target_riders;
+                    pen += 6.5 * short * short + 2.5 * short;
                 }
-                if hw < 210 && load < 0.08 - 1e-5 {
-                    let over_freq = (210 - hw) as f64 / 150.0;
-                    let empty_frac = (0.08 - load).max(0.0) / 0.08;
-                    pen += 5.0 * over_freq * empty_frac;
+                if hw < 300 && load < 0.18 - 1e-5 {
+                    let over_freq = (300 - hw) as f64 / 180.0;
+                    let empty_frac = (0.18 - load).max(0.0) / 0.18;
+                    pen += 7.0 * over_freq * empty_frac;
                 }
             }
             transit_model::TransitMode::Bus => {
                 if metrics.total_trips >= 40_000.0 && boardings < min_bus_riders {
                     let short = (min_bus_riders - boardings) / min_bus_riders;
-                    pen += 6.0 * short * short + 2.5 * short;
+                    pen += 6.5 * short * short + 2.5 * short;
+                }
+                if metrics.total_trips >= 40_000.0 && hw < 300 && load < 0.18 - 1e-5 {
+                    let over_freq = (300 - hw) as f64 / 180.0;
+                    let empty_frac = (0.18 - load).max(0.0) / 0.18;
+                    pen += 4.5 * over_freq * empty_frac;
                 }
             }
         }
@@ -221,8 +256,10 @@ pub fn select_pareto_alternatives(
         }
     }
 
-    // 2. Deduplicate near-identical points AND prune epsilon-dominated bloat (e.g. +$1B for +0.0% PT / 0.1m)!
-    // Sort by increasing NPV cost first so cheaper points protect against wasteful ultra-costly lookalikes.
+    // 2. Deduplicate near-identical points AND prune epsilon-dominated / low-MBCR bloat!
+    // Sort by increasing NPV cost first so we build a clean, monotonic incremental-BCR ladder.
+    // Always protect the user's highest weighted-score candidate from economic thinning so explicit
+    // user objective weights (e.g. npv_cost = 0) are always honored.
     non_dominated.sort_by(|&a, &b| {
         pool[a]
             .economics
@@ -230,10 +267,15 @@ pub fn select_pareto_alternatives(
             .total_cmp(&pool[b].economics.npv_net_cost_m)
             .then_with(|| pool[b].score.total_cmp(&pool[a].score))
     });
+    let best_score_idx = non_dominated
+        .iter()
+        .copied()
+        .max_by(|&a, &b| pool[a].score.total_cmp(&pool[b].score));
     let mut front_indices: Vec<usize> = Vec::new();
     for idx in non_dominated {
         let obj = pool[idx].pareto_objectives();
-        let redundant = front_indices.iter().any(|&kept| {
+        let is_best_score = Some(idx) == best_score_idx;
+        let mut redundant = front_indices.iter().any(|&kept| {
             let o = pool[kept].pareto_objectives();
             let cap_a = pool[kept].economics.capex_total_m;
             let cap_b = pool[idx].economics.capex_total_m;
@@ -251,24 +293,76 @@ pub fn select_pareto_alternatives(
                     && (o[2] - obj[2]).abs() < 0.55))
                 && p90_close
                 && co2_close;
-            if near_dup {
+            if near_dup && !is_best_score {
                 return true;
             }
-            // Epsilon-dominance: if `idx` costs >15% (and >$15M) more than `kept`, it MUST deliver
-            // a material improvement in transit share, travel time, P90 equity, or CO2 savings.
+            // Gate 1 (Epsilon-dominance): if `idx` costs >15% (and >$15M) more than `kept`, it must
+            // deliver a material gain on at least one of PT share, clock time, P90, CO2, or welfare.
             let much_costlier = obj[0] > o[0] + (o[0].abs() * 0.15).max(15.0);
-            if much_costlier {
+            if much_costlier && !is_best_score {
                 let pt_gain = (-obj[2]) - (-o[2]);
                 let time_gain = o[1] - obj[1];
                 let p90_gain = o[3] - obj[3];
                 let co2_gain_t = (-obj[4]) - (-o[4]);
-                return pt_gain < 0.4
+                let welfare_gain = (pool[idx].fast_metrics.welfare_gain_min
+                    - pool[kept].fast_metrics.welfare_gain_min) as f64;
+                if pt_gain < 0.4
                     && time_gain < 0.20
                     && p90_gain < 0.40
-                    && co2_gain_t < 500.0;
+                    && co2_gain_t < 500.0
+                    && welfare_gain < 0.25
+                {
+                    return true;
+                }
             }
             false
         });
+        // Gate 2 (Standard Incremental Benefit-Cost Ratio ladder): compare ONLY against the
+        // immediately preceding kept investment tier (`front_indices.last()`), never against an
+        // arbitrary earlier tiny anchor! Uses exact heterogeneous-VOT signed monetary Consumer
+        // Surplus (`daily_welfare_gain_usd`) and the candidate's own horizon/discount rate.
+        if !redundant && !is_best_score {
+            if let Some(&prev) = front_indices.last() {
+                let o = pool[prev].pareto_objectives();
+                let delta_npv_m = obj[0] - o[0];
+                if pool[idx].fast_metrics.total_trips >= 100_000.0
+                    && delta_npv_m > 50.0
+                    && obj[0] > o[0] + o[0].abs() * 0.20
+                {
+                    let delta_riders = (pool[idx].fast_metrics.served_transit_riders as f64
+                        - pool[prev].fast_metrics.served_transit_riders as f64)
+                        .max(0.0);
+                    let marginal_npv_per_rider =
+                        (delta_npv_m * 1_000_000.0) / delta_riders.max(1.0);
+                    let e = &pool[idx].economics;
+                    let years = if e.horizon_years > 0 {
+                        e.horizon_years
+                    } else {
+                        25
+                    };
+                    let rate = if e.horizon_years > 0 {
+                        e.discount_rate
+                    } else {
+                        0.04
+                    };
+                    let pv_factor = econ_model::pv_annuity_factor(years, rate);
+                    let delta_daily_cs_usd = pool[idx].fast_metrics.daily_welfare_gain_usd
+                        - pool[prev].fast_metrics.daily_welfare_gain_usd;
+                    let co2_gain_t = (-obj[4]) - (-o[4]);
+                    let cs_pv_m = (delta_daily_cs_usd
+                        * econ_model::ANNUAL_EQUIVALENT_DAYS
+                        * pv_factor)
+                        / 1_000_000.0;
+                    let co2_pv_m = (co2_gain_t * 100.0 * pv_factor) / 1_000_000.0;
+                    let mbcr = (cs_pv_m + co2_pv_m) / delta_npv_m;
+                    if (marginal_npv_per_rider > 85_000.0 && mbcr < 0.28)
+                        || (delta_npv_m > 500.0 && mbcr < 0.15)
+                    {
+                        redundant = true;
+                    }
+                }
+            }
+        }
         if !redundant {
             front_indices.push(idx);
         }

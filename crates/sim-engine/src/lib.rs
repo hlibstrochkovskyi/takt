@@ -1333,4 +1333,170 @@ mod tests {
             j3.total_clock_s
         );
     }
+
+    #[test]
+    fn nested_logit_logsum_welfare_strictly_improves_when_transit_is_added() {
+        // 1) Analytic Williams/McFadden Logsum property with full 4-mode nest (including walk + bike
+        //    so active_mu genuinely affects the active nest!)
+        let (_, _, _, _, ls_no_pt) = common::nested_logit_probs_and_logsum_4mode(
+            Some(22.0),
+            Some(28.0),
+            None,
+            Some(19.0),
+            0.18,
+            0.70,
+        );
+        let (_, _, p_pt, _, ls_with_pt) = common::nested_logit_probs_and_logsum_4mode(
+            Some(22.0),
+            Some(28.0),
+            Some(16.0),
+            Some(19.0),
+            0.18,
+            0.70,
+        );
+        assert!(p_pt > 0.35, "attractive transit must win significant share, got {p_pt}");
+        assert!(
+            ls_with_pt < ls_no_pt - 1.0,
+            "adding attractive transit must strictly lower logsum cost: no_pt={ls_no_pt:.3}, with_pt={ls_with_pt:.3}"
+        );
+
+        // 2) FastEval integration: empty network reports ~0 welfare gain on both full & surrogate,
+        //    adding trunk Metro yields >0 welfare_gain_min AND >0 daily_welfare_gain_usd,
+        //    and scaling SimConfig::value_of_time_usd_per_hr scales monetary CS proportionally!
+        let city = build_grid_city(8, 450.0);
+        let demand = generate_demand(
+            &city,
+            &DemandConfig {
+                population: 8_000,
+                agent_scale: 4,
+                seed: 101,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ctx = FastEvalContext::build(&city, &demand, SimConfig::default(), None);
+        let empty = TransitNetwork::default();
+        let m_base = ctx.evaluate(&city, &empty);
+        let m_base_surr = ctx.evaluate_surrogate(&city, &empty);
+        assert!(m_base.welfare_gain_min.abs() < 1e-3);
+        assert!(m_base.daily_welfare_gain_usd.abs() < 1e-2);
+        assert!(m_base_surr.welfare_gain_min.abs() < 1e-3);
+
+        let mut net = TransitNetwork::default();
+        net.add_line_from_waypoints(
+            &city,
+            "M1".into(),
+            TransitMode::Metro,
+            &[
+                MetersXY::new(-1400.0, 0.0),
+                MetersXY::new(0.0, 0.0),
+                MetersXY::new(1400.0, 0.0),
+            ],
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        );
+        let m_pt = ctx.evaluate(&city, &net);
+        assert!(
+            m_pt.welfare_gain_min > 0.05,
+            "adding trunk Metro must yield strictly positive Logsum welfare gain, got {:.4} min",
+            m_pt.welfare_gain_min
+        );
+        assert!(
+            m_pt.daily_welfare_gain_usd > 1_000.0,
+            "adding trunk Metro must yield strictly positive monetary CS, got ${:.1}/day",
+            m_pt.daily_welfare_gain_usd
+        );
+
+        // 3) Negative baseline logsum regression (H2): small theta makes composite cost negative,
+        //    yet welfare_gain_min and daily_welfare_gain_usd must remain strictly positive on BOTH
+        //    full and surrogate evaluations!
+        let mut low_theta_cfg = SimConfig::default();
+        low_theta_cfg.mnl_theta_per_min = 0.025;
+        let ctx_neg = FastEvalContext::build(&city, &demand, low_theta_cfg, None);
+        assert!(
+            ctx_neg.baseline_avg_logsum_cost_min.unwrap() < 0.0,
+            "test fixture must exercise a negative baseline logsum"
+        );
+        let m_neg = ctx_neg.evaluate(&city, &net);
+        let m_neg_surr = ctx_neg.evaluate_surrogate(&city, &net);
+        assert!(
+            m_neg.welfare_gain_min > 0.5 && m_neg.daily_welfare_gain_usd > 0.0,
+            "negative baseline logsum must still produce positive full welfare gain: min={}, usd={}",
+            m_neg.welfare_gain_min,
+            m_neg.daily_welfare_gain_usd
+        );
+        assert!(
+            m_neg_surr.welfare_gain_min > 0.5 && m_neg_surr.daily_welfare_gain_usd > 0.0,
+            "negative baseline logsum must still produce positive surrogate welfare gain: min={}, usd={}",
+            m_neg_surr.welfare_gain_min,
+            m_neg_surr.daily_welfare_gain_usd
+        );
+
+        // 4) Disconnected OD -> newly connected by Metro regression (H1/M4): connecting previously
+        //    unreachable trips must yield strictly POSITIVE welfare gain, never negative!
+        let mut island_city = build_grid_city(6, 500.0);
+        // Sever all edges crossing between left half (x < 0) and right half (x >= 0)
+        for e in 0..island_city.graph.num_edges() {
+            let sx = island_city.graph.node_xy[island_city.graph.edge_sources[e].as_usize()].x;
+            let tx = island_city.graph.node_xy[island_city.graph.edge_targets[e].as_usize()].x;
+            if (sx < 0.0) != (tx < 0.0) {
+                island_city.graph.edge_access[e] = core_types::AccessMask::empty();
+            }
+        }
+        let mut isl_demand = generate_demand(
+            &island_city,
+            &DemandConfig {
+                population: 2_000,
+                agent_scale: 4,
+                seed: 7,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Force trips across the severed river between left-most and right-most nodes
+        let left_node = (0..island_city.graph.num_nodes())
+            .min_by(|&a, &b| island_city.graph.node_xy[a].x.total_cmp(&island_city.graph.node_xy[b].x))
+            .unwrap();
+        let right_node = (0..island_city.graph.num_nodes())
+            .max_by(|&a, &b| island_city.graph.node_xy[a].x.total_cmp(&island_city.graph.node_xy[b].x))
+            .unwrap();
+        let n_tr = isl_demand.trips.len();
+        for i in 0..n_tr {
+            if i % 2 == 0 {
+                isl_demand.trips.origin_node[i] = NodeId::new(left_node as u32);
+                isl_demand.trips.dest_node[i] = NodeId::new(right_node as u32);
+                isl_demand.trips.origin_zone[i] = 0;
+                isl_demand.trips.dest_zone[i] = 1;
+            } else {
+                isl_demand.trips.origin_node[i] = NodeId::new(left_node as u32);
+                isl_demand.trips.dest_node[i] = NodeId::new(left_node as u32);
+                isl_demand.trips.origin_zone[i] = 0;
+                isl_demand.trips.dest_zone[i] = 0;
+            }
+        }
+        let isl_ctx = FastEvalContext::build(&island_city, &isl_demand, SimConfig::default(), None);
+        let mut bridge_metro = TransitNetwork::default();
+        bridge_metro.add_line_from_waypoints(
+            &island_city,
+            "M1 Bridge".into(),
+            TransitMode::Metro,
+            &[
+                island_city.graph.node_xy[left_node],
+                island_city.graph.node_xy[right_node],
+            ],
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        );
+        let m_bridge = isl_ctx.evaluate(&island_city, &bridge_metro);
+        assert!(
+            m_bridge.welfare_gain_min > 10.0 && m_bridge.daily_welfare_gain_usd > 0.0,
+            "connecting unreachable island trips via Metro must increase welfare, got min={}, usd={}",
+            m_bridge.welfare_gain_min,
+            m_bridge.daily_welfare_gain_usd
+        );
+    }
 }

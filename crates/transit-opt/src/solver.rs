@@ -54,15 +54,28 @@ fn rng_index(rng: &mut SplitMix64, len: usize) -> usize {
 /// Retains ALL locked lines (`ExistingLocked`, `ManualLocked`) AND ALL `ExistingEditable` lines,
 /// preserving exact `StopId`s, authored `transfers`, and baseline `depots` without renumbering!
 pub(crate) fn extract_retained_base(base: &TransitNetwork) -> TransitNetwork {
+    let retained_lines: Vec<_> = base
+        .lines
+        .iter()
+        .filter(|l| l.lock_state.is_locked() || l.lock_state == LockState::ExistingEditable)
+        .cloned()
+        .collect();
+    // Preserve all existing/authored depots AND any depot referenced by a retained line,
+    // while pruning unreferenced optimizer-generated depots from prior optimization runs.
+    let retained_depots: Vec<_> = base
+        .depots
+        .iter()
+        .filter(|d| {
+            d.is_existing
+                || !d.is_optimizer_generated
+                || retained_lines.iter().any(|l| l.depot_id == Some(d.id))
+        })
+        .cloned()
+        .collect();
     let mut out = TransitNetwork {
         stops: base.stops.clone(),
-        lines: base
-            .lines
-            .iter()
-            .filter(|l| l.lock_state.is_locked() || l.lock_state == LockState::ExistingEditable)
-            .cloned()
-            .collect(),
-        depots: base.depots.clone(),
+        lines: retained_lines,
+        depots: retained_depots,
         transfers: base.transfers.clone(),
         bike_access_enabled: base.bike_access_enabled,
         park_and_ride_enabled: base.park_and_ride_enabled,
@@ -154,6 +167,9 @@ fn finalize_depots_and_transfers(
             .unwrap_or_else(|| MetersXY::new(0.0, 0.0));
         let site = pick_depot_site_near(depot_sites, anchor_xy, m_idx);
         let did = net.add_depot_raw(world, format!("{mode:?} Opt Depot"), mode, site, cap, false);
+        if let Some(d) = net.depots.last_mut() {
+            d.is_optimizer_generated = true;
+        }
         for &(li, _) in items {
             net.lines[li].depot_id = Some(did);
         }
@@ -392,7 +408,7 @@ fn eval_network_mode(
     );
     let is_feasible = validation.error_count == 0;
     let within_budget = economics.within_budget;
-    let ghost_pen = crate::pareto::ghost_rail_penalty(&net, &fast_metrics);
+    let ghost_pen = crate::pareto::ghost_rail_penalty(world, &net, &fast_metrics);
     let score = compute_weighted_score(
         &fast_metrics,
         &economics,
@@ -493,22 +509,28 @@ pub(crate) fn apply_mohring_headways(
         } else if lr.daily_boardings < 350 && lr.peak_load_factor < 0.35 {
             900
         } else {
-            // Exact Mohring (1972) / Jara-Diaz & Gschwender (2003) Square-Root Law:
-            //   h* = sqrt(2 * c_veh * T_cycle / (w_wait * Q_peak_pax_hr))
-            // using full hourly vehicle operating + amortized rolling-stock cost per mode
-            // and 1.5x $30/hr commuter wait VOT (`w_wait = $45/hr`, peak-hour share = 8.5%).
+            // Exact Mohring (1972) / Jara-Diaz & Gschwender (2003) Square-Root Law using FULL
+            // economic vehicle-hour cost (hourly OPEX + 25y amortized rolling stock & depot share)
+            // and smooth low-load relaxation so lightly loaded lines (<22% peak load) avoid running
+            // empty 4-minute headways while busy trunks stay frequent!
             let c_veh_usd_hr: f32 = match sp.mode {
-                TransitMode::Bus => 130.0,
-                TransitMode::Brt => 175.0,
-                TransitMode::Tram => 260.0,
-                TransitMode::Metro => 680.0,
+                TransitMode::Bus => 175.0,
+                TransitMode::Brt => 245.0,
+                TransitMode::Tram => 390.0,
+                TransitMode::Metro => 1_150.0,
             };
             let t_cycle_hr = (rt_min / 60.0).clamp(0.15, 3.0);
             let q_peak_pax_hr = ((lr.daily_boardings as f32) * 0.085).max(12.0);
             let budget_mult = if over_budget { 1.25 } else { 1.0 };
+            let low_load_mult = if lr.peak_load_factor < 0.25 {
+                (0.25 / lr.peak_load_factor.max(0.05)).sqrt().clamp(1.0, 1.55)
+            } else {
+                1.0
+            };
             let h_star_s = 3600.0
                 * ((2.0 * c_veh_usd_hr * t_cycle_hr) / (45.0 * q_peak_pax_hr)).sqrt()
-                * budget_mult;
+                * budget_mult
+                * low_load_mult;
             (h_star_s.clamp(min_hw as f32, 900.0)).round() as u32
         };
 
@@ -1211,6 +1233,8 @@ pub fn optimize_transit_network_with_policy(
             0.0
         };
         let time_gain = ((base - ev.fast_metrics.avg_travel_time_min as f64) / base) * 100.0;
+        let welfare_gain = ((ev.fast_metrics.welfare_gain_min as f64) / base) * 100.0;
+        let mob_gain = 0.55 * time_gain + 0.45 * welfare_gain;
         let p90_gain =
             ((base * 1.8 - ev.fast_metrics.p90_travel_time_min as f64) / (base * 1.8)) * 100.0;
         let pt = ev.fast_metrics.transit_share_pct as f64;
@@ -1227,35 +1251,38 @@ pub fn optimize_transit_network_with_policy(
         match track {
             0 => ev.score - co2_deficit_pen * 0.5,
             1 => {
-                // High-ridership & time-savings track (gentle cost discipline, strict anti-duplication,
-                // anti-ghost-line, and CO2 discipline so high-budget networks stay clean & sustainable!)
-                let gentle_cost = (ev.economics.npv_net_cost_m.max(0.0) / 250.0).ln_1p() * 1.8;
+                // High-ridership & welfare track (disciplined cost, anti-duplication,
+                // physical mode-utilization, CO2, and geometry cleanliness!)
+                let gentle_cost = (ev.economics.npv_net_cost_m.max(0.0) / 220.0).ln_1p() * 2.2
+                    + ev.economics.npv_net_cost_m.max(0.0) * 0.0025;
                 let ov_pen = compute_genome_overlap_penalty(genome, rc);
-                let ghost_pen = crate::pareto::ghost_rail_penalty(&ev.network, &ev.fast_metrics);
-                pt * 2.4 + time_gain * 1.0 + p90_gain * 0.55
-                    - gentle_cost * 0.75
+                let ghost_pen =
+                    crate::pareto::ghost_rail_penalty(world, &ev.network, &ev.fast_metrics);
+                pt * 2.4 + mob_gain * 1.15 + p90_gain * 0.55
+                    - gentle_cost
                     - crowd_pen
                     - ov_pen
                     - ghost_pen
                     - co2_deficit_pen
-                    - (ev.validation.warning_count as f64) * 0.12
+                    - (ev.validation.warning_count as f64) * 0.55
                     - feas_pen
             }
             2 => {
-                // Mid-tier rapid transit track: rewards high PT share & travel-time gains across
+                // Mid-tier rapid transit track: rewards high PT share & welfare/time gains across
                 // multi-line Tram/BRT + Bus webs while steering clear of multi-billion mega-rail.
                 let cap = ev.economics.capex_total_m.max(0.0);
                 let mid_cost =
                     (cap / 180.0).ln_1p() * 4.5 + (cap - 1100.0).max(0.0) * 0.012;
                 let ov_pen = compute_genome_overlap_penalty(genome, rc);
-                let ghost_pen = crate::pareto::ghost_rail_penalty(&ev.network, &ev.fast_metrics);
-                pt * 2.1 + time_gain * 0.95 + p90_gain * 0.55
+                let ghost_pen =
+                    crate::pareto::ghost_rail_penalty(world, &ev.network, &ev.fast_metrics);
+                pt * 2.1 + mob_gain * 1.05 + p90_gain * 0.55
                     - mid_cost
                     - crowd_pen
                     - ov_pen
                     - ghost_pen
                     - co2_deficit_pen
-                    - (ev.validation.warning_count as f64) * 0.8
+                    - (ev.validation.warning_count as f64) * 0.85
                     - feas_pen
             }
             _ => {
@@ -1652,8 +1679,11 @@ pub fn optimize_transit_network_with_policy(
                 eff_weights[1] *= 2.8;
                 eff_weights[3] *= 3.0;
                 eff_weights[4] *= 2.0;
-            } else if crate::pareto::ghost_rail_penalty(&cur_eval.network, &cur_eval.fast_metrics)
-                > 1.0
+            } else if crate::pareto::ghost_rail_penalty(
+                world,
+                &cur_eval.network,
+                &cur_eval.fast_metrics,
+            ) > 1.0
             {
                 // Actively downgrade or prune under-utilized ghost heavy rail on ALL tracks!
                 eff_weights[3] *= 2.6;
@@ -2162,18 +2192,24 @@ pub fn optimize_transit_network_with_policy(
                         !raw_ev.within_budget,
                     );
                     if raw_ev.fast_metrics.total_trips >= 40_000.0 && pol_genome.len() > 1 {
-                        let min_bus = (raw_ev.fast_metrics.total_trips * 0.0007).clamp(220.0, 420.0) as u32;
+                        let urban_ramp =
+                            ((raw_ev.fast_metrics.total_trips - 40_000.0) / 210_000.0).clamp(0.0, 1.0);
+                        let min_bus =
+                            (raw_ev.fast_metrics.total_trips * 0.0010).clamp(220.0, 750.0) as u32;
                         let min_metro =
-                            (raw_ev.fast_metrics.total_trips * 0.012 * 0.65).clamp(1_600.0, 3_900.0) as u32;
+                            (raw_ev.fast_metrics.total_trips * 0.028).clamp(2_000.0, 18_000.0) as u32;
+                        let min_metro_per_km = 2_000.0 * urban_ramp;
                         let mut kept = Vec::with_capacity(pol_genome.len());
                         for (i, sp) in pol_genome.iter().enumerate() {
-                            let lr_opt = spec_lines
-                                .get(i)
-                                .copied()
-                                .flatten()
+                            let li_opt = spec_lines.get(i).copied().flatten();
+                            let lr_opt = li_opt
                                 .and_then(|li| raw_ev.fast_metrics.line_ridership.get(li));
                             let boardings = lr_opt.map(|r| r.daily_boardings).unwrap_or(0);
                             let peak_load = lr_opt.map(|r| r.peak_load_factor).unwrap_or(0.0);
+                            let line_len_km = li_opt
+                                .and_then(|li| raw_ev.network.lines.get(li))
+                                .map(|l| (l.one_way_length_m(world, &raw_ev.network.stops) * 0.001).max(1.0) as f64)
+                                .unwrap_or(0.0);
                             if sp.mode == TransitMode::Bus && boardings < min_bus {
                                 changed = true;
                                 continue;
@@ -2209,26 +2245,54 @@ pub fn optimize_transit_network_with_policy(
                                     continue;
                                 }
                             }
-                            // Downgrade ghost heavy-rail lines (< 65% of min Metro threshold) to Tram/BRT
-                            // when the corridor supports a clean surface alternative, or prune if redundant.
-                            if sp.mode == TransitMode::Metro && boardings < min_metro {
-                                let alt_mode = [TransitMode::Tram, TransitMode::Brt]
+                            // Downgrade underutilized heavy-rail lines (below physical ridership /
+                            // pax-per-km threshold) to Tram/BRT ONLY when a replacement surface mode
+                            // can physically carry the line's peak load within its headway limit!
+                            let metro_floor = (min_metro as f64)
+                                .max(min_metro_per_km * line_len_km) as u32;
+                            if sp.mode == TransitMode::Metro && boardings < metro_floor {
+                                let metro_cap = TransitMode::Metro.spec().vehicle_capacity as f32;
+                                let cur_hw = sp
+                                    .peak_headway_s
+                                    .max(TransitMode::Metro.spec().min_headway_s)
+                                    as f32;
+                                let viable_alt = [TransitMode::Tram, TransitMode::Brt]
                                     .into_iter()
-                                    .find(|&m| {
+                                    .filter(|&m| {
                                         config.allowed_modes.contains(&m)
                                             && route_cache.supports(sp.corridor_idx, m)
+                                    })
+                                    .find_map(|m| {
+                                        let spec = m.spec();
+                                        let repl_cap = (spec.vehicle_capacity as f32).max(1.0);
+                                        let load_at_cur_hw = peak_load * (metro_cap / repl_cap);
+                                        let min_hw = spec.min_headway_s;
+                                        let target_hw = if load_at_cur_hw > 0.85 {
+                                            (((cur_hw * (0.85 / load_at_cur_hw)).floor() as u32)
+                                                / 30
+                                                * 30)
+                                                .max(min_hw)
+                                        } else {
+                                            (cur_hw as u32).max(min_hw)
+                                        };
+                                        let load_at_target =
+                                            load_at_cur_hw * (target_hw as f32 / cur_hw.max(1.0));
+                                        if load_at_target <= 1.15 {
+                                            Some((m, target_hw))
+                                        } else {
+                                            None
+                                        }
                                     });
-                                if let Some(m) = alt_mode {
+                                if let Some((m, target_hw)) = viable_alt {
                                     let mut downgraded = sp.clone();
                                     downgraded.mode = m;
                                     downgraded.dedicated_lane = true;
                                     downgraded.tsp_enabled = true;
-                                    downgraded.peak_headway_s =
-                                        downgraded.peak_headway_s.max(m.spec().min_headway_s);
+                                    downgraded.peak_headway_s = target_hw;
                                     kept.push(downgraded);
+                                    changed = true;
+                                    continue;
                                 }
-                                changed = true;
-                                continue;
                             }
                             kept.push(sp.clone());
                         }

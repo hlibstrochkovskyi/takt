@@ -322,19 +322,18 @@ fn active_nest_inclusive(
     }
 }
 
-/// 4-mode Two-Level Nested Logit probabilities `(p_car, p_walk, p_transit, p_bike)` with
-/// Active nest `{Walk, Bike}` parameterized by `active_mu in (0.25..=1.0]`.
-/// Eliminates IIA ("red bus / blue bus") between correlated active modes; collapses identically
-/// to flat MNL when `active_mu == 1.0`.
+/// 4-mode Two-Level Nested Logit probabilities `(p_car, p_walk, p_transit, p_bike)` PLUS the
+/// exact Williams (1977) / McFadden (1978) expected composite generalized cost (`logsum_cost_min`,
+/// lower is better; `base_logsum - cand_logsum` = exact Consumer Surplus welfare gain in minutes/trip!).
 #[inline]
-pub fn nested_logit_probs_4mode(
+pub fn nested_logit_probs_and_logsum_4mode(
     car_cost_min: Option<f32>,
     walk_cost_min: Option<f32>,
     transit_cost_min: Option<f32>,
     bike_cost_min: Option<f32>,
     theta: f32,
     active_mu: f32,
-) -> (f32, f32, f32, f32) {
+) -> (f32, f32, f32, f32, f32) {
     let theta = theta.max(1e-4);
     let c_car = car_cost_min.filter(|v| v.is_finite());
     let c_walk = walk_cost_min.filter(|v| v.is_finite());
@@ -350,7 +349,7 @@ pub fn nested_logit_probs_4mode(
         }
     }
     if !min_c.is_finite() {
-        return (0.0, 0.0, 0.0, 0.0);
+        return (0.0, 0.0, 0.0, 0.0, f32::NAN);
     }
 
     let w_car = c_car
@@ -364,11 +363,42 @@ pub fn nested_logit_probs_4mode(
         .unwrap_or(0.0);
     let sum = w_car + w_act + w_tr;
     if sum <= 1e-12 {
-        (0.0, 0.0, 0.0, 0.0)
+        (0.0, 0.0, 0.0, 0.0, f32::NAN)
     } else {
         let p_act = w_act / sum;
-        (w_car / sum, p_act * pw_act, w_tr / sum, p_act * pb_act)
+        let logsum_cost_min = min_c - (sum.ln() / theta);
+        (
+            w_car / sum,
+            p_act * pw_act,
+            w_tr / sum,
+            p_act * pb_act,
+            logsum_cost_min,
+        )
     }
+}
+
+/// 4-mode Two-Level Nested Logit probabilities `(p_car, p_walk, p_transit, p_bike)` with
+/// Active nest `{Walk, Bike}` parameterized by `active_mu in (0.25..=1.0]`.
+/// Eliminates IIA ("red bus / blue bus") between correlated active modes; collapses identically
+/// to flat MNL when `active_mu == 1.0`.
+#[inline]
+pub fn nested_logit_probs_4mode(
+    car_cost_min: Option<f32>,
+    walk_cost_min: Option<f32>,
+    transit_cost_min: Option<f32>,
+    bike_cost_min: Option<f32>,
+    theta: f32,
+    active_mu: f32,
+) -> (f32, f32, f32, f32) {
+    let (pc, pw, pt, pb, _) = nested_logit_probs_and_logsum_4mode(
+        car_cost_min,
+        walk_cost_min,
+        transit_cost_min,
+        bike_cost_min,
+        theta,
+        active_mu,
+    );
+    (pc, pw, pt, pb)
 }
 
 /// 4-mode Two-Level Nested Logit discrete choice (`Car`, `Walk`, `Bike`, `Transit`) with

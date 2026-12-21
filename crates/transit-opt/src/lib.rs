@@ -785,7 +785,7 @@ mod tests {
 
     #[test]
     fn metro_spatial_overlap_allows_cross_and_penalizes_parallel_and_ghost_rail() {
-        use core_types::{LineId, MetersXY};
+        use core_types::MetersXY;
         let mk_tpl = |pts: Vec<MetersXY>| transit_model::PrecomputedLineTemplate {
             mode: TransitMode::Metro,
             stop_xy: pts,
@@ -876,31 +876,27 @@ mod tests {
         assert_eq!(ab, ba, "Metro overlap must be symmetric: {ab} vs {ba}");
         assert_eq!(ab, 0.0, "single shared interchange must score 0.0, got {ab}");
 
+        let city = build_grid_city(8, 500.0);
         let mut net = TransitNetwork::default();
-        net.lines.push(transit_model::TransitLine {
-            id: LineId::new(1),
-            name: "M1".into(),
-            color: [168, 85, 247],
-            mode: TransitMode::Metro,
-            lock_state: LockState::Proposed,
-            dedicated_lane: false,
-            tsp_enabled: false,
-            is_loop: false,
-            forward_stops: Vec::new(),
-            reverse_stops: Vec::new(),
-            forward_edges: Vec::new(),
-            reverse_edges: Vec::new(),
-            metro_profile: None,
-            service: transit_model::ServiceProfile::default_for(TransitMode::Metro),
-            depot_id: None,
-            has_turnback_sidings: true,
-            planning_cycle_s: None,
-            timetable: Vec::new(),
-        });
+        net.add_line_from_waypoints(
+            &city,
+            "M1".into(),
+            TransitMode::Metro,
+            &[
+                MetersXY::new(-1500.0, 0.0),
+                MetersXY::new(0.0, 0.0),
+                MetersXY::new(1500.0, 0.0),
+            ],
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        );
+        net.lines[0].service.peak_headway_s = 240;
         let ghost_metrics = sim_engine::FastEvalMetrics {
             total_trips: 1_000_000.0,
             line_ridership: vec![sim_engine::LineRidershipSummary {
-                line_id: LineId::new(1),
+                line_id: net.lines[0].id,
                 name: "M1".into(),
                 mode: "Metro".into(),
                 daily_boardings: 250,
@@ -909,7 +905,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let ghost_pen = crate::pareto::ghost_rail_penalty(&net, &ghost_metrics);
+        let ghost_pen = crate::pareto::ghost_rail_penalty(&city, &net, &ghost_metrics);
         assert!(
             ghost_pen > 20.0,
             "ghost Metro with 250 riders must be strongly penalized, got {ghost_pen}"
@@ -918,7 +914,25 @@ mod tests {
         let healthy_metrics = sim_engine::FastEvalMetrics {
             total_trips: 1_000_000.0,
             line_ridership: vec![sim_engine::LineRidershipSummary {
-                line_id: LineId::new(1),
+                line_id: net.lines[0].id,
+                name: "M1".into(),
+                mode: "Metro".into(),
+                daily_boardings: 25_000,
+                peak_load_factor: 0.28,
+                denied_boardings: 0,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::pareto::ghost_rail_penalty(&city, &net, &healthy_metrics),
+            0.0
+        );
+
+        // Hyper-frequent (4 min = 240s) Metro running at only 8% load must be penalized even with 25k riders
+        let empty_fast_metro = sim_engine::FastEvalMetrics {
+            total_trips: 1_000_000.0,
+            line_ridership: vec![sim_engine::LineRidershipSummary {
+                line_id: net.lines[0].id,
                 name: "M1".into(),
                 mode: "Metro".into(),
                 daily_boardings: 25_000,
@@ -927,7 +941,44 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(crate::pareto::ghost_rail_penalty(&net, &healthy_metrics), 0.0);
+        assert!(
+            crate::pareto::ghost_rail_penalty(&city, &net, &empty_fast_metro) > 0.0,
+            "4-min Metro at 8% peak load must be penalized"
+        );
+
+        // Routed Bus with actual stops/edges and 4-min (240s) headway running at 8% load must be penalized
+        let mut bus_net = TransitNetwork::default();
+        bus_net.add_line_from_waypoints(
+            &city,
+            "B1".into(),
+            TransitMode::Bus,
+            &[
+                MetersXY::new(-1500.0, 0.0),
+                MetersXY::new(0.0, 0.0),
+                MetersXY::new(1500.0, 0.0),
+            ],
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        );
+        bus_net.lines[0].service.peak_headway_s = 240;
+        let empty_fast_bus = sim_engine::FastEvalMetrics {
+            total_trips: 500_000.0,
+            line_ridership: vec![sim_engine::LineRidershipSummary {
+                line_id: bus_net.lines[0].id,
+                name: "B1".into(),
+                mode: "Bus".into(),
+                daily_boardings: 2_000,
+                peak_load_factor: 0.08,
+                denied_boardings: 0,
+            }],
+            ..Default::default()
+        };
+        assert!(
+            crate::pareto::ghost_rail_penalty(&city, &bus_net, &empty_fast_bus) > 0.0,
+            "4-min Bus at 8% peak load must be penalized"
+        );
     }
 
     #[test]
@@ -1088,6 +1139,167 @@ mod tests {
             "trimmed corridor ({:.0}m) must be significantly shorter than base ({:.0}m)",
             t_tpl.length_m,
             base_tpl.length_m
+        );
+    }
+
+    #[test]
+    fn extract_retained_base_drops_orphan_opt_depots_and_keeps_authored_and_used_depots() {
+        let city = build_grid_city(6, 350.0);
+        let mut net = TransitNetwork::default();
+        let p0 = city.graph.node_xy[0];
+        let p1 = city.graph.node_xy[4];
+        let p2 = city.graph.node_xy[10];
+
+        // 1) Orphan optimizer-generated depot (is_optimizer_generated=true, unreferenced) -> DROPPED
+        let orphan_brt = net.add_depot_raw(
+            &city,
+            "Brt Opt Depot".into(),
+            TransitMode::Brt,
+            p0,
+            20,
+            false,
+        );
+        net.depots.last_mut().unwrap().is_optimizer_generated = true;
+
+        // 2) Optimizer-generated depot referenced by a locked line -> MUST be kept
+        let used_bus = net.add_depot_raw(
+            &city,
+            "Bus Opt Depot".into(),
+            TransitMode::Bus,
+            p1,
+            30,
+            false,
+        );
+        net.depots.last_mut().unwrap().is_optimizer_generated = true;
+
+        // 3) User-authored depot even if named ending with " Opt Depot" (M1 regression!) -> MUST be kept
+        let authored_yard = net.add_depot(
+            &city,
+            "North Opt Depot".into(),
+            TransitMode::Bus,
+            p2,
+            25,
+        );
+
+        // 4) Existing baseline depot -> MUST be kept
+        let existing_depot = net.add_depot_raw(
+            &city,
+            "Tram Opt Depot".into(),
+            TransitMode::Tram,
+            p0,
+            15,
+            true,
+        );
+        net.depots.last_mut().unwrap().is_optimizer_generated = true;
+
+        let locked_id = net
+            .add_line_from_waypoints(
+                &city,
+                "B1 Locked".into(),
+                TransitMode::Bus,
+                &[p0, p1],
+                false,
+                false,
+                LockState::ManualLocked,
+                None,
+            )
+            .unwrap();
+        net.lines[locked_id.as_usize()].depot_id = Some(used_bus);
+
+        let retained = crate::solver::extract_retained_base(&net);
+        let kept_ids: Vec<_> = retained.depots.iter().map(|d| d.id).collect();
+        assert_eq!(retained.depots.len(), 3, "only the orphan optimizer depot should be dropped");
+        assert!(!kept_ids.contains(&orphan_brt));
+        assert!(kept_ids.contains(&used_bus));
+        assert!(kept_ids.contains(&authored_yard), "user depot named 'North Opt Depot' must be kept");
+        assert!(kept_ids.contains(&existing_depot));
+    }
+
+    #[test]
+    fn pareto_prunes_bloated_high_marginal_npv_per_rider_at_urban_scale() {
+        use crate::pareto::{select_pareto_alternatives, EvaluatedCandidate};
+        use econ_model::EconomicsSummary;
+        use transit_model::ValidationReport;
+
+        let mk_cand = |total_trips: f64,
+                       npv_m: f64,
+                       capex_m: f64,
+                       pt_pct: f32,
+                       riders: u32,
+                       avg_t: f32,
+                       p90_t: f32,
+                       welfare: f32,
+                       daily_cs_usd: f64,
+                       co2_t: f64,
+                       score: f64| {
+            EvaluatedCandidate {
+                network: TransitNetwork::default(),
+                fast_metrics: sim_engine::FastEvalMetrics {
+                    total_trips,
+                    transit_share_pct: pt_pct,
+                    served_transit_riders: riders,
+                    avg_travel_time_min: avg_t,
+                    p90_travel_time_min: p90_t,
+                    welfare_gain_min: welfare,
+                    daily_welfare_gain_usd: daily_cs_usd,
+                    ..Default::default()
+                },
+                economics: EconomicsSummary {
+                    horizon_years: 25,
+                    discount_rate: 0.04,
+                    npv_net_cost_m: npv_m,
+                    capex_total_m: capex_m,
+                    annual_co2_saved_tons: co2_t,
+                    within_budget: true,
+                    ..Default::default()
+                },
+                validation: ValidationReport {
+                    is_valid: true,
+                    error_count: 0,
+                    warning_count: 0,
+                    issues: Vec::new(),
+                },
+                is_feasible: true,
+                within_budget: true,
+                score,
+            }
+        };
+
+        // 1) Bloated ghost-Metro candidate ($460k/rider, MBCR ~0.05) pruned; good upgrade kept
+        let surface = mk_cand(
+            450_000.0, 300.0, 220.0, 25.5, 115_000, 14.1, 22.8, 0.90, 232_000.0, 20_000.0, 50.0,
+        );
+        let strong_upgrade = mk_cand(
+            450_000.0, 500.0, 400.0, 27.8, 125_000, 13.8, 22.2, 1.15, 297_000.0, 22_000.0, 55.0,
+        );
+        let bloated_metro = mk_cand(
+            450_000.0, 2_800.0, 2_100.0, 28.9, 130_000, 13.7, 22.0, 1.25, 323_000.0, 22_500.0, 20.0,
+        );
+        let front =
+            select_pareto_alternatives(vec![surface, strong_upgrade, bloated_metro], 4);
+        assert_eq!(front.len(), 2, "bloated $460k/rider candidate must be pruned");
+        assert!(front.iter().all(|a| a.economics.npv_net_cost_m < 1_000.0));
+
+        // 2) Incremental BCR ladder regression (Astra H4 / Opus M1): a tiny negative-NPV anchor A
+        //    must NEVER prune a high-value network C that is a strong incremental step over B!
+        let a = mk_cand(
+            100_000.0, -20.0, 10.0, 10.0, 10_000, 20.0, 40.0, 0.00, 0.0, 1_000.0, 30.0,
+        );
+        let b = mk_cand(
+            100_000.0, 350.0, 300.0, 18.0, 18_000, 19.8, 38.0, 0.15, 8_600.0, 1_500.0, 40.0,
+        );
+        let c = mk_cand(
+            100_000.0, 530.0, 460.0, 25.0, 25_000, 19.3, 35.0, 0.50, 28_750.0, 2_500.0, 60.0,
+        );
+        let ladder = select_pareto_alternatives(vec![a, b, c], 4);
+        assert_eq!(
+            ladder.len(),
+            3,
+            "high-value C (best score & strong incremental step over B) must survive alongside A and B"
+        );
+        assert!(
+            ladder.iter().any(|x| (x.economics.npv_net_cost_m - 530.0).abs() < 1.0),
+            "C must remain on the Pareto front"
         );
     }
 }
