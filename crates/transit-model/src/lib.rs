@@ -617,6 +617,62 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sibling_lines_get_distinct_mode_shades_and_reuse_freed_colors() {
+        let city = build_grid_city(6, 300.0);
+        let a = city.graph.node_xy[0];
+        let b = city.graph.node_xy[4];
+        let mut net = TransitNetwork::default();
+
+        for i in 0..4 {
+            net.add_line_from_waypoints(
+                &city,
+                format!("B{}", i + 1),
+                TransitMode::Bus,
+                &[a, b],
+                false,
+                false,
+                LockState::Proposed,
+                None,
+            )
+            .unwrap();
+        }
+        let palette = TransitMode::Bus.color_palette();
+        assert_eq!(net.lines[0].color, palette[0]);
+        assert_eq!(net.lines[1].color, palette[1]);
+        assert_eq!(net.lines[2].color, palette[2]);
+        assert_eq!(net.lines[3].color, palette[3]);
+
+        // Removing the first line frees palette[0], so the next added Bus reuses it without colliding
+        net.lines.remove(0);
+        net.add_line_from_waypoints(
+            &city,
+            "B5".into(),
+            TransitMode::Bus,
+            &[a, b],
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(net.lines.last().unwrap().color, palette[0]);
+
+        // Adding a BRT starts cleanly at BRT's palette[0], independent of Bus lines
+        net.add_line_from_waypoints(
+            &city,
+            "BRT1".into(),
+            TransitMode::Brt,
+            &[a, b],
+            true,
+            true,
+            LockState::Proposed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(net.lines.last().unwrap().color, TransitMode::Brt.default_color());
+    }
+
     trait Helper {
         fn transfers_or_ic_ok(&self, net: &TransitNetwork) -> bool;
     }

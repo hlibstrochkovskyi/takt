@@ -1803,11 +1803,12 @@ impl TransitNetwork {
 
         // Auto-link to an existing depot of the same mode if present
         let depot_id = self.depots.iter().find(|d| d.mode == mode).map(|d| d.id);
+        let assigned_color = color.unwrap_or_else(|| self.next_color_for_mode(mode));
 
         self.lines.push(TransitLine {
             id: line_id,
             name,
-            color: color.unwrap_or_else(|| mode.default_color()),
+            color: assigned_color,
             mode,
             lock_state,
             dedicated_lane: mode == TransitMode::Brt || dedicated_lane,
@@ -1947,10 +1948,11 @@ impl TransitNetwork {
             rev_ids
         };
 
+        let assigned_color = color.unwrap_or_else(|| self.next_color_for_mode(mode));
         self.lines.push(TransitLine {
             id: line_id,
             name,
-            color: color.unwrap_or_else(|| mode.default_color()),
+            color: assigned_color,
             mode,
             lock_state,
             dedicated_lane: mode == TransitMode::Brt || dedicated_lane,
@@ -1968,6 +1970,28 @@ impl TransitNetwork {
             timetable: Vec::new(),
         });
         Some(line_id)
+    }
+
+    /// Picks the least-used shade from `mode.color_palette()` among existing lines of the same
+    /// mode so sibling routes on the map and sidebar remain visually distinct without colliding
+    /// after deletions or edits.
+    pub fn next_color_for_mode(&self, mode: TransitMode) -> [u8; 3] {
+        let palette = mode.color_palette();
+        let mut counts = [0usize; 8];
+        for l in &self.lines {
+            if l.mode == mode {
+                if let Some(pos) = palette.iter().position(|&c| c == l.color) {
+                    counts[pos] += 1;
+                }
+            }
+        }
+        let best_idx = counts
+            .iter()
+            .enumerate()
+            .min_by_key(|&(idx, &cnt)| (cnt, idx))
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        palette[best_idx]
     }
 
     /// and rebuilding inter-stop transfer links.

@@ -123,13 +123,60 @@ impl TransitMode {
         }
     }
 
-    pub const fn default_color(self) -> [u8; 3] {
+    /// Curated 8-shade perceptual palette within each mode's signature hue family so multiple
+    /// lines of the same mode remain visually distinct on a dark basemap while staying instantly
+    /// recognizable by mode. Index 0 is always `default_color()`.
+    pub const fn color_palette(self) -> [[u8; 3]; 8] {
         match self {
-            Self::Bus => [56, 189, 248],   // Sky blue
-            Self::Brt => [249, 115, 22],   // Vivid orange
-            Self::Tram => [52, 211, 153],  // Emerald
-            Self::Metro => [244, 63, 94],  // Crimson metro red
+            // Bus: Sky / Royal / Cyan / Cobalt family
+            Self::Bus => [
+                [56, 189, 248],  // Sky Blue (default)
+                [59, 130, 246],  // Royal Blue
+                [34, 211, 238],  // Bright Cyan
+                [125, 211, 252], // Ice Sky
+                [45, 112, 245],  // Deep Cobalt
+                [103, 232, 249], // Glacier Aqua
+                [96, 165, 250],  // Cornflower
+                [6, 182, 212],   // Deep Cyan
+            ],
+            // BRT: Orange / Amber / Gold / Tangerine family
+            Self::Brt => [
+                [249, 115, 22],  // Vivid Orange (default)
+                [251, 191, 36],  // Warm Gold
+                [234, 88, 12],   // Burnt Tangerine
+                [253, 186, 116], // Soft Apricot
+                [245, 158, 11],  // Rich Amber
+                [252, 211, 77],  // Sunbeam Gold
+                [251, 146, 60],  // Bright Mandarin
+                [217, 119, 6],   // Copper Ochre
+            ],
+            // Tram: Emerald / Jade / Mint / Seafoam family
+            Self::Tram => [
+                [52, 211, 153],  // Emerald (default)
+                [134, 239, 172], // Light Mint Leaf
+                [16, 185, 129],  // Deep Jade
+                [45, 212, 191],  // Seafoam Teal
+                [74, 222, 128],  // Spring Green
+                [110, 231, 183], // Pale Mint
+                [22, 163, 74],   // Forest Emerald
+                [94, 234, 212],  // Bright Aqua-Mint
+            ],
+            // Metro: Crimson / Violet / Magenta / Coral family
+            Self::Metro => [
+                [244, 63, 94],   // Crimson Rose (default)
+                [168, 85, 247],  // Electric Purple
+                [236, 72, 153],  // Hot Magenta
+                [251, 113, 133], // Bright Coral
+                [192, 132, 252], // Lavender Violet
+                [232, 121, 249], // Vivid Fuchsia
+                [225, 29, 72],   // Deep Ruby
+                [244, 114, 182], // Flamingo Pink
+            ],
         }
+    }
+
+    pub const fn default_color(self) -> [u8; 3] {
+        self.color_palette()[0]
     }
 }
 
