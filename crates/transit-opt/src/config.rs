@@ -156,8 +156,10 @@ pub struct OptimizationResult {
 pub struct ScenarioDiff {
     pub baseline_name: String,
     pub candidate_name: String,
-    pub delta_avg_travel_time_min: f32,
-    pub delta_p90_travel_time_min: f32,
+    pub matched_trips: u32,
+    pub model_changed: bool,
+    pub delta_avg_travel_time_min: Option<f32>,
+    pub delta_p90_travel_time_min: Option<f32>,
     pub delta_transit_share_pct: f32,
     pub delta_car_share_pct: f32,
     pub delta_car_vkt_km: f64,

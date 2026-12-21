@@ -782,4 +782,225 @@ mod tests {
         }
         assert!(!selected.contains(&6) && !selected.contains(&9));
     }
+
+    #[test]
+    fn metro_spatial_overlap_allows_cross_and_penalizes_parallel_and_ghost_rail() {
+        use core_types::{LineId, MetersXY};
+        let mk_tpl = |pts: Vec<MetersXY>| transit_model::PrecomputedLineTemplate {
+            mode: TransitMode::Metro,
+            stop_xy: pts,
+            stop_nodes: Vec::new(),
+            reverse_stop_nodes: Vec::new(),
+            forward_edges: Vec::new(),
+            reverse_edges: Vec::new(),
+            length_m: 4200.0,
+            max_grade_pct: 1.0,
+            min_curve_radius_m: 300.0,
+            geometry_clean: true,
+            warning_count: 0,
+        };
+        // Corridor 0: N-S line through (0, 0)
+        let ns = mk_tpl(
+            (-2..=2)
+                .map(|k| MetersXY::new(0.0, k as f32 * 900.0))
+                .collect(),
+        );
+        // Corridor 1: E-W orthogonal cross through (0, 0) (1 shared hub)
+        let ew = mk_tpl(
+            (-2..=2)
+                .map(|k| MetersXY::new(k as f32 * 900.0, 0.0))
+                .collect(),
+        );
+        // Corridor 2: parallel N-S duplicate offset by 250m
+        let ns_dup = mk_tpl(
+            (-2..=2)
+                .map(|k| MetersXY::new(250.0, k as f32 * 900.0))
+                .collect(),
+        );
+        let cache = crate::corridors::CorridorRouteCache {
+            primary_hub_xy: Some(MetersXY::new(0.0, 0.0)),
+            city_span_m: 5000.0,
+            templates: vec![
+                [None, None, None, Some(ns)],
+                [None, None, None, Some(ew)],
+                [None, None, None, Some(ns_dup)],
+            ],
+            street_segments: vec![
+                [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+                [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+                [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            ],
+            zone_coverage: vec![Vec::new(); 3],
+        };
+        let cross_ov =
+            cache.surface_edge_overlap_ratio(0, TransitMode::Metro, 1, TransitMode::Metro);
+        let dup_ov = cache.surface_edge_overlap_ratio(0, TransitMode::Metro, 2, TransitMode::Metro);
+        assert!(
+            cross_ov < 0.05,
+            "orthogonal Metro cross should have ~0 overlap, got {cross_ov}"
+        );
+        assert!(
+            dup_ov > 0.90,
+            "parallel Metro duplicate should have >0.9 overlap, got {dup_ov}"
+        );
+        // Equal-length symmetry check: two stops near a single hub must NEVER double-match or break symmetry
+        let a_sym = mk_tpl(vec![
+            MetersXY::new(-500.0, 0.0),
+            MetersXY::new(500.0, 0.0),
+            MetersXY::new(1500.0, 0.0),
+        ]);
+        let b_sym = mk_tpl(vec![
+            MetersXY::new(0.0, 0.0),
+            MetersXY::new(0.0, 1000.0),
+            MetersXY::new(0.0, 2000.0),
+        ]);
+        let sym_cache = crate::corridors::CorridorRouteCache {
+            primary_hub_xy: Some(MetersXY::new(0.0, 0.0)),
+            city_span_m: 4000.0,
+            templates: vec![
+                [None, None, None, Some(a_sym)],
+                [None, None, None, Some(b_sym)],
+            ],
+            street_segments: vec![
+                [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+                [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            ],
+            zone_coverage: vec![Vec::new(); 2],
+        };
+        let ab = sym_cache.surface_edge_overlap_ratio(0, TransitMode::Metro, 1, TransitMode::Metro);
+        let ba = sym_cache.surface_edge_overlap_ratio(1, TransitMode::Metro, 0, TransitMode::Metro);
+        assert_eq!(ab, ba, "Metro overlap must be symmetric: {ab} vs {ba}");
+        assert_eq!(ab, 0.0, "single shared interchange must score 0.0, got {ab}");
+
+        let mut net = TransitNetwork::default();
+        net.lines.push(transit_model::TransitLine {
+            id: LineId::new(1),
+            name: "M1".into(),
+            color: [168, 85, 247],
+            mode: TransitMode::Metro,
+            lock_state: LockState::Proposed,
+            dedicated_lane: false,
+            tsp_enabled: false,
+            is_loop: false,
+            forward_stops: Vec::new(),
+            reverse_stops: Vec::new(),
+            forward_edges: Vec::new(),
+            reverse_edges: Vec::new(),
+            metro_profile: None,
+            service: transit_model::ServiceProfile::default_for(TransitMode::Metro),
+            depot_id: None,
+            has_turnback_sidings: true,
+            planning_cycle_s: None,
+            timetable: Vec::new(),
+        });
+        let ghost_metrics = sim_engine::FastEvalMetrics {
+            total_trips: 1_000_000.0,
+            line_ridership: vec![sim_engine::LineRidershipSummary {
+                line_id: LineId::new(1),
+                name: "M1".into(),
+                mode: "Metro".into(),
+                daily_boardings: 250,
+                peak_load_factor: 0.01,
+                denied_boardings: 0,
+            }],
+            ..Default::default()
+        };
+        let ghost_pen = crate::pareto::ghost_rail_penalty(&net, &ghost_metrics);
+        assert!(
+            ghost_pen > 20.0,
+            "ghost Metro with 250 riders must be strongly penalized, got {ghost_pen}"
+        );
+
+        let healthy_metrics = sim_engine::FastEvalMetrics {
+            total_trips: 1_000_000.0,
+            line_ridership: vec![sim_engine::LineRidershipSummary {
+                line_id: LineId::new(1),
+                name: "M1".into(),
+                mode: "Metro".into(),
+                daily_boardings: 25_000,
+                peak_load_factor: 0.08,
+                denied_boardings: 0,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(crate::pareto::ghost_rail_penalty(&net, &healthy_metrics), 0.0);
+    }
+
+    #[test]
+    fn optimizer_evaluated_count_covers_polished_feasible_and_prices_dedicated_lane_fleet() {
+        let city = build_grid_city(8, 350.0);
+        let demand = generate_demand(
+            &city,
+            &DemandConfig {
+                population: 8_000,
+                agent_scale: 4,
+                seed: 33,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cfg = OptimizerConfig {
+            max_new_lines: 3,
+            max_iterations: 8,
+            pareto_count: 4,
+            seed: 33,
+            ..Default::default()
+        };
+        let res = optimize_transit_network(
+            &city,
+            &demand,
+            &TransitNetwork::default(),
+            SimConfig::default(),
+            None,
+            &cfg,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            res.feasible_candidates <= res.evaluated_candidates,
+            "feasible ({}) must never exceed evaluated ({})",
+            res.feasible_candidates,
+            res.evaluated_candidates
+        );
+
+        // Verify dedicated-lane overlay slows mixed-traffic bus cycle time when sharing a corridor
+        let ctx = sim_engine::FastEvalContext::build(&city, &demand, SimConfig::default(), None);
+        let mut bus_only = TransitNetwork::default();
+        let a = city.graph.node_xy[0];
+        let b = city.graph.node_xy[4];
+        bus_only
+            .add_line_from_waypoints(
+                &city,
+                "B1".into(),
+                TransitMode::Bus,
+                &[a, b],
+                false,
+                false,
+                LockState::Proposed,
+                None,
+            )
+            .unwrap();
+        let mut bus_plus_brt = bus_only.clone();
+        bus_plus_brt
+            .add_line_from_waypoints(
+                &city,
+                "BRT1".into(),
+                TransitMode::Brt,
+                &[a, b],
+                true,
+                true,
+                LockState::Proposed,
+                None,
+            )
+            .unwrap();
+        let tt_plain = ctx.period_tt_for_network(&city, &bus_only);
+        let tt_ded = ctx.period_tt_for_network(&city, &bus_plus_brt);
+        let cyc_plain = bus_only.lines[0].peak_cycle_s(&city, &bus_only.stops, &tt_plain);
+        let cyc_ded = bus_plus_brt.lines[0].peak_cycle_s(&city, &bus_plus_brt.stops, &tt_ded);
+        assert!(
+            cyc_ded > cyc_plain,
+            "dedicated BRT sharing a 2-lane street must increase mixed-traffic bus planning cycle: {cyc_plain:.1}s vs {cyc_ded:.1}s"
+        );
+    }
 }

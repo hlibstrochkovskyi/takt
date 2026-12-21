@@ -5,8 +5,8 @@ use transit_model::{LockState, TransitMode, TransitNetwork};
 /// Equivalent weekday operating days per year (250 weekdays + scaled weekend/holiday service).
 pub const ANNUAL_EQUIVALENT_DAYS: f64 = 310.0;
 
-/// Average urban passenger car tailpipe + lifecycle CO2 emissions (kg CO2 per vehicle-km).
-pub const CAR_CO2_KG_PER_VKT: f64 = 0.165;
+/// Average urban stop-and-go passenger car WTW lifecycle CO2 emissions (kg CO2 per vehicle-km, EEA/JRC EU fleet avg).
+pub const CAR_CO2_KG_PER_VKT: f64 = 0.195;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum BudgetMode {
@@ -33,7 +33,7 @@ pub struct EconConfig {
     pub horizon_years: u32,
     /// Annual real discount rate for NPV calculation (default 4.0% = 0.04).
     pub discount_rate: f64,
-    /// Optional flat fare per boarding in USD (`0.0` disables farebox revenue).
+    /// Flat fare per served journey in USD (`0.0` disables farebox revenue).
     pub fare_per_boarding_usd: f64,
     /// Whether farebox revenue offsets annual OPEX when evaluating budget feasibility & Net NPV.
     pub include_farebox_revenue: bool,
@@ -90,7 +90,7 @@ pub struct EconomicsSummary {
     pub npv_gross_cost_m: f64,
     /// Present value of CAPEX + net OPEX (after farebox revenue, if enabled) (USD millions).
     pub npv_net_cost_m: f64,
-    /// Total annualized cost (amortized CAPEX + net OPEX) divided by annual boardings (USD/rider).
+    /// Total annualized cost (amortized CAPEX + net OPEX) divided by annual served journeys (USD/rider).
     pub cost_per_boarding_usd: f64,
     /// Farebox recovery ratio (`annual_farebox_m / annual_opex_m`), `0.0` if OPEX == 0.
     pub farebox_recovery_ratio: f64,
@@ -119,7 +119,7 @@ pub fn pv_annuity_factor(years: u32, discount_rate: f64) -> f64 {
 /// Evaluates CAPEX, 24h annualized OPEX, optional farebox revenue, discounted NPV,
 /// budget compliance, and CO2 balance for `net` on `world`.
 ///
-/// - `daily_boardings`: total daily transit boardings (represented riders, e.g. from simulation).
+/// - `daily_boardings`: served journeys per day, excluding repeat boardings on transfers.
 /// - `daily_car_vkt_saved_km`: daily car VKT reduction vs no-transit baseline (for CO2 savings).
 pub fn evaluate_economics(
     world: &CityWorld,
@@ -146,11 +146,21 @@ pub fn evaluate_economics(
             line.lock_state,
             LockState::ExistingLocked | LockState::ExistingEditable
         );
-        let one_way_len_km = (line.one_way_length_m(world, &net.stops) as f64) / 1000.0;
         let round_trip_len_km = (line.round_trip_length_m(world, &net.stops) as f64) / 1000.0;
-        let round_trip_s = line.round_trip_free_flow_time_s(world, &net.stops);
+        // Symmetric equivalent double-track/corridor length and paired-platform count so
+        // reversing an asymmetric one-way couplet never alters civil CAPEX or fixed OPEX!
+        let one_way_len_km = if !line.is_loop && !line.reverse_stops.is_empty() {
+            0.5 * round_trip_len_km
+        } else {
+            (line.one_way_length_m(world, &net.stops) as f64) / 1000.0
+        };
+        let round_trip_s = line.planning_round_trip_s(world, &net.stops);
         let (_, total_fleet) = line.fleet_requirement_from_round_trip(round_trip_s);
-        let num_stops = line.forward_stops.len() as f64;
+        let num_stops = if !line.is_loop && !line.reverse_stops.is_empty() {
+            0.5 * ((line.forward_stops.len() + line.reverse_stops.len()) as f64)
+        } else {
+            line.forward_stops.len() as f64
+        };
 
         let (infra_m, stations_m, fleet_m) = if is_existing {
             (0.0, 0.0, 0.0)
@@ -242,23 +252,57 @@ pub fn evaluate_economics(
             }
         }
 
-        // Annualized 24h vehicle-km using TRUE directional round-trip distance (forward + reverse)!
-        let daily_veh_km = (line.service.daily_departures_per_dir() as f64) * round_trip_len_km;
-        let annual_veh_km = daily_veh_km * ANNUAL_EQUIVALENT_DAYS;
-
-        // Operating cost per veh-km (crew + traction energy + rolling stock maint) + fixed infra/station maint.
-        // Traction lifecycle CO2 calibrated to ~0.30 kg CO2/kWh European grid mix:
-        //   6-car Metro ~16 kWh/train-km -> 4.8 kg/km; Articulated Tram ~3.8 kWh/km -> 1.14 kg/km;
-        //   e-BRT ~1.4 kWh/km -> 0.42 kg/km; e-Bus ~1.15 kWh/km -> 0.35 kg/km.
-        let (opex_per_vkm_usd, fixed_km_m, fixed_station_m, co2_kg_per_vkm) = match line.mode {
-            TransitMode::Metro => (14.5, 0.85, 0.55, 4.80),
-            TransitMode::Tram => (7.8, 0.16, 0.025, 1.14),
-            TransitMode::Brt => (6.4, 0.09, 0.03, 0.42),
-            TransitMode::Bus => (5.1, 0.01, 0.005, 0.35),
+        // Annualized 24h vehicle-km AND vehicle-hours (VDV parametric cost model:
+        // distance-driven energy/maint + time-driven crew wages & shift layover!).
+        let spec = line.mode.spec();
+        let (daily_veh_km, daily_veh_hours) = if line.timetable.is_empty() {
+            let total_deps = line.service.daily_departures_per_dir() as f64;
+            let peak_deps = (line.service.departures_between(23_400, 34_200)
+                + line.service.departures_between(57_600, 68_400)) as f64;
+            let offpeak_deps = (total_deps - peak_deps).max(0.0);
+            let ff_rt_s = line.round_trip_free_flow_time_s(world, &net.stops) as f64;
+            let pk_rt_s = (round_trip_s as f64).max(ff_rt_s);
+            let offpeak_rt_s = 0.65 * ff_rt_s + 0.35 * pk_rt_s;
+            let paid_s = (peak_deps * pk_rt_s + offpeak_deps * offpeak_rt_s)
+                * (1.0 + spec.recovery_ratio as f64);
+            (total_deps * round_trip_len_km, paid_s / 3600.0)
+        } else {
+            let run_s: f64 = line
+                .timetable
+                .iter()
+                .filter_map(|run| {
+                    let a = run.first()?[1];
+                    let b = run.last()?[0];
+                    Some(b.saturating_sub(a) as f64)
+                })
+                .sum();
+            let paid_s = run_s * (1.0 + spec.recovery_ratio as f64);
+            (
+                line.timetable.len() as f64 * one_way_len_km,
+                paid_s / 3600.0,
+            )
         };
-        let line_opex_m = (annual_veh_km * opex_per_vkm_usd) / 1_000_000.0
+        let annual_veh_km = daily_veh_km * ANNUAL_EQUIVALENT_DAYS;
+        let annual_veh_hours = daily_veh_hours * ANNUAL_EQUIVALENT_DAYS;
+
+        // VDV parametric operating cost: distance rate (energy + tires/wear) + time rate (crew wages
+        // & shift overhead) + fixed infra/station maintenance.
+        // Traction lifecycle CO2 calibrated to ~0.25 kg CO2/kWh EU grid mix (UITP/Fraunhofer/VDV)
+        // with regenerative braking:
+        //   Metro ~11 kWh/train-km -> 2.75 kg/km; Articulated Tram ~4.2 kWh/km -> 1.05 kg/km;
+        //   e-BRT ~1.6 kWh/km -> 0.40 kg/km; e-Bus ~1.25 kWh/km -> 0.31 kg/km.
+        let (opex_per_vkm_usd, opex_per_vh_usd, fixed_km_m, fixed_station_m, co2_kg_per_vkm) =
+            match line.mode {
+                TransitMode::Metro => (10.5, 145.0, 0.85, 0.55, 2.75),
+                TransitMode::Tram => (4.6, 95.0, 0.16, 0.025, 1.05),
+                TransitMode::Brt => (3.0, 76.0, 0.09, 0.03, 0.40),
+                TransitMode::Bus => (2.4, 68.0, 0.01, 0.005, 0.31),
+            };
+        let line_opex_m = ((annual_veh_km * opex_per_vkm_usd + annual_veh_hours * opex_per_vh_usd)
+            / 1_000_000.0
             + one_way_len_km * fixed_km_m
-            + num_stops * fixed_station_m;
+            + num_stops * fixed_station_m)
+            * reg;
         let line_co2_tons = (annual_veh_km * co2_kg_per_vkm) / 1_000.0;
 
         capex_infra_m += infra_m;
@@ -483,5 +527,17 @@ mod tests {
         );
         let bus_sum = evaluate_economics(&grid, &bus_net, &cfg, 12_000, 25_000.0);
         assert!(bus_sum.within_budget, "bus network should fit under $150M CAPEX: {:?}", bus_sum);
+
+        // Congested peak cycle must increase annual OPEX via vehicle-hours even at identical distance!
+        let mut congested_bus = bus_net.clone();
+        let ff_rt = congested_bus.lines[0].round_trip_free_flow_time_s(&grid, &congested_bus.stops);
+        congested_bus.lines[0].planning_cycle_s = Some(ff_rt * 2.5);
+        let cong_sum = evaluate_economics(&grid, &congested_bus, &cfg, 12_000, 25_000.0);
+        assert!(
+            cong_sum.annual_opex_m > bus_sum.annual_opex_m * 1.25,
+            "congested bus cycle must raise OPEX via driver vehicle-hours: free={:.2}M vs cong={:.2}M",
+            bus_sum.annual_opex_m,
+            cong_sum.annual_opex_m
+        );
     }
 }

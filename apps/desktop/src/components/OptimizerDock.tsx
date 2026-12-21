@@ -45,7 +45,15 @@ function ParetoFrontChart({
   const minSh = Math.max(0, Math.min(...shares) - 2);
   const maxSh = Math.max(minSh + 5, Math.max(...shares) + 2);
 
-  const xOf = (v: number) => padL + ((v - minX) / (maxX - minX)) * plotW;
+  // Use symlog compression when cost spans >$300M (e.g. $60M Bus vs $2B Metro)
+  // so low/mid-CAPEX options never collapse on top of $0M.
+  const useSymlog = maxX - minX > 300;
+  const xMap = (v: number) =>
+    useSymlog ? Math.sign(v) * Math.log1p(Math.abs(v) / 45) : v;
+  const minXm = xMap(minX);
+  const maxXm = Math.max(minXm + 1e-3, xMap(maxX));
+
+  const xOf = (v: number) => padL + ((xMap(v) - minXm) / (maxXm - minXm)) * plotW;
   const yOf = (v: number) => padT + ((maxSh - v) / (maxSh - minSh)) * plotH;
   const showBreakeven = xAxis === "npv" && minX < 0 && maxX > 0;
 
@@ -232,6 +240,10 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
     optProgress,
     optResult,
     appliedParetoId,
+    simResult,
+    simStale,
+    economicsSummary,
+    economicsSummaryRunId,
     transitSnapshot,
     loadedPolicy,
     useRlPolicy,
@@ -274,6 +286,10 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
       optProgress: s.optProgress,
       optResult: s.optResult,
       appliedParetoId: s.appliedParetoId,
+      simResult: s.simResult,
+      simStale: s.simStale,
+      economicsSummary: s.economicsSummary,
+      economicsSummaryRunId: s.economicsSummaryRunId,
       transitSnapshot: s.transitSnapshot,
       loadedPolicy: s.loadedPolicy,
       useRlPolicy: s.useRlPolicy,
@@ -390,7 +406,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
         <div className="grid grid-cols-2 items-end gap-3">
           <PrecisionSlider
             compact
-            label="Fare"
+            label="Fare per trip"
             valueDisplay={`$${econParams.fare_per_boarding_usd.toFixed(2)}`}
             value={econParams.fare_per_boarding_usd}
             min={0}
@@ -626,6 +642,24 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
         {lockedCount > 0 ? `Optimize (${lockedCount} locked)` : "Optimize Network"}
       </button>
 
+      {(!simResult || simStale) && !isOptimizing && !isSimulating && (
+        <div className="flex items-center justify-between gap-2 rounded-[6px] border border-amber-400/20 bg-amber-500/[0.06] px-2.5 py-1.5">
+          <span className="text-[10.5px] leading-snug text-amber-200/85">
+            {simResult
+              ? "24h traffic is outdated. Re-run 24h baseline so speeds & depots match congestion."
+              : "No 24h baseline yet — optimizer will use assumed traffic."}
+          </span>
+          <button
+            type="button"
+            disabled={isImportingOsm}
+            onClick={() => void run24hSimulation()}
+            className="shrink-0 rounded-[5px] border border-amber-300/30 bg-amber-400/15 px-2 py-1 text-[10.5px] font-medium text-amber-100 hover:bg-amber-400/25 transition-colors disabled:opacity-40"
+          >
+            Run 24h
+          </button>
+        </div>
+      )}
+
       {isOptimizing && optProgress && (
         <div className="space-y-1.5 rounded-[6px] border border-white/[0.08] bg-[var(--takt-well)] p-2">
           <div className="flex items-center justify-between text-[11px] tabular-nums">
@@ -664,7 +698,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
         <div className="space-y-2.5 border-t border-white/[0.07] pt-2.5">
           <div className="flex items-center justify-between gap-2 text-[10.5px] text-[var(--takt-text-2)] tabular-nums">
             <span className="truncate font-mono">
-              {optResult.evaluated_candidates} tested · {optResult.feasible_candidates} valid
+              {optResult.evaluated_candidates} tested · {optResult.feasible_candidates} shortlisted
               {optResult.policy_name ? ` · ${optResult.policy_name}` : ""}
             </span>
             <span className="shrink-0 font-mono text-[var(--takt-text)]">
@@ -672,6 +706,11 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
             </span>
           </div>
 
+          <div className="text-[10.5px] text-[var(--takt-text-2)]">
+            {optResult.used_simulated_roads
+              ? "Estimates use road times from the last matching 24h run."
+              : "Estimates use assumed traffic. Run 24h before optimizing to use simulated road times."}
+          </div>
           <ParetoFrontChart
             alternatives={optResult.alternatives}
             appliedId={appliedParetoId}
@@ -717,13 +756,71 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
                       </span>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
-                      {alt.is_feasible && alt.within_budget && (
-                        <Check
-                          className="h-3 w-3 text-emerald-400"
-                          strokeWidth={2}
-                          aria-label="Within budget and valid"
-                        />
-                      )}
+                      {(() => {
+                        const has24h = isApplied && simResult && !simStale && !isSimulating;
+                        const err24h = has24h ? simResult.verified_validation.error_count : 0;
+                        const warn24h = has24h
+                          ? simResult.verified_validation.warning_count
+                          : alt.validation.warning_count;
+                        const shortfall24h = has24h ? simResult.depot_shortfall : 0;
+                        const hasVerifiedEcon =
+                          has24h &&
+                          economicsSummary !== null &&
+                          economicsSummaryRunId === simResult.run_id;
+                        const verifiedWithinBudget = has24h
+                          ? hasVerifiedEcon && economicsSummary.within_budget
+                          : alt.within_budget;
+                        const overBudget24h =
+                          has24h && hasVerifiedEcon && !economicsSummary.within_budget;
+                        const allClean =
+                          alt.is_feasible &&
+                          verifiedWithinBudget &&
+                          err24h === 0 &&
+                          shortfall24h === 0 &&
+                          warn24h === 0;
+                        return (
+                          <>
+                            {allClean && (
+                              <Check
+                                className="h-3 w-3 text-emerald-400"
+                                strokeWidth={2}
+                                aria-label="Within budget, no validation issues"
+                              />
+                            )}
+                            {overBudget24h && (
+                              <span
+                                className="text-[10px] font-medium text-amber-300"
+                                title="24h verified fleet/revenue exceeds active budget ceiling"
+                              >
+                                24h: over budget
+                              </span>
+                            )}
+                            {err24h > 0 && (
+                              <span
+                                className="text-[10px] font-medium text-rose-400"
+                                title={simResult?.verified_validation.issues
+                                  .map((issue) => issue.message)
+                                  .join("\n")}
+                              >
+                                24h: {err24h} err
+                              </span>
+                            )}
+                            {err24h === 0 && warn24h > 0 && (
+                              <span
+                                className="text-[10px] text-amber-300"
+                                title={(has24h
+                                  ? simResult.verified_validation.issues
+                                  : alt.validation.issues
+                                )
+                                  .map((issue) => issue.message)
+                                  .join("\n")}
+                              >
+                                {warn24h} warn
+                              </span>
+                            )}
+                          </>
+                        );
+                      })()}
                       {isApplied ? (
                         <button
                           type="button"
@@ -747,32 +844,32 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
                     </div>
                   </div>
 
-                  <div className="mt-1.5 grid grid-cols-3 gap-x-2 gap-y-0.5 font-mono text-[10.5px] tabular-nums">
-                    <span className="text-[var(--takt-text)]">
+                  <div className="mt-1.5 grid grid-cols-[auto_auto_1fr] gap-x-2.5 gap-y-0.5 font-mono text-[10.5px] tabular-nums">
+                    <span className="whitespace-nowrap text-[var(--takt-text)]">
                       PT {alt.fast_metrics.transit_share_pct.toFixed(1)}%
                     </span>
-                    <span className="text-[var(--takt-text-2)]">
+                    <span className="whitespace-nowrap text-[var(--takt-text-2)]">
                       {alt.fast_metrics.avg_travel_time_min.toFixed(1)} min
                     </span>
-                    <span className="text-right text-[var(--takt-text)]">
+                    <span className="whitespace-nowrap text-right text-[var(--takt-text)]">
                       {formatUsdM(alt.economics.capex_total_m, 0)} CAP
                     </span>
-                    <span className="text-[var(--takt-text-3)]">
+                    <span className="whitespace-nowrap text-[var(--takt-text-3)]">
                       {alt.line_count}L / {alt.depot_count}D
                     </span>
                     <span
-                      className={
+                      className={`whitespace-nowrap ${
                         co2Neutral
                           ? "text-[var(--takt-text-3)]"
                           : co2SavedKt > 0
                             ? "text-emerald-400"
                             : "text-rose-400"
-                      }
+                      }`}
                     >
                       {co2Text}
                     </span>
                     <span
-                      className={`text-right ${
+                      className={`whitespace-nowrap text-right ${
                         alt.economics.npv_net_cost_m <= 0
                           ? "text-emerald-400"
                           : "text-[var(--takt-text-2)]"
@@ -781,6 +878,13 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
                       {formatUsdM(alt.economics.npv_net_cost_m, 0)} NPV
                     </span>
                   </div>
+                  {isApplied && simResult && !simStale && !isSimulating && (
+                    <div className="mt-1.5 border-t border-white/10 pt-1.5 text-[10.5px] tabular-nums text-[var(--takt-text-2)]">
+                      24h · PT {simResult.metrics.transit_share_pct.toFixed(1)}% · {simResult.metrics.avg_travel_time_min.toFixed(1)} min completed
+                      {simResult.depot_shortfall > 0 && <div className="text-amber-300">Depot shortfall · {simResult.depot_shortfall} vehicles</div>}
+                      <div>Unfinished {(simResult.metrics.active_at_midnight + simResult.metrics.deferred_trips).toLocaleString()} · Unreachable {simResult.metrics.unreachable_trips.toLocaleString()}</div>
+                    </div>
+                  )}
                 </div>
               );
             })}

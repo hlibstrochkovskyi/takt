@@ -41,6 +41,72 @@ fn choose_dem_zoom(bbox: &BBox) -> u8 {
     }
 }
 
+/// Removes isolated SRTM/Terrarium resampling spikes & ringing craters (e.g. coastal ±1000m
+/// glitches) using a fast 7x7 selective median filter while preserving genuine hills, sharp peaks,
+/// and narrow V-shaped river valleys/gorges.
+pub(crate) fn despike_dem_tile(elevs: &mut [f32], w: usize, h: usize) {
+    if w < 3 || h < 3 || elevs.len() != w * h {
+        return;
+    }
+    const RADIUS: usize = 3;
+    const JUMP_PRECHECK_M: f32 = 35.0;
+    const MEDIAN_THRESH_M: f32 = 55.0;
+    const AXIS_CONTINUITY_M: f32 = 25.0;
+    let src = elevs.to_vec();
+    let mut win = Vec::with_capacity((2 * RADIUS + 1) * (2 * RADIUS + 1));
+    for y in 0..h {
+        let y0 = y.saturating_sub(RADIUS);
+        let y1 = (y + RADIUS + 1).min(h);
+        for x in 0..w {
+            let v = src[y * w + x];
+            let has_jump = !v.is_finite()
+                || (y > 0 && (v - src[(y - 1) * w + x]).abs() > JUMP_PRECHECK_M)
+                || (y + 1 < h && (v - src[(y + 1) * w + x]).abs() > JUMP_PRECHECK_M)
+                || (x > 0 && (v - src[y * w + (x - 1)]).abs() > JUMP_PRECHECK_M)
+                || (x + 1 < w && (v - src[y * w + (x + 1)]).abs() > JUMP_PRECHECK_M);
+            if !has_jump {
+                continue;
+            }
+            // Preserve genuine narrow 1-D valleys, gorges, and ridges: if any collinear pair of
+            // opposite 8-neighbors agrees with `v` within `AXIS_CONTINUITY_M`, it's a continuous
+            // topographic feature rather than an isolated ringing spike!
+            if v.is_finite() && y > 0 && y + 1 < h && x > 0 && x + 1 < w {
+                let axes = [
+                    (src[(y - 1) * w + x], src[(y + 1) * w + x]),
+                    (src[y * w + (x - 1)], src[y * w + (x + 1)]),
+                    (src[(y - 1) * w + (x - 1)], src[(y + 1) * w + (x + 1)]),
+                    (src[(y - 1) * w + (x + 1)], src[(y + 1) * w + (x - 1)]),
+                ];
+                let continuous_feature = axes.iter().any(|&(a, b)| {
+                    (v - a).abs() <= AXIS_CONTINUITY_M && (v - b).abs() <= AXIS_CONTINUITY_M
+                });
+                if continuous_feature {
+                    continue;
+                }
+            }
+            let x0 = x.saturating_sub(RADIUS);
+            let x1 = (x + RADIUS + 1).min(w);
+            win.clear();
+            for ny in y0..y1 {
+                for nx in x0..x1 {
+                    let nv = src[ny * w + nx];
+                    if nv.is_finite() {
+                        win.push(nv);
+                    }
+                }
+            }
+            if win.is_empty() {
+                continue;
+            }
+            let mid = win.len() / 2;
+            let (_, med, _) = win.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+            if !v.is_finite() || (v - *med).abs() > MEDIAN_THRESH_M {
+                elevs[y * w + x] = *med;
+            }
+        }
+    }
+}
+
 fn decode_tile_png(png_bytes: &[u8], z: u8, tx: u32, ty: u32) -> Result<Vec<f32>, IngestError> {
     let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
         .map_err(|e| IngestError::Dem(format!("PNG decode failed for {z}/{tx}/{ty}: {e}")))?;
@@ -55,6 +121,7 @@ fn decode_tile_png(png_bytes: &[u8], z: u8, tx: u32, ty: u32) -> Result<Vec<f32>
     for px in rgb.pixels() {
         elevs.push(decode_terrarium_rgb(px[0], px[1], px[2]));
     }
+    despike_dem_tile(&mut elevs, TILE_SIZE, TILE_SIZE);
     Ok(elevs)
 }
 
@@ -235,4 +302,56 @@ pub fn build_dem_grid(
     }
 
     Ok(DemGrid::new(sw.x, sw.y, cell_size_m, cols, rows, elevations_m)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn despike_removes_terrarium_ringing_craters_and_preserves_slopes() {
+        let (w, h) = (32, 32);
+        // Smooth linear mountain slope rising 10m per pixel (~25% grade at 40m pixels -> real hills)
+        let mut grid = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                grid[y * w + x] = 100.0 + (x as f32) * 10.0;
+            }
+        }
+        let clean = grid.clone();
+        // Inject a 3x3 coastal ringing crater (-1450m / +1076m like Odesa tile 12/2398/1449)
+        grid[15 * w + 15] = -1450.0;
+        grid[15 * w + 16] = 1076.0;
+        grid[16 * w + 15] = -486.0;
+        grid[16 * w + 16] = 460.0;
+
+        despike_dem_tile(&mut grid, w, h);
+
+        // Ringing crater pixels must be snapped back near the true slope (~250..260m)
+        for &(y, x) in &[(15, 15), (15, 16), (16, 15), (16, 16)] {
+            assert!(
+                (grid[y * w + x] - clean[y * w + x]).abs() <= 20.0,
+                "corrupt pixel ({y},{x}) not despiked: got {}, expected ~{}",
+                grid[y * w + x],
+                clean[y * w + x]
+            );
+        }
+        // Genuine mountain slope pixels far from the spike remain untouched
+        assert!((grid[5 * w + 28] - clean[5 * w + 28]).abs() < 1e-4);
+
+        // Steep V-shaped river valley (25 m/px walls, 0m floor along Y) must NOT invert into a ridge!
+        let mut valley = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                valley[y * w + x] = ((x as isize - 16).abs() as f32) * 25.0;
+            }
+        }
+        let valley_clean = valley.clone();
+        despike_dem_tile(&mut valley, w, h);
+        assert!(
+            (valley[16 * w + 16] - valley_clean[16 * w + 16]).abs() < 1e-4,
+            "valley floor must stay 0m, got {}",
+            valley[16 * w + 16]
+        );
+    }
 }

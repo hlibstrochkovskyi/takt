@@ -9,7 +9,10 @@ pub const NUM_ROUTING_PERIODS: usize = 6;
 pub struct SimConfig {
     /// Number of day-to-day equilibrium iterations (MSA smoothing + bounded replanning).
     pub equilibrium_iters: u32,
-    /// Seconds a vehicle waits at head of a full downstream queue before anti-gridlock forced move.
+    /// Use unlimited upstream storage but retain every link's discharge capacity.
+    #[serde(default)]
+    pub point_queues: bool,
+    /// Legacy input. FIFO events never bypass capacity after a timeout.
     pub stuck_time_s: u32,
     /// Maximum number of individual trips exported into GPU `TripsLayer` binary buffer.
     pub max_visual_trips: usize,
@@ -57,6 +60,7 @@ impl Default for SimConfig {
     fn default() -> Self {
         Self {
             equilibrium_iters: 6,
+            point_queues: false,
             stuck_time_s: 25,
             max_visual_trips: 24_000,
             seed: 42,

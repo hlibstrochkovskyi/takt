@@ -555,15 +555,33 @@ export function MapCanvas() {
     };
   }, [setMapCenter, setFollowAgent]);
 
-  // Respond to camera jump requests
+  // Respond to camera jump & smooth place-search flight requests
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !cameraJumpTarget) return;
-    map.flyTo({
-      center: [cameraJumpTarget.lon, cameraJumpTarget.lat],
-      zoom: cameraJumpTarget.zoom,
-      duration: 900,
-    });
+    map.stop();
+    const easeInOutCubic = (t: number) =>
+      t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+    if (cameraJumpTarget.smooth) {
+      map.flyTo({
+        center: [cameraJumpTarget.lon, cameraJumpTarget.lat],
+        zoom: cameraJumpTarget.zoom,
+        curve: 1.45,
+        speed: 1.05,
+        minZoom: 3,
+        maxDuration: 2600,
+        essential: true,
+        easing: easeInOutCubic,
+      });
+    } else {
+      map.flyTo({
+        center: [cameraJumpTarget.lon, cameraJumpTarget.lat],
+        zoom: cameraJumpTarget.zoom,
+        duration: 950,
+        essential: true,
+        easing: easeInOutCubic,
+      });
+    }
   }, [cameraJumpTarget]);
 
   // Sync 3D buildings visibility & X-Ray translucency on MapLibre basemap

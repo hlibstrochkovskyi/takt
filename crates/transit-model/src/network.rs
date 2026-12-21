@@ -78,15 +78,21 @@ impl ServiceProfile {
         }
     }
 
-    /// Total daily directional departures in one direction across all 3 service periods.
+    /// Integrate the active timetable over a half-open interval within the service day.
+    pub fn departures_between(&self, start: u32, end: u32) -> f32 {
+        let bounds = [0, 19800, 23400, 34200, 57600, 68400, 82800, 86400];
+        bounds
+            .windows(2)
+            .filter_map(|w| {
+                let duration = end.min(w[1]).saturating_sub(start.max(w[0]));
+                self.headway_at_s(w[0])
+                    .map(|hw| duration as f32 / hw as f32)
+            })
+            .sum()
+    }
+
     pub fn daily_departures_per_dir(&self) -> f32 {
-        let peak_deps = (6.0 * 3600.0) / (self.peak_headway_s.max(30) as f32);
-        let offpeak_deps = (11.5 * 3600.0) / (self.offpeak_headway_s.max(30) as f32);
-        let night_deps = match self.night_headway_s {
-            Some(nh) => (6.5 * 3600.0) / (nh.max(60) as f32),
-            None => 0.0,
-        };
-        peak_deps + offpeak_deps + night_deps
+        self.departures_between(0, 86400)
     }
 }
 
@@ -155,82 +161,159 @@ pub struct TransitLine {
     pub service: ServiceProfile,
     pub depot_id: Option<DepotId>,
     pub has_turnback_sidings: bool,
+    /// Peak cycle before recovery and spares, computed with the scenario road times.
+    #[serde(default)]
+    pub planning_cycle_s: Option<f32>,
+    /// One directional service pattern. Each run stores [arrival, departure]
+    /// in seconds from midnight at each stop. Empty for frequency-based lines.
+    #[serde(default)]
+    pub timetable: Vec<Vec<[u32; 2]>>,
 }
 
 impl TransitLine {
-    /// Estimates travel time in seconds along a directed surface edge list (including dwells).
-    fn surface_edges_time_s(&self, world: &CityWorld, edges: &[EdgeId], num_stops: usize) -> f32 {
+    /// Cumulative stop times shared by routing, depot sizing and economics.
+    /// Road delay is incremental to the vehicle's own running time. A queue
+    /// on one segment cannot slow down a passenger riding another segment.
+    pub fn direction_times_s(
+        &self,
+        world: &CityWorld,
+        stops: &[Station],
+        reverse: bool,
+        road_time: impl Fn(usize) -> f32,
+    ) -> Vec<f32> {
+        let (ids, edges) = if reverse {
+            (&self.reverse_stops, &self.reverse_edges)
+        } else {
+            (&self.forward_stops, &self.forward_edges)
+        };
         let spec = self.mode.spec();
-        let mut total = 0.0f32;
-        let num_e = world.graph.num_edges();
-        for &e in edges {
-            let ei = e.as_usize();
-            if ei >= num_e {
-                continue;
+        let mut times = vec![0.; ids.len()];
+        if !reverse && !self.timetable.is_empty() && ids.len() >= 2 {
+            let mut valid_runs = 0u32;
+            for run in &self.timetable {
+                if run.len() != ids.len() {
+                    continue;
+                }
+                valid_runs += 1;
+                for (i, t) in run.iter().enumerate().skip(1) {
+                    times[i] += t[0].saturating_sub(run[0][1]) as f32;
+                }
             }
-            let road_v = world.graph.edge_max_speed_mps[ei].min(spec.cruise_speed_mps);
-            let green = if self.tsp_enabled {
-                (world.graph.edge_green_ratio[ei] + 0.35).min(1.0)
-            } else {
-                world.graph.edge_green_ratio[ei]
-            };
-            let signal_delay = if green < 0.99 {
-                (1.0 - green) * 14.0
-            } else {
-                0.0
-            };
-            total += world.graph.edge_length_m[ei] / road_v.max(2.0) + signal_delay;
+            if valid_runs > 0 {
+                let inv = 1.0 / (valid_runs as f32);
+                for t in times.iter_mut().skip(1) {
+                    *t *= inv;
+                }
+                return times;
+            }
         }
-        total + (num_stops.saturating_sub(1) as f32) * spec.dwell_time_s
+        if ids.len() < 2 {
+            return times;
+        }
+        let g = &world.graph;
+        let mut next = 1;
+        let mut running = 0.;
+        if self.mode != TransitMode::Metro {
+            for &edge in edges {
+                let e = edge.as_usize();
+                if e >= g.num_edges() {
+                    continue;
+                }
+                let speed = g.edge_max_speed_mps[e].min(spec.cruise_speed_mps).max(0.5);
+                let green =
+                    (g.edge_green_ratio[e] + if self.tsp_enabled { 0.35 } else { 0. }).min(1.);
+                let delay = if self.dedicated_lane && g.edge_lanes[e] >= 2 {
+                    0.
+                } else if self.dedicated_lane
+                    && matches!(self.mode, TransitMode::Tram | TransitMode::Brt)
+                {
+                    // Dedicated tram/BRT reservation along 1-lane-mapped divided avenues or
+                    // signalized junctions suffers bounded intersection friction (<= 1 cycle)
+                    // rather than sitting indefinitely in residential car spillback queues.
+                    ((road_time(e) - g.free_flow_time_s(edge)).max(0.) * 0.20).min(35.0)
+                } else {
+                    (road_time(e) - g.free_flow_time_s(edge)).max(0.)
+                };
+                running += g.edge_length_m[e] / speed + (1. - green) * 14. + delay;
+                if next < ids.len()
+                    && stops
+                        .get(ids[next].as_usize())
+                        .is_some_and(|s| s.snapped_node == g.edge_targets[e])
+                {
+                    times[next] = running + next as f32 * spec.dwell_time_s;
+                    next += 1;
+                }
+            }
+        }
+        if next == ids.len() {
+            times[next - 1] = running + (next - 1) as f32 * spec.dwell_time_s;
+            return times;
+        }
+        // Unsnapped shapes retain the full routed time, apportioned by
+        // stop spacing. Metro and lines without shapes use kinematics.
+        let mut weight = 0.;
+        for (i, pair) in ids.windows(2).enumerate() {
+            if let (Some(a), Some(b)) =
+                (stops.get(pair[0].as_usize()), stops.get(pair[1].as_usize()))
+            {
+                let d = a.xy.distance_to(b.xy);
+                weight += if running > 0. {
+                    d.max(0.01)
+                } else {
+                    kinematic_segment_time_s(d, &spec, None)
+                };
+            }
+            times[i + 1] = weight;
+        }
+        let scale = if running > 0. && weight > 0. {
+            running / weight
+        } else {
+            1.
+        };
+        for (i, t) in times.iter_mut().enumerate() {
+            *t = *t * scale + i as f32 * spec.dwell_time_s;
+        }
+        times
     }
 
-    /// Estimates one-way run time in seconds under free-flow conditions (including dwells).
     pub fn free_flow_one_way_time_s(&self, world: &CityWorld, stops: &[Station]) -> f32 {
-        let spec = self.mode.spec();
-        if self.mode == TransitMode::Metro {
-            let mut total = 0.0f32;
-            for w in self.forward_stops.windows(2) {
-                let (Some(sa), Some(sb)) =
-                    (stops.get(w[0].as_usize()), stops.get(w[1].as_usize()))
-                else {
-                    continue;
-                };
-                total += kinematic_segment_time_s(sa.xy.distance_to(sb.xy), &spec, None)
-                    + spec.dwell_time_s;
-            }
-            total
-        } else if !self.forward_edges.is_empty() {
-            self.surface_edges_time_s(world, &self.forward_edges, self.forward_stops.len())
-        } else {
-            // Fallback straight-line kinematic estimate
-            let mut total = 0.0f32;
-            for w in self.forward_stops.windows(2) {
-                let (Some(sa), Some(sb)) =
-                    (stops.get(w[0].as_usize()), stops.get(w[1].as_usize()))
-                else {
-                    continue;
-                };
-                let dist = sa.xy.distance_to(sb.xy) * 1.25;
-                total += kinematic_segment_time_s(dist, &spec, None) + spec.dwell_time_s;
-            }
-            total
-        }
+        self.direction_times_s(world, stops, false, |_| 0.)
+            .last()
+            .copied()
+            .unwrap_or(0.)
     }
 
-    /// True directional round-trip free-flow running time (seconds) accounting for actual
-    /// `forward_edges + reverse_edges` rather than blindly doubling the forward direction!
+    fn cycle_s(&self, world: &CityWorld, stops: &[Station], tt: &[f32]) -> f32 {
+        let duration = |reverse| {
+            self.direction_times_s(world, stops, reverse, |e| tt.get(e).copied().unwrap_or(0.))
+                .last()
+                .copied()
+                .unwrap_or(0.)
+        };
+        duration(false) + if self.is_loop { 0. } else { duration(true) }
+    }
+
     pub fn round_trip_free_flow_time_s(&self, world: &CityWorld, stops: &[Station]) -> f32 {
-        let fwd_s = self.free_flow_one_way_time_s(world, stops);
-        if self.is_loop {
-            return fwd_s;
-        }
-        if self.mode != TransitMode::Metro && !self.reverse_edges.is_empty() {
-            let rev_s =
-                self.surface_edges_time_s(world, &self.reverse_edges, self.reverse_stops.len());
-            fwd_s + rev_s
-        } else {
-            2.0 * fwd_s
-        }
+        self.cycle_s(world, stops, &[])
+    }
+
+    pub fn peak_cycle_s(
+        &self,
+        world: &CityWorld,
+        stops: &[Station],
+        period_tt: &[Vec<f32>],
+    ) -> f32 {
+        [1, 3]
+            .into_iter()
+            .filter_map(|p| period_tt.get(p))
+            .map(|tt| self.cycle_s(world, stops, tt))
+            .reduce(f32::max)
+            .unwrap_or_else(|| self.round_trip_free_flow_time_s(world, stops))
+    }
+
+    pub fn planning_round_trip_s(&self, world: &CityWorld, stops: &[Station]) -> f32 {
+        self.planning_cycle_s
+            .unwrap_or_else(|| self.round_trip_free_flow_time_s(world, stops))
     }
 
     /// One-way physical route length in meters.
@@ -258,7 +341,7 @@ impl TransitLine {
     /// True directional round-trip operating length in meters (`forward + reverse` for surface modes).
     pub fn round_trip_length_m(&self, world: &CityWorld, stops: &[Station]) -> f32 {
         let fwd = self.one_way_length_m(world, stops);
-        if self.is_loop {
+        if self.is_loop || self.reverse_stops.is_empty() {
             return fwd;
         }
         if self.mode != TransitMode::Metro && !self.reverse_edges.is_empty() {
@@ -277,6 +360,27 @@ impl TransitLine {
     /// accounting for 12% terminal layover recovery and maintenance spare ratio!
     pub fn fleet_requirement_from_round_trip(&self, round_trip_time_s: f32) -> (u32, u32) {
         let spec = self.mode.spec();
+        if !self.timetable.is_empty() {
+            // Minimum simultaneous scheduled runs, without assuming interlining
+            // or inventing a return trip for a directional GTFS pattern.
+            let mut events = Vec::new();
+            for run in &self.timetable {
+                if let (Some(first), Some(last)) = (run.first(), run.last()) {
+                    events.push((first[1], 1i32));
+                    events.push((last[0].max(first[1] + 1), -1));
+                }
+            }
+            events.sort_unstable();
+            let (mut active, mut peak) = (0, 0);
+            for (_, delta) in events {
+                active += delta;
+                peak = peak.max(active);
+            }
+            return (
+                peak as u32,
+                (peak as f32 * (1. + spec.spare_fleet_ratio)).ceil() as u32,
+            );
+        }
         let cycle_s = round_trip_time_s * (1.0 + spec.recovery_ratio);
         let peak_h = self.service.peak_headway_s.max(spec.min_headway_s) as f32;
         let peak_veh = (cycle_s / peak_h).ceil().max(1.0) as u32;
@@ -411,12 +515,26 @@ fn snap_with_scc_mask(
     required_access: AccessMask,
     in_scc: Option<&[bool]>,
 ) -> NodeId {
+    snap_with_scc_mask_opts(world, xy, required_access, in_scc, false)
+}
+
+fn snap_with_scc_mask_opts(
+    world: &CityWorld,
+    xy: MetersXY,
+    required_access: AccessMask,
+    in_scc: Option<&[bool]>,
+    prefer_arterial: bool,
+) -> NodeId {
     let g = &world.graph;
     let n = g.num_nodes();
     if n == 0 {
         return NodeId::new(0);
     }
 
+    let mut best_scc_art_bidir = NodeId::new(0);
+    let mut best_scc_art_bidir_d2 = f32::INFINITY;
+    let mut best_scc_bidir = NodeId::new(0);
+    let mut best_scc_bidir_d2 = f32::INFINITY;
     let mut best_scc_pub = NodeId::new(0);
     let mut best_scc_pub_d2 = f32::INFINITY;
     let mut best_scc = NodeId::new(0);
@@ -433,15 +551,49 @@ fn snap_with_scc_mask(
             best_any = NodeId::new(u as u32);
         }
         let mut has_acc = false;
-        let mut has_public = false;
+        let mut has_urban_public = false;
+        let mut has_urban_bidir = false;
+        let mut has_arterial_bidir = false;
+        let mut distinct_urban_nbrs = 0u32;
+        let mut first_nbr = NodeId::INVALID;
         for e in g.outgoing_edge_range(NodeId::new(u as u32)) {
             if g.edge_access[e].intersects(required_access) {
                 has_acc = true;
-                if (g.edge_road_class[e] as u8) <= (core_types::RoadClass::Residential as u8) {
-                    has_public = true;
+                let rc = g.edge_road_class[e];
+                // Public urban streets where transit stops & pedestrians can legally board
+                // (strictly excluding limited-access Motorways and Trunks!)
+                let is_arterial = matches!(
+                    rc,
+                    core_types::RoadClass::Primary
+                        | core_types::RoadClass::Secondary
+                        | core_types::RoadClass::Tertiary
+                );
+                let is_urban = is_arterial
+                    || matches!(
+                        rc,
+                        core_types::RoadClass::Residential | core_types::RoadClass::LivingStreet
+                    );
+                if is_urban {
+                    has_urban_public = true;
+                    let tgt = g.edge_targets[e];
+                    if first_nbr == NodeId::INVALID {
+                        first_nbr = tgt;
+                        distinct_urban_nbrs = 1;
+                    } else if tgt != first_nbr {
+                        distinct_urban_nbrs = distinct_urban_nbrs.saturating_add(1);
+                    }
+                    if g.edge_twins[e].is_valid() {
+                        has_urban_bidir = true;
+                        if is_arterial {
+                            has_arterial_bidir = true;
+                        }
+                    }
                 }
             }
         }
+        // Reject degree-1 dead-end cul-de-sacs from preferred bidirectional snapping so transit
+        // lines NEVER enter a dead-end stub and force a 180° U-turn at an anchor!
+        let is_through = distinct_urban_nbrs >= 2;
         if has_acc {
             if d2 < best_match_d2 {
                 best_match_d2 = d2;
@@ -453,9 +605,17 @@ fn snap_with_scc_mask(
                         best_scc_d2 = d2;
                         best_scc = NodeId::new(u as u32);
                     }
-                    if has_public && d2 < best_scc_pub_d2 {
+                    if has_urban_public && d2 < best_scc_pub_d2 {
                         best_scc_pub_d2 = d2;
                         best_scc_pub = NodeId::new(u as u32);
+                    }
+                    if has_urban_bidir && is_through && d2 < best_scc_bidir_d2 {
+                        best_scc_bidir_d2 = d2;
+                        best_scc_bidir = NodeId::new(u as u32);
+                    }
+                    if has_arterial_bidir && is_through && d2 < best_scc_art_bidir_d2 {
+                        best_scc_art_bidir_d2 = d2;
+                        best_scc_art_bidir = NodeId::new(u as u32);
                     }
                 }
             }
@@ -463,6 +623,19 @@ fn snap_with_scc_mask(
     }
 
     if in_scc.is_some() {
+        if prefer_arterial {
+            // Corridor anchor mode (optimizer only): prefer bidirectional through-arterials
+            // (Primary/Secondary/Tertiary, deg >= 2) within 240m, then any bidirectional through
+            // urban street within 200m, so auto-generated corridors run smoothly on boulevards.
+            if best_scc_art_bidir_d2 <= 240.0 * 240.0 {
+                return best_scc_art_bidir;
+            }
+            if best_scc_bidir_d2 <= 200.0 * 200.0 {
+                return best_scc_bidir;
+            }
+        }
+        // Manual & GTFS stop snapping: stay faithfully on the nearest public-street SCC node
+        // so hand-drawn stops and imported GTFS platforms are never dragged 200m+ away!
         if best_scc_pub_d2.is_finite() {
             return best_scc_pub;
         }
@@ -511,6 +684,15 @@ pub fn route_surface_edges(
     mode: TransitMode,
     stop_nodes: &[NodeId],
 ) -> Option<Vec<EdgeId>> {
+    route_surface_edges_with_preference(world, mode, stop_nodes, None)
+}
+
+fn route_surface_edges_with_preference(
+    world: &CityWorld,
+    mode: TransitMode,
+    stop_nodes: &[NodeId],
+    preferred_edges: Option<&std::collections::HashSet<EdgeId>>,
+) -> Option<Vec<EdgeId>> {
     if stop_nodes.len() < 2 {
         return Some(Vec::new());
     }
@@ -526,11 +708,12 @@ pub fn route_surface_edges(
     #[derive(Clone, Copy)]
     struct Item {
         cost: f32,
-        node: usize,
+        /// Directed incoming-edge state (`0..m`), or `m` for the segment start state at `s`.
+        state: usize,
     }
     impl PartialEq for Item {
         fn eq(&self, other: &Self) -> bool {
-            self.cost.to_bits() == other.cost.to_bits() && self.node == other.node
+            self.cost.to_bits() == other.cost.to_bits() && self.state == other.state
         }
     }
     impl Eq for Item {}
@@ -539,7 +722,7 @@ pub fn route_surface_edges(
             other
                 .cost
                 .total_cmp(&self.cost)
-                .then_with(|| other.node.cmp(&self.node))
+                .then_with(|| other.state.cmp(&self.state))
         }
     }
     impl PartialOrd for Item {
@@ -548,14 +731,27 @@ pub fn route_surface_edges(
         }
     }
 
+    let m = g.num_edges();
+    let start_state = m;
     let mut full_edges = Vec::new();
-    // Generation-stamped goal-directed A* (admissible Euclidean lower bound since grade_pen>=1, width_pen>=1)
-    // Eliminates O(N) `dist.fill(INFINITY)` resets per stop pair and prunes away-from-goal nodes (5-15x faster!).
-    let mut dist = vec![f32::INFINITY; n];
-    let mut seen_gen = vec![0u32; n];
-    let mut parent_e = vec![EdgeId::INVALID; n];
+    let mut prev_seg_edge: Option<EdgeId> = None;
+    // Generation-stamped edge-state A* (`0..m` = arrived via directed edge `e`, `m` = start at `s`).
+    // Admissible and optimal for turn-dependent costs & U-turn bans because each incoming edge
+    // carries its own independent label and can never be pruned by a worse-turning approach!
+    let mut dist = vec![f32::INFINITY; m + 1];
+    let mut seen_gen = vec![0u32; m + 1];
+    let mut parent_state = vec![u32::MAX; m + 1];
     let mut heap = BinaryHeap::with_capacity(256);
     let mut gen = 0u32;
+
+    let edge_dir = |e: usize| -> Option<(f32, f32)> {
+        let a = g.node_xy[g.edge_sources[e].as_usize()];
+        let b = g.node_xy[g.edge_targets[e].as_usize()];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = (dx * dx + dy * dy).sqrt();
+        (len > 1e-3).then_some((dx / len, dy / len))
+    };
 
     for w in stop_nodes.windows(2) {
         if !w[0].is_valid() || !w[1].is_valid() {
@@ -571,44 +767,101 @@ pub fn route_surface_edges(
         }
         let t_xy = g.node_xy[t];
 
-        // Two-pass A*:
-        // Pass 1 strictly skips edges exceeding `spec.max_grade_pct` so a short illegal steep
-        // shortcut can NEVER beat a legal-grade detour.
-        // Pass 2 (fallback ONLY if disconnected in the legal-grade subgraph) allows over-grade
-        // edges with a heavy 50x penalty so manual placement on steep hills still validates cleanly.
-        let mut found = false;
-        for strict_grade in [true, false] {
+        // Two-pass edge-state A*:
+        // Pass 1 strictly skips edges exceeding `spec.max_grade_pct` and immediate 180° U-turns
+        // so a short illegal steep/hairpin shortcut can NEVER beat a clean arterial route.
+        // Pass 2 (fallback ONLY if disconnected in the strict subgraph) allows them with heavy penalties
+        // so manual placement on steep hills or dead-end spurs still validates cleanly.
+        let mut found_state: Option<usize> = None;
+        for strict_pass in [true, false] {
             gen = gen.wrapping_add(1);
             if gen == 0 {
                 seen_gen.fill(0);
                 gen = 1;
             }
             heap.clear();
-            seen_gen[s] = gen;
-            dist[s] = 0.0;
+            seen_gen[start_state] = gen;
+            dist[start_state] = 0.0;
+            parent_state[start_state] = u32::MAX;
             heap.push(Item {
                 cost: g.node_xy[s].distance_to(t_xy),
-                node: s,
+                state: start_state,
             });
 
-            while let Some(Item { cost: f_u, node: u }) = heap.pop() {
+            while let Some(Item {
+                cost: f_u,
+                state: st,
+            }) = heap.pop()
+            {
+                let u = if st == start_state {
+                    s
+                } else {
+                    g.edge_targets[st].as_usize()
+                };
                 if u == t {
-                    found = true;
+                    found_state = Some(st);
                     break;
                 }
-                let du = dist[u];
+                let du = dist[st];
                 let h_u = g.node_xy[u].distance_to(t_xy);
                 if f_u > du + h_u + 1e-3 {
                     continue;
                 }
+                let incoming_e = if st == start_state {
+                    prev_seg_edge
+                } else {
+                    Some(EdgeId::new(st as u32))
+                };
+                let in_dir = incoming_e.and_then(|pe| edge_dir(pe.as_usize()));
+
                 for e in g.outgoing_edge_range(NodeId::new(u as u32)) {
                     if !g.edge_access[e].intersects(req_mask) {
                         continue;
                     }
                     let over_grade = g.edge_max_grade_pct[e] > spec.max_grade_pct;
-                    if strict_grade && over_grade {
+                    if strict_pass && over_grade {
                         continue;
                     }
+                    let is_uturn = incoming_e.is_some_and(|pe| {
+                        let pe_idx = pe.as_usize();
+                        g.edge_twins[e] == pe || g.edge_sources[pe_idx] == g.edge_targets[e]
+                    });
+                    if strict_pass && is_uturn {
+                        continue;
+                    }
+                    let turn_pen_m = if is_uturn {
+                        450.0
+                    } else if let (Some((ux, uy)), Some((vx, vy))) = (in_dir, edge_dir(e)) {
+                        let dot = (ux * vx + uy * vy).clamp(-1.0, 1.0);
+                        // On strict pass for Tram/BRT, forbid extreme acute hairpins (>120°, dot < -0.50)
+                        // so edge-state A* routes smoothly around arterial corners instead of tight switchbacks!
+                        if strict_pass
+                            && matches!(mode, TransitMode::Tram | TransitMode::Brt)
+                            && dot < -0.50
+                        {
+                            continue;
+                        }
+                        if dot < -0.25 {
+                            // Acute switchback (> 104° deflection): strongly avoid for surface rail/BRT
+                            match mode {
+                                TransitMode::Tram => 280.0,
+                                TransitMode::Brt => 180.0,
+                                _ => 60.0,
+                            }
+                        } else if dot < 0.25 {
+                            // ~90° intersection turn: gentle preference for continuing straight on arterials
+                            match mode {
+                                TransitMode::Tram => 45.0,
+                                TransitMode::Brt => 25.0,
+                                _ => 10.0,
+                            }
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+
                     let v = g.edge_targets[e].as_usize();
                     let grade_pen = if over_grade { 50.0 } else { 1.0 };
                     let width_pen = if g.edge_width_m[e] < spec.min_road_width_m {
@@ -638,45 +891,56 @@ pub fn route_surface_edges(
                         }
                         _ => 2.5,
                     };
-                    let step = g.edge_length_m[e] * grade_pen * width_pen * class_pen;
+                    let off_corridor_pen = match preferred_edges {
+                        Some(pref) if !pref.contains(&EdgeId::new(e as u32)) => 1.25,
+                        _ => 1.0,
+                    };
+                    let step =
+                        g.edge_length_m[e] * grade_pen * width_pen * class_pen * off_corridor_pen
+                            + turn_pen_m;
                     let cand = du + step;
-                    let cur_v = if seen_gen[v] == gen {
-                        dist[v]
+                    let cur_e = if seen_gen[e] == gen {
+                        dist[e]
                     } else {
                         f32::INFINITY
                     };
-                    if cand < cur_v {
-                        seen_gen[v] = gen;
-                        dist[v] = cand;
-                        parent_e[v] = EdgeId::new(e as u32);
+                    if cand < cur_e {
+                        seen_gen[e] = gen;
+                        dist[e] = cand;
+                        parent_state[e] = st as u32;
                         let h_v = g.node_xy[v].distance_to(t_xy);
                         heap.push(Item {
                             cost: cand + h_v,
-                            node: v,
+                            state: e,
                         });
                     }
                 }
             }
-            if found {
+            if found_state.is_some() {
                 break;
             }
         }
 
-        if !found {
+        let Some(mut cur_st) = found_state else {
             return None;
-        }
+        };
 
         let mut seg = Vec::new();
-        let mut cur = t;
-        while cur != s {
-            let e = parent_e[cur];
-            if !e.is_valid() {
+        while cur_st != start_state {
+            if cur_st >= m {
                 return None;
             }
-            seg.push(e);
-            cur = g.edge_sources[e.as_usize()].as_usize();
+            seg.push(EdgeId::new(cur_st as u32));
+            let prev = parent_state[cur_st];
+            if prev == u32::MAX {
+                return None;
+            }
+            cur_st = prev as usize;
         }
         seg.reverse();
+        if let Some(&last_e) = seg.last() {
+            prev_seg_edge = Some(last_e);
+        }
         full_edges.extend(seg);
     }
 
@@ -696,6 +960,9 @@ pub struct PrecomputedLineTemplate {
     pub mode: TransitMode,
     pub stop_xy: Vec<MetersXY>,
     pub stop_nodes: Vec<NodeId>,
+    /// Ordered stop nodes along `reverse_edges`: reuses exact `stop_nodes` on 2-way streets,
+    /// and pairs opposite-carriageway platform nodes on divided boulevards / one-way couplets.
+    pub reverse_stop_nodes: Vec<NodeId>,
     pub forward_edges: Vec<EdgeId>,
     pub reverse_edges: Vec<EdgeId>,
     pub length_m: f32,
@@ -730,6 +997,7 @@ pub fn precompute_auto_spaced_line(
     if mode == TransitMode::Metro {
         // Build smooth Metro stations along anchor polyline at ~850m spacing, preserving every anchor
         let mut stop_xy = Vec::new();
+        let mut is_anchor = Vec::new();
         for (seg_idx, w) in anchors.windows(2).enumerate() {
             let d = w[0].distance_to(w[1]);
             if d < 120.0 {
@@ -737,6 +1005,7 @@ pub fn precompute_auto_spaced_line(
             }
             if seg_idx == 0 || stop_xy.is_empty() {
                 stop_xy.push(w[0]);
+                is_anchor.push(true);
             }
             let n_segs = ((d / target_spacing_m).round() as usize).clamp(1, 10);
             for k in 1..=n_segs {
@@ -745,17 +1014,75 @@ pub fn precompute_auto_spaced_line(
                     w[0].x + t * (w[1].x - w[0].x),
                     w[0].y + t * (w[1].y - w[0].y),
                 );
-                if stop_xy
-                    .last()
-                    .map(|p| p.distance_to(pt) >= 350.0)
-                    .unwrap_or(true)
+                let is_end_anchor = k == n_segs;
+                if is_end_anchor
+                    || stop_xy
+                        .last()
+                        .map(|p| p.distance_to(pt) >= 350.0)
+                        .unwrap_or(true)
                 {
-                    stop_xy.push(pt);
+                    if is_end_anchor
+                        && !is_anchor.last().copied().unwrap_or(false)
+                        && stop_xy
+                            .last()
+                            .map(|p| p.distance_to(pt) < 180.0)
+                            .unwrap_or(false)
+                    {
+                        // Replace nearby infill (never another anchor!) so hub transfers stay pinned!
+                        *stop_xy.last_mut().unwrap() = pt;
+                        *is_anchor.last_mut().unwrap() = true;
+                    } else {
+                        stop_xy.push(pt);
+                        is_anchor.push(is_end_anchor);
+                    }
                 }
             }
         }
         if stop_xy.len() < 2 {
             return None;
+        }
+        // Smooth sharp interior non-anchor corners on 3+ anchor Metro spines (Chaikin relaxation
+        // only at non-anchor vertices whose raw deflection would violate R >= 250m) so curved
+        // demand axes remain tunnelable WITHOUT drifting interchange stations off hubs!
+        if stop_xy.len() >= 3 {
+            for _ in 0..2 {
+                let mut adjusted = stop_xy.clone();
+                let mut changed = false;
+                for i in 1..(stop_xy.len() - 1) {
+                    if is_anchor[i] {
+                        continue;
+                    }
+                    let v1x = stop_xy[i].x - stop_xy[i - 1].x;
+                    let v1y = stop_xy[i].y - stop_xy[i - 1].y;
+                    let v2x = stop_xy[i + 1].x - stop_xy[i].x;
+                    let v2y = stop_xy[i + 1].y - stop_xy[i].y;
+                    let l1 = (v1x * v1x + v1y * v1y).sqrt();
+                    let l2 = (v2x * v2x + v2y * v2y).sqrt();
+                    if l1 > 1.0 && l2 > 1.0 {
+                        let cos_t = ((v1x * v2x + v1y * v2y) / (l1 * l2)).clamp(-1.0, 1.0);
+                        if cos_t < 0.9999 {
+                            let chord = 0.5 * l1.min(l2);
+                            let r = chord
+                                * ((1.0 + cos_t).max(0.0) / (1.0 - cos_t).max(1e-6)).sqrt();
+                            if r < spec.min_curve_radius_m {
+                                adjusted[i] = MetersXY::new(
+                                    0.25 * stop_xy[i - 1].x
+                                        + 0.50 * stop_xy[i].x
+                                        + 0.25 * stop_xy[i + 1].x,
+                                    0.25 * stop_xy[i - 1].y
+                                        + 0.50 * stop_xy[i].y
+                                        + 0.25 * stop_xy[i + 1].y,
+                                );
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                stop_xy = adjusted;
+                if !changed {
+                    break;
+                }
+            }
         }
         let length_m: f32 = stop_xy.windows(2).map(|w| w[0].distance_to(w[1])).sum();
         let snap_mask = AccessMask::WALK | AccessMask::CAR;
@@ -782,10 +1109,12 @@ pub fn precompute_auto_spaced_line(
             }
         }
         let geometry_clean = min_r >= spec.min_curve_radius_m - 1.0;
+        let reverse_stop_nodes: Vec<NodeId> = stop_nodes.iter().rev().copied().collect();
         return Some(PrecomputedLineTemplate {
             mode,
             stop_xy,
             stop_nodes,
+            reverse_stop_nodes,
             forward_edges: Vec::new(),
             reverse_edges: Vec::new(),
             length_m,
@@ -809,7 +1138,7 @@ pub fn precompute_auto_spaced_line(
 
     let mut anchor_nodes: Vec<NodeId> = Vec::with_capacity(anchors.len());
     for &xy in anchors {
-        let nd = snap_with_scc_mask(world, xy, snap_mask, scc_ref);
+        let nd = snap_with_scc_mask_opts(world, xy, snap_mask, scc_ref, true);
         if nd.is_valid() && anchor_nodes.last().copied() != Some(nd) {
             anchor_nodes.push(nd);
         }
@@ -863,29 +1192,24 @@ pub fn precompute_auto_spaced_line(
         .filter_map(|(i, &(_, _, is_a))| is_a.then_some(i))
         .collect();
 
-    let node_score = |nid: NodeId| -> f32 {
+    let node_score = |ci: usize| -> f32 {
+        let nid = chain[ci].0;
         let u = nid.as_usize();
         let catch = node_catchment
             .and_then(|c| c.get(u).copied())
             .unwrap_or(0.0);
-        // Strongly prefer bidirectional intersections so reverse-direction routing avoids one-way detours!
+        // Strongly prefer stops lying directly on bidirectional forward-corridor edges!
+        let on_bidir_corridor = ci > 0
+            && ci < forward_edges.len()
+            && g.edge_twins[forward_edges[ci - 1].as_usize()].is_valid()
+            && g.edge_twins[forward_edges[ci].as_usize()].is_valid();
         let mut car_outs = 0u32;
-        let mut has_bidir = false;
         for e in g.outgoing_edge_range(nid) {
             if g.edge_access[e].intersects(snap_mask) {
                 car_outs += 1;
-                let v = g.edge_targets[e];
-                if !has_bidir {
-                    for e2 in g.outgoing_edge_range(v) {
-                        if g.edge_targets[e2] == nid && g.edge_access[e2].intersects(snap_mask) {
-                            has_bidir = true;
-                            break;
-                        }
-                    }
-                }
             }
         }
-        catch + (car_outs as f32) * 30.0 + if has_bidir { 600.0 } else { 0.0 }
+        catch + (car_outs as f32) * 30.0 + if on_bidir_corridor { 2500.0 } else { 0.0 }
     };
 
     for seg in anchor_positions.windows(2) {
@@ -910,7 +1234,7 @@ pub fn precompute_auto_spaced_line(
                 for ci in (i0 + 1)..i1 {
                     let cd = chain[ci].1;
                     if (cd - target_d).abs() <= win_half {
-                        let sc = node_score(chain[ci].0) - (cd - target_d).abs() * 0.15;
+                        let sc = node_score(ci) - (cd - target_d).abs() * 0.15;
                         if sc > best_sc {
                             best_sc = sc;
                             best_idx = Some(ci);
@@ -945,10 +1269,61 @@ pub fn precompute_auto_spaced_line(
         return None;
     }
 
-    // Route reverse edges directly through `rev_stop_nodes` so BOTH directions visit every stop cleanly!
-    let mut rev_stop_nodes = stop_nodes.clone();
-    rev_stop_nodes.reverse();
-    let reverse_edges = route_surface_edges(world, mode, &rev_stop_nodes)?;
+    // Construct the return path cleanly along the exact same arterial corridor:
+    // 1. If every forward edge has a valid opposite twin with mode access (pure 2-way arterial),
+    //    mirror the twin chain directly in O(L) with 0m lateral offset and identical smooth geometry.
+    // 2. Otherwise (divided boulevards, downtown one-way couplets, roundabouts), route continuously
+    //    between reversed anchors (skipping 1-way intermediate hub carriageways) with a 1.25x
+    //    off-corridor penalty on non-twin edges so A* stays glued to 2-way sections while gliding
+    //    smoothly onto the paired inbound carriageway without intermediate stop-locking U-turns!
+    let mode_req_mask = match mode {
+        TransitMode::Bus | TransitMode::Brt => AccessMask::BUS | AccessMask::CAR,
+        TransitMode::Tram => AccessMask::TRAM | AccessMask::BUS | AccessMask::CAR,
+        TransitMode::Metro => snap_mask,
+    };
+    let all_twins_valid = forward_edges.iter().all(|&e| {
+        let tw = g.edge_twins[e.as_usize()];
+        tw.is_valid() && g.edge_access[tw.as_usize()].intersects(mode_req_mask)
+    });
+    let reverse_edges = if all_twins_valid {
+        forward_edges
+            .iter()
+            .rev()
+            .map(|&e| g.edge_twins[e.as_usize()])
+            .collect::<Vec<_>>()
+    } else {
+        let preferred_twins: std::collections::HashSet<EdgeId> = forward_edges
+            .iter()
+            .filter_map(|&e| {
+                let tw = g.edge_twins[e.as_usize()];
+                (tw.is_valid() && g.edge_access[tw.as_usize()].intersects(mode_req_mask))
+                    .then_some(tw)
+            })
+            .collect();
+        let mut rev_anchors: Vec<NodeId> = Vec::with_capacity(anchor_positions.len());
+        for (k, &ci) in anchor_positions.iter().enumerate().rev() {
+            let nid = chain[ci].0;
+            let is_endpoint = k == 0 || k + 1 == anchor_positions.len();
+            let on_bidir_corridor = ci > 0
+                && ci < forward_edges.len()
+                && g.edge_twins[forward_edges[ci - 1].as_usize()].is_valid()
+                && g.edge_twins[forward_edges[ci].as_usize()].is_valid();
+            if is_endpoint || on_bidir_corridor {
+                if rev_anchors.last().copied() != Some(nid) {
+                    rev_anchors.push(nid);
+                }
+            }
+        }
+        if rev_anchors.len() < 2 {
+            return None;
+        }
+        route_surface_edges_with_preference(
+            world,
+            mode,
+            &rev_anchors,
+            Some(&preferred_twins),
+        )?
+    };
     if reverse_edges.is_empty() {
         return None;
     }
@@ -958,15 +1333,91 @@ pub fn precompute_auto_spaced_line(
         reverse_length_m += g.edge_length_m[ei];
         max_grade = max_grade.max(g.edge_max_grade_pct[ei]);
     }
-    // Reject extreme one-way loop detours (e.g., 1.8km forward vs 34km reverse on one-way perimeters!)
-    if reverse_length_m > cum_d * 1.45 {
+    // Reject extreme one-way loop detours in either direction (e.g. 1.8km forward vs 3.5km reverse!)
+    if reverse_length_m > cum_d * 1.45 || cum_d > reverse_length_m * 1.45 {
+        return None;
+    }
+    // Project outbound stops monotonically onto the actual `reverse_edges` node chain FIRST,
+    // then verify BOTH reverse-edge proximity AND actual paired inbound platform distances
+    // (supports divided boulevards and 250–340m civic rings while rejecting 400m+ one-way detours
+    // or stops whose monotonic platform pairing drifts far away!).
+    let mut rev_chain: Vec<NodeId> = Vec::with_capacity(reverse_edges.len() + 1);
+    rev_chain.push(g.edge_sources[reverse_edges[0].as_usize()]);
+    for &e in &reverse_edges {
+        rev_chain.push(g.edge_targets[e.as_usize()]);
+    }
+    let mut reverse_stop_nodes: Vec<NodeId> = Vec::with_capacity(stop_nodes.len());
+    let mut rev_cursor = 0usize;
+    let rev_last = rev_chain.len() - 1;
+    let mut sum_pair_offset_m = 0.0f32;
+    let mut max_pair_offset_m = 0.0f32;
+    for i in (0..stop_nodes.len()).rev() {
+        let chosen_pos = if i + 1 == stop_nodes.len() {
+            0
+        } else if i == 0 {
+            rev_last
+        } else {
+            let fwd_nid = stop_nodes[i];
+            let sxy = stop_xy[i];
+            if let Some(rel) = rev_chain[rev_cursor..=rev_last]
+                .iter()
+                .position(|&n| n == fwd_nid)
+            {
+                rev_cursor + rel
+            } else {
+                let mut best_pos = rev_cursor;
+                let mut best_d2 = f32::INFINITY;
+                for (pos, &rn) in rev_chain.iter().enumerate().skip(rev_cursor) {
+                    let d2 = g.node_xy[rn.as_usize()].distance_sq(sxy);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_pos = pos;
+                    }
+                }
+                best_pos
+            }
+        };
+        rev_cursor = chosen_pos;
+        let rn = rev_chain[chosen_pos];
+        let pair_d = g.node_xy[rn.as_usize()].distance_to(stop_xy[i]);
+        max_pair_offset_m = max_pair_offset_m.max(pair_d);
+        sum_pair_offset_m += pair_d;
+        if reverse_stop_nodes.last().copied() != Some(rn) {
+            reverse_stop_nodes.push(rn);
+        }
+    }
+    if reverse_stop_nodes.len() < 2 {
+        return None;
+    }
+    let mean_pair_offset_m = sum_pair_offset_m / (stop_xy.len().max(1) as f32);
+    if max_pair_offset_m > 360.0 || mean_pair_offset_m > 140.0 {
         return None;
     }
 
-    // Check surface chord curvature on the actual forward street polyline (Warning only, matches validator.rs!)
-    let poly: Vec<MetersXY> = chain.iter().map(|&(nd, _, _)| g.node_xy[nd.as_usize()]).collect();
-    let (min_r, _) = crate::validator::min_surface_chord_radius_m(&poly, 30.0);
+    // Check surface chord curvature on BOTH directions using actual street geometry (matches validator.rs!)
+    let mut min_r = f32::INFINITY;
+    for edges in [&forward_edges, &reverse_edges] {
+        let mut poly: Vec<MetersXY> = Vec::new();
+        for &eid in edges {
+            let ei = eid.as_usize();
+            if ei >= g.num_edges() {
+                continue;
+            }
+            let p0 = world.geometry.point_offsets[ei] as usize;
+            let p1 = world.geometry.point_offsets[ei + 1] as usize;
+            for (k, &pt) in world.geometry.points_xy[p0..p1].iter().enumerate() {
+                if k == 0 && !poly.is_empty() {
+                    continue;
+                }
+                poly.push(pt);
+            }
+        }
+        let (r, _) = crate::validator::min_surface_chord_radius_m(&poly, 30.0);
+        min_r = min_r.min(r);
+    }
     let grade_ok = max_grade <= spec.max_grade_pct + 0.05;
+    let hard_min_r = crate::validator::surface_hard_curve_error_radius_m(mode);
+    let hard_curve_ok = min_r >= hard_min_r;
     let curve_ok = min_r >= spec.min_curve_radius_m;
     let mut warnings = 0u32;
     if !curve_ok {
@@ -980,17 +1431,49 @@ pub fn precompute_auto_spaced_line(
         mode,
         stop_xy,
         stop_nodes,
+        reverse_stop_nodes,
         forward_edges,
         reverse_edges,
         length_m: cum_d,
         max_grade_pct: max_grade,
         min_curve_radius_m: min_r,
-        geometry_clean: grade_ok,
+        geometry_clean: grade_ok && hard_curve_ok,
         warning_count: warnings,
     })
 }
 
 impl TransitNetwork {
+    /// Reprice service using the simulated peaks without expanding authored depots.
+    /// Returns required vehicles including spares and the number lacking assigned space.
+    pub fn update_peak_fleet(&mut self, world: &CityWorld, tt: &[Vec<f32>]) -> (u32, u32) {
+        let mut available: BTreeMap<_, _> = self
+            .depots
+            .iter()
+            .map(|d| ((d.id.0, d.mode as u8), d.capacity_vehicles))
+            .collect();
+        let mut total = 0u32;
+        let mut missing = 0u32;
+        for line in &mut self.lines {
+            let time = line.peak_cycle_s(world, &self.stops, tt);
+            line.planning_cycle_s = Some(time);
+            let (_, need) = line.fleet_requirement_from_round_trip(time);
+            total = total.saturating_add(need);
+            if let Some(cap) = line
+                .depot_id
+                .and_then(|id| available.get_mut(&(id.0, line.mode as u8)))
+            {
+                missing = missing.saturating_add(need.saturating_sub(*cap));
+                *cap = cap.saturating_sub(need);
+            } else if !matches!(
+                line.lock_state,
+                LockState::ExistingEditable | LockState::ExistingLocked
+            ) {
+                missing = missing.saturating_add(need);
+            }
+        }
+        (total, missing)
+    }
+
     /// Adds a new line from clicked/specified waypoints, automatically snapping stops,
     /// computing 3D Metro vertical alignment (with >=7m crossing separation!) or street edges,
     /// Checks structural index consistency of stops, lines, edges, and transfers against `world`.
@@ -1021,6 +1504,20 @@ impl TransitNetwork {
         }
 
         for line in &self.lines {
+            if !line.timetable.is_empty()
+                && (!line.reverse_stops.is_empty()
+                    || line.timetable.iter().any(|run| {
+                        run.len() != line.forward_stops.len()
+                            || run.len() < 2
+                            || run.iter().any(|t| t[0] > t[1] || t[1] >= 172800)
+                            || run.windows(2).any(|w| w[0][1] > w[1][0])
+                    }))
+            {
+                return Err(TransitError::InvalidNetwork(format!(
+                    "invalid stop times for '{}'",
+                    line.name
+                )));
+            }
             if line.forward_stops.len() > u16::MAX as usize
                 || line.reverse_stops.len() > u16::MAX as usize
             {
@@ -1179,6 +1676,34 @@ impl TransitNetwork {
         color: Option<[u8; 3]>,
         rebuild_transfers_now: bool,
     ) -> Option<LineId> {
+        self.add_directional_line(
+            world,
+            name,
+            mode,
+            waypoints,
+            dedicated_lane,
+            tsp_enabled,
+            lock_state,
+            color,
+            rebuild_transfers_now,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_directional_line(
+        &mut self,
+        world: &CityWorld,
+        name: String,
+        mode: TransitMode,
+        waypoints: &[MetersXY],
+        dedicated_lane: bool,
+        tsp_enabled: bool,
+        lock_state: LockState,
+        color: Option<[u8; 3]>,
+        rebuild_transfers_now: bool,
+        bidirectional: bool,
+    ) -> Option<LineId> {
         if waypoints.len() < 2 {
             return None;
         }
@@ -1218,8 +1743,23 @@ impl TransitNetwork {
 
         // Validate surface street connectivity in BOTH directions BEFORE mutating `self.stops`!
         let (forward_edges, reverse_edges) = if mode.spec().uses_road_network {
+            let has_distinct = stop_nodes.windows(2).any(|w| w[0] != w[1]);
+            if !has_distinct {
+                return None;
+            }
             let fwd = route_surface_edges(world, mode, &stop_nodes)?;
-            let rev = route_surface_edges(world, mode, &rev_nodes)?;
+            if fwd.is_empty() {
+                return None;
+            }
+            let rev = if bidirectional {
+                let r = route_surface_edges(world, mode, &rev_nodes)?;
+                if r.is_empty() {
+                    return None;
+                }
+                r
+            } else {
+                Vec::new()
+            };
             (fwd, rev)
         } else {
             (Vec::new(), Vec::new())
@@ -1250,7 +1790,11 @@ impl TransitNetwork {
             forward_stops.push(stop_id);
         }
 
-        let mut reverse_stops = forward_stops.clone();
+        let mut reverse_stops = if bidirectional {
+            forward_stops.clone()
+        } else {
+            Vec::new()
+        };
         reverse_stops.reverse();
 
         // Auto-link to an existing depot of the same mode if present
@@ -1273,6 +1817,8 @@ impl TransitNetwork {
             service: ServiceProfile::default_for(mode),
             depot_id,
             has_turnback_sidings: true,
+            planning_cycle_s: None,
+            timetable: Vec::new(),
         });
 
         if rebuild_transfers_now {
@@ -1298,6 +1844,9 @@ impl TransitNetwork {
     ) -> Option<LineId> {
         let num_nodes = world.graph.num_nodes();
         let num_edges = world.graph.num_edges();
+        if tpl.mode.spec().uses_road_network && (num_nodes == 0 || num_edges == 0) {
+            return None;
+        }
         if tpl.stop_xy.len() < 2
             || tpl.stop_xy.len() != tpl.stop_nodes.len()
             || tpl
@@ -1305,6 +1854,13 @@ impl TransitNetwork {
                 .iter()
                 .any(|p| !p.x.is_finite() || !p.y.is_finite())
             || (num_nodes > 0 && tpl.stop_nodes.iter().any(|n| n.as_usize() >= num_nodes))
+            || (!tpl.reverse_stop_nodes.is_empty()
+                && (tpl.reverse_stop_nodes.len() < 2
+                    || (num_nodes > 0
+                        && tpl
+                            .reverse_stop_nodes
+                            .iter()
+                            .any(|n| n.as_usize() >= num_nodes))))
             || tpl
                 .forward_edges
                 .iter()
@@ -1357,8 +1913,35 @@ impl TransitNetwork {
             });
             forward_stops.push(stop_id);
         }
-        let mut reverse_stops = forward_stops.clone();
-        reverse_stops.reverse();
+        let reverse_stops: Vec<StopId> = if tpl.reverse_stop_nodes.is_empty()
+            || mode == TransitMode::Metro
+        {
+            forward_stops.iter().rev().copied().collect()
+        } else {
+            let mut rev_ids = Vec::with_capacity(tpl.reverse_stop_nodes.len());
+            for (r_idx, &rev_nid) in tpl.reverse_stop_nodes.iter().enumerate() {
+                if let Some(pos) = tpl.stop_nodes.iter().position(|&fnid| fnid == rev_nid) {
+                    rev_ids.push(forward_stops[pos]);
+                } else {
+                    let stop_id = StopId::new(self.stops.len() as u32);
+                    let xy = world.graph.node_xy[rev_nid.as_usize()];
+                    let surface_elev_m = world.dem.sample(xy);
+                    self.stops.push(Station {
+                        id: stop_id,
+                        name: format!("{name} #R{}", r_idx + 1),
+                        xy,
+                        surface_elev_m,
+                        platform_elev_m: surface_elev_m,
+                        snapped_node: rev_nid,
+                        mode,
+                        vertical_access_s: station_vertical_access_s(mode, 0.0),
+                        is_park_and_ride: false,
+                    });
+                    rev_ids.push(stop_id);
+                }
+            }
+            rev_ids
+        };
 
         self.lines.push(TransitLine {
             id: line_id,
@@ -1377,6 +1960,8 @@ impl TransitNetwork {
             service: ServiceProfile::default_for(mode),
             depot_id: None,
             has_turnback_sidings: true,
+            planning_cycle_s: None,
+            timetable: Vec::new(),
         });
         Some(line_id)
     }
@@ -1519,4 +2104,49 @@ impl TransitNetwork {
         }
         self.transfers = seen.into_values().collect();
     }
+}
+
+#[test]
+fn fleet_uses_peak_directional_delay_and_keeps_authored_depots_fixed() {
+    let city = core_types::synthetic::build_grid_city(6, 400.);
+    let mut net = TransitNetwork::default();
+    let points = [0, 2, 5].map(|i| city.graph.node_xy[i]);
+    let depot = net.add_depot_raw(&city, "D".into(), TransitMode::Bus, points[0], 1, true);
+    net.add_line_from_waypoints(
+        &city,
+        "B".into(),
+        TransitMode::Bus,
+        &points,
+        false,
+        false,
+        LockState::Proposed,
+        None,
+    )
+    .unwrap();
+    net.lines[0].depot_id = Some(depot);
+    let line = &net.lines[0];
+    let free = line.round_trip_free_flow_time_s(&city, &net.stops);
+    let mut tt = vec![vec![0.; city.graph.num_edges()]; 6];
+    let last = *line.reverse_edges.last().unwrap();
+    tt[3][last.as_usize()] = city.graph.free_flow_time_s(last) + 1200.;
+    let peak = line.peak_cycle_s(&city, &net.stops, &tt);
+    assert!((peak - free - 1200.).abs() < 0.01);
+    let expected = line.fleet_requirement_from_round_trip(peak).1;
+    assert!(expected > line.fleet_requirement_from_round_trip(free).1);
+    assert_eq!(net.update_peak_fleet(&city, &tt), (expected, expected - 1));
+    assert_eq!(net.depots[0].capacity_vehicles, 1);
+    assert_eq!(net.lines[0].planning_round_trip_s(&city, &net.stops), peak);
+}
+
+#[test]
+fn service_capacity_splits_at_actual_peak_and_service_boundaries() {
+    let service = ServiceProfile {
+        peak_headway_s: 300,
+        offpeak_headway_s: 600,
+        night_headway_s: None,
+    };
+    assert_eq!(service.departures_between(0, 21600), 3.);
+    assert_eq!(service.departures_between(21600, 36000), 42.);
+    assert_eq!(service.departures_between(79200, 86400), 6.);
+    assert_eq!(service.daily_departures_per_dir(), 141.);
 }

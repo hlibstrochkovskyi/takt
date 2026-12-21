@@ -60,9 +60,15 @@ enum Commands {
     Inspect {
         #[arg(long)]
         id: Uuid,
+        /// Also inspect discovered transit hubs & per-mode corridor feasibility diagnostics
+        #[arg(long, default_value_t = false)]
+        corridors: bool,
     },
     /// Run deterministic demand generation and 24-hour mesoscopic traffic simulation
     Simulate {
+        /// Keep discharge capacity but allow unlimited queue storage.
+        #[arg(long)]
+        point_queues: bool,
         #[arg(long)]
         id: Uuid,
         #[arg(long, default_value_t = 60_000)]
@@ -74,6 +80,15 @@ enum Commands {
     },
     /// Run multi-objective Lock & Optimize (optionally guided by a trained .onnx / .json RL policy)
     Optimize {
+        /// Compare the baseline and every shortlisted network using the same 24h simulation.
+        #[arg(long, default_value_t = 0)]
+        verify_iters: u32,
+        /// Load an exported .city file instead of the local catalog.
+        #[arg(long, conflicts_with = "id")]
+        bundle: Option<PathBuf>,
+        /// Keep discharge capacity but allow unlimited queue storage.
+        #[arg(long)]
+        point_queues: bool,
         /// Cached city UUID (omit to use canonical synthetic benchmark city)
         #[arg(long)]
         id: Option<Uuid>,
@@ -121,6 +136,9 @@ enum Commands {
     },
     /// Benchmark EVERY subsystem end-to-end (demand, baseline sim, multimodal transit sim, isochrones, optimizer, RL, binary export)
     BenchAll {
+        /// Keep discharge capacity but allow unlimited queue storage.
+        #[arg(long)]
+        point_queues: bool,
         /// Cached city UUID (omit to benchmark Instant Demo Sandbox City)
         #[arg(long)]
         id: Option<Uuid>,
@@ -279,7 +297,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Inspect { id } => {
+        Commands::Inspect { id, corridors } => {
             let t0 = Instant::now();
             let world = store.load_city(id)?;
             let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -320,8 +338,82 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 world.water_bodies.len(),
                 world.gateways.len()
             );
+            if corridors {
+                let pop = demand_gen::estimate_realistic_population(&world);
+                let dem = demand_gen::generate_demand(
+                    &world,
+                    &demand_gen::DemandConfig {
+                        population: pop,
+                        ..Default::default()
+                    },
+                )?;
+                let fast_ctx = sim_engine::FastEvalContext::build(
+                    &world,
+                    &dem,
+                    sim_engine::SimConfig::default(),
+                    None,
+                );
+                let flows = fast_ctx.baseline_car_edge_flows(world.graph.num_edges());
+                let (corrs, hubs) = transit_opt::corridors::discover_candidate_corridors_with_flows(
+                    &world,
+                    &dem,
+                    Some(&flows),
+                    48,
+                );
+                println!("Discovered hubs ({}):", hubs.len());
+                for (hi, h) in hubs.iter().enumerate() {
+                    let ll = world.meta.proj.to_lon_lat(*h);
+                    println!("  Hub {hi}: ({:.5}, {:.5})  xy=({:.0}, {:.0})", ll.lat, ll.lon, h.x, h.y);
+                }
+                let scc = transit_model::compute_surface_scc_mask(&world);
+                println!("Corridors ({}):", corrs.len());
+                for mode in [
+                    transit_model::TransitMode::Bus,
+                    transit_model::TransitMode::Brt,
+                    transit_model::TransitMode::Tram,
+                    transit_model::TransitMode::Metro,
+                ] {
+                    let (mut role_skip, mut none_cnt, mut clean_cnt, mut grade_fail, mut curve_fail) =
+                        (0u32, 0u32, 0u32, 0u32, 0u32);
+                    let mut min_rs = Vec::new();
+                    for c in &corrs {
+                        if !transit_opt::corridors::corridor_role_allows_mode(c.role, mode) {
+                            role_skip += 1;
+                            continue;
+                        }
+                        let anchors = c.anchors();
+                        match transit_model::precompute_auto_spaced_line(
+                            &world,
+                            mode,
+                            &anchors,
+                            Some(&scc),
+                            None,
+                        ) {
+                            None => none_cnt += 1,
+                            Some(tpl) => {
+                                min_rs.push(tpl.min_curve_radius_m);
+                                if tpl.geometry_clean {
+                                    clean_cnt += 1;
+                                } else {
+                                    if tpl.max_grade_pct > mode.spec().max_grade_pct + 0.05 {
+                                        grade_fail += 1;
+                                    } else {
+                                        curve_fail += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    min_rs.sort_by(|a, b| a.total_cmp(b));
+                    let med_r = min_rs.get(min_rs.len() / 2).copied().unwrap_or(0.0);
+                    println!(
+                        "  {mode:?}: clean={clean_cnt}, none={none_cnt}, grade_fail={grade_fail}, curve_fail={curve_fail}, role_skip={role_skip} | median_min_R={med_r:.1}m"
+                    );
+                }
+            }
         }
         Commands::Simulate {
+            point_queues,
             id,
             population,
             iters,
@@ -353,6 +445,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let s_cfg = sim_engine::SimConfig {
                 equilibrium_iters: iters,
+                point_queues,
                 seed,
                 ..Default::default()
             };
@@ -361,18 +454,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             let out = sim_engine::run_meso_simulation(&world, &demand, &s_cfg, None, Some(progress))?;
             let m = &out.metrics;
-            println!("\n=== 24h Equilibrium KPIs ===");
-            println!("Total Trips:     {}", m.total_trips);
+            println!("\n=== 24h Simulation ===");
+            println!(
+                "Trips {} · completed {} · active {} · deferred {} · unreachable {}",
+                m.total_trips,
+                m.completed_trips(),
+                m.active_at_midnight,
+                m.deferred_trips,
+                m.unreachable_trips
+            );
             println!(
                 "Mode Share:      Car {:.1}% ({}) | Walk {:.1}% ({})",
                 m.car_share_pct, m.car_trips, m.walk_share_pct, m.walk_trips
             );
             println!(
-                "Travel Time:     Avg {:.1} min | P50 {:.1} min | P90 {:.1} min",
+                "Completed trips: Avg {:.1} min | P50 {:.1} min | P90 {:.1} min",
                 m.avg_travel_time_min, m.p50_travel_time_min, m.p90_travel_time_min
             );
             println!(
-                "Car Network:     Avg {:.1} km/h | Congestion +{:.1}% | VKT {:.0} km | Gridlock rel {}",
+                "Car Network:     Avg {:.1} km/h | Congestion +{:.1}% | VKT {:.0} km | Queue exchanges {}",
                 m.avg_car_speed_kmh,
                 m.congestion_index * 100.0,
                 m.total_vkt_km,
@@ -384,6 +484,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Optimize {
+            verify_iters,
+            bundle,
+            point_queues,
             id,
             population,
             iters,
@@ -397,9 +500,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let budget_mode = parse_budget_mode(max_capex_m, max_opex_m)?;
             let modes = parse_allowed_modes(allowed_modes.as_deref())?;
 
-            let world = match id {
-                Some(uid) => store.load_city(uid)?,
-                None => core_types::synthetic::build_grid_city(8, 500.0),
+            let world = match (bundle, id) {
+                (Some(path), _) => city_store::load_city_bundle(&path)?,
+                (_, Some(uid)) => store.load_city(uid)?,
+                _ => core_types::synthetic::build_grid_city(8, 500.0),
             };
             let demand = demand_gen::generate_demand(
                 &world,
@@ -434,12 +538,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             };
             let base = transit_model::TransitNetwork::default();
+            let sim_cfg = sim_engine::SimConfig {
+                point_queues,
+                equilibrium_iters: verify_iters.max(1),
+                transit_fare_usd: if opt_cfg.econ.include_farebox_revenue {
+                    opt_cfg.econ.fare_per_boarding_usd as f32
+                } else {
+                    0.0
+                },
+                max_visual_trips: 0,
+                seed,
+                ..Default::default()
+            };
+            let cache = (verify_iters > 0).then(|| {
+                sim_engine::SimRouterCache::build(
+                    &world,
+                    sim_cfg.walk_speed_mps,
+                    sim_cfg.max_walk_dist_m,
+                )
+            });
+            let simulate = |net| {
+                sim_engine::run_meso_simulation_with_transit_and_cache(
+                    &world,
+                    &demand,
+                    net,
+                    &sim_cfg,
+                    cache.as_ref(),
+                    None,
+                    None,
+                )
+            };
+            let reference = if verify_iters > 0 {
+                Some(simulate(None)?)
+            } else {
+                None
+            };
+            let reference_times = reference.as_ref().map(|r| r.xray.completed_times());
+            if let Some(r) = &reference {
+                println!("Baseline 24h · {} · completed {}/{} · active {} · deferred {} · unreachable {}",
+                    if point_queues {"point queues"} else {"spillback"},r.metrics.completed_trips(),
+                    r.metrics.total_trips,r.metrics.active_at_midnight,r.metrics.deferred_trips,r.metrics.unreachable_trips);
+            }
             let res = transit_opt::optimize_transit_network_with_policy(
                 &world,
                 &demand,
                 &base,
-                sim_engine::SimConfig::default(),
-                None,
+                sim_cfg.clone(),
+                reference.as_ref().map(|r| r.period_road_tt.as_slice()),
                 &opt_cfg,
                 loaded_policy.as_ref(),
                 None,
@@ -450,13 +595,101 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 res.evaluated_candidates, res.feasible_candidates, res.duration_ms
             );
             for alt in &res.alternatives {
+                let mut m_cnt = 0usize;
+                let mut t_cnt = 0usize;
+                let mut brt_cnt = 0usize;
+                let mut b_cnt = 0usize;
+                for l in &alt.network.lines {
+                    match l.mode {
+                        transit_model::TransitMode::Metro => m_cnt += 1,
+                        transit_model::TransitMode::Tram => t_cnt += 1,
+                        transit_model::TransitMode::Brt => brt_cnt += 1,
+                        transit_model::TransitMode::Bus => b_cnt += 1,
+                    }
+                }
                 println!(
-                    "  #{:<2} {:<30} | {}",
-                    alt.id, alt.label, alt.summary
+                    "  #{:<2} {:<30} | {} | FastCO2 {:+.2}kt [M:{} T:{} BRT:{} B:{}]",
+                    alt.id,
+                    alt.label,
+                    alt.summary,
+                    alt.economics.annual_co2_saved_tons / 1000.0,
+                    m_cnt,
+                    t_cnt,
+                    brt_cnt,
+                    b_cnt
                 );
+                if alt.network.lines.is_empty() {
+                    continue;
+                }
+                if let (Some(a), Some(times)) = (&reference, &reference_times) {
+                    let result = simulate(Some(&alt.network))?;
+                    let m = &result.metrics;
+                    let mut net = alt.network.clone();
+                    let (fleet, shortfall) = net.update_peak_fleet(&world, &result.period_road_tt);
+                    let (n, avg, p90) = result.xray.paired_times(times, demand.trips.agent_scale);
+                    let economics = econ_model::evaluate_economics(
+                        &world,
+                        &net,
+                        &opt_cfg.econ,
+                        m.fare_journeys(),
+                        a.metrics.total_vkt_km - m.total_vkt_km,
+                    );
+                    let validation = transit_model::validate_transit_network(&world, &net);
+                    println!(
+                        "     24h · PT {:.2}% · car {:.1} km/h · active {} · deferred {} · unreachable {} · fleet {} · shortfall {}",
+                        m.transit_share_pct,
+                        m.avg_car_speed_kmh,
+                        m.active_at_midnight,
+                        m.deferred_trips,
+                        m.unreachable_trips,
+                        fleet,
+                        shortfall
+                    );
+                    if let (Some(mean), Some(tail)) = (avg, p90) {
+                        println!(
+                            "     {} matched trips · mean {:+.2} min · P90 {:+.2} min · peakLoad {:.0}% · denied {}",
+                            n,
+                            mean,
+                            tail,
+                            m.peak_crowding_ratio * 100.0,
+                            m.denied_boardings
+                        );
+                    }
+                    println!(
+                        "     CAPEX ${:.1}M · OPEX ${:.1}M · CO2 {:+.2}kt/yr · within budget {} · errors {} · warnings {}",
+                        economics.capex_total_m,
+                        economics.annual_opex_m,
+                        economics.annual_co2_saved_tons / 1000.0,
+                        economics.within_budget,
+                        validation.error_count,
+                        validation.warning_count
+                    );
+                    let mut line_strs: Vec<String> = Vec::with_capacity(net.lines.len());
+                    for l in &net.lines {
+                        let ls = m.line_ridership.iter().find(|s| s.line_id == l.id);
+                        let riders = ls.map(|s| s.daily_boardings).unwrap_or(0);
+                        let load = ls.map(|s| s.peak_load_factor * 100.0).unwrap_or(0.0);
+                        let hw_s = l.service.peak_headway_s;
+                        let hw_lbl = if hw_s % 60 == 0 {
+                            format!("{}m", hw_s / 60)
+                        } else {
+                            format!("{:.1}m", hw_s as f32 / 60.0)
+                        };
+                        line_strs.push(format!(
+                            "{}({:.1}km/{}:{}/{:.0}%)",
+                            l.name,
+                            l.one_way_length_m(&world, &net.stops) / 1000.0,
+                            hw_lbl,
+                            riders,
+                            load
+                        ));
+                    }
+                    println!("     lines: {}", line_strs.join(", "));
+                }
             }
         }
         Commands::BenchAll {
+            point_queues,
             id,
             population,
             iters,
@@ -496,6 +729,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 3. Baseline Car + Walk 24h Equilibrium Sim (cold build of `SimRouterCache`, reused for MultiModal!)
             let sim_cfg = sim_engine::SimConfig {
                 equilibrium_iters: iters,
+                point_queues,
                 seed,
                 ..Default::default()
             };
@@ -516,7 +750,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             let base_ms = t_base.elapsed().as_secs_f64() * 1000.0;
             println!(
-                "3. Baseline 24h Sim ({} it):  {:>8.1} ms | Car {:.1}% | Walk {:.1}% | Avg {:.1}m | {:.1} km/h | Gridlock {}",
+                "3. Baseline 24h Sim ({} it):  {:>8.1} ms | Car {:.1}% | Walk {:.1}% | Avg {:.1}m | {:.1} km/h | Queue exchanges {}",
                 iters,
                 base_ms,
                 base_sim.metrics.car_share_pct,
@@ -564,7 +798,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             // Pick the richest multi-modal transit alternative (highest line count) for full 24h Transit+RAPTOR sim!
-            let transit_net = opt_res
+            let mut transit_net = opt_res
                 .alternatives
                 .iter()
                 .max_by_key(|a| a.network.lines.len())
@@ -631,13 +865,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // 7. Validation + Economics + Binary GPU Export (URTL + URTR)
             let t_val = Instant::now();
+            transit_net.update_peak_fleet(&world, &mm_sim.period_road_tt);
             let val = transit_model::validate_transit_network(&world, &transit_net);
             let econ = econ_model::evaluate_economics(
                 &world,
                 &transit_net,
                 &econ_model::EconConfig::default(),
-                mm_sim.metrics.transit_trips,
-                (base_sim.metrics.total_vkt_km - mm_sim.metrics.total_vkt_km).max(0.0),
+                mm_sim.metrics.fare_journeys(),
+                base_sim.metrics.total_vkt_km - mm_sim.metrics.total_vkt_km,
             );
             let val_ms = t_val.elapsed().as_secs_f64() * 1000.0;
             let t_bin = Instant::now();

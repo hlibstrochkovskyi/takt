@@ -65,6 +65,21 @@ fn sample_polyline_at_s(pts: &[MetersXY], cum_s: &[f32], target_s: f32) -> Meter
 /// - Exact `R = 0.0m` on 180° collinear reversals (immune to `f32::tan(pi/2)` sign flip!).
 /// - Clamps cleanly near polyline endpoints so sharp turns near termini are never skipped.
 /// - Eliminates false-positive `2m` radii from 1–4m OSM crosswalk/intersection digitization nodes.
+/// Hard curve-radius error threshold on raw 30m-chord OSM street centerlines.
+///
+/// An isolated 90° urban arterial intersection measures `0.5 * 30 * cot(45°) = 15m` on raw
+/// OSM centerlines even though real trams/BRTs curve smoothly across the intersection box
+/// (BOStrab urban tram turns). Genuine acute hairpins (>103°), U-turns (0m), and tight
+/// S-chicanes fall below these thresholds and remain hard engineering errors.
+#[inline]
+pub(crate) fn surface_hard_curve_error_radius_m(mode: TransitMode) -> f32 {
+    match mode {
+        TransitMode::Tram => 12.0,
+        TransitMode::Brt => 10.0,
+        _ => 0.0,
+    }
+}
+
 pub(crate) fn min_surface_chord_radius_m(pts: &[MetersXY], chord_m: f32) -> (f32, Option<MetersXY>) {
     if pts.len() < 3 {
         return (f32::INFINITY, None);
@@ -103,7 +118,16 @@ pub(crate) fn min_surface_chord_radius_m(pts: &[MetersXY], chord_m: f32) -> (f32
             let cos_t = ((ux * vx + uy * vy) / (a * b)).clamp(-1.0, 1.0);
             if cos_t <= 0.9992 {
                 let cot_half = ((1.0 + cos_t).max(0.0) / (1.0 - cos_t).max(1e-6)).sqrt();
-                let r = 0.5 * half * cot_half;
+                // Near line termini where `half` shrinks below `eff_chord`, normalize non-reversal
+                // turns (`cos_t >= -0.50`, <=120°) to `eff_chord` so an ordinary 90° terminal street
+                // corner isn't scaled into a fake hard error, while genuine reversals (>120°) still
+                // measure their exact tiny radius!
+                let norm_half = if half < eff_chord && cos_t >= -0.50 {
+                    eff_chord
+                } else {
+                    half
+                };
+                let r = 0.5 * norm_half * cot_half;
                 if r < min_r {
                     min_r = r;
                     worst_xy = Some(p1);
@@ -202,24 +226,27 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
         }
 
         // Physical minimum headway across ALL active service periods (signaling & turnback ceiling)
-        let active_headways = [
-            ("peak", Some(line.service.peak_headway_s)),
-            ("off-peak", Some(line.service.offpeak_headway_s)),
-            ("night", line.service.night_headway_s),
-        ];
-        for (label, hw_opt) in active_headways {
-            if let Some(hw) = hw_opt {
-                if hw < spec.min_headway_s {
-                    issues.push(EngineeringIssue {
-                        severity: IssueSeverity::Error,
-                        code: "HEADWAY_BELOW_SIGNAL_LIMIT".into(),
-                        message: format!(
-                            "Line '{}' {} headway {}s is below {:?} signaling limit ({}s)",
-                            line.name, label, hw, line.mode, spec.min_headway_s
-                        ),
-                        line_id: Some(line.id),
-                        xy: None,
-                    });
+        // for frequency-based lines (timetabled lines are governed directly by their schedule).
+        if line.timetable.is_empty() {
+            let active_headways = [
+                ("peak", Some(line.service.peak_headway_s)),
+                ("off-peak", Some(line.service.offpeak_headway_s)),
+                ("night", line.service.night_headway_s),
+            ];
+            for (label, hw_opt) in active_headways {
+                if let Some(hw) = hw_opt {
+                    if hw < spec.min_headway_s {
+                        issues.push(EngineeringIssue {
+                            severity: IssueSeverity::Error,
+                            code: "HEADWAY_BELOW_SIGNAL_LIMIT".into(),
+                            message: format!(
+                                "Line '{}' {} headway {}s is below {:?} signaling limit ({}s)",
+                                line.name, label, hw, line.mode, spec.min_headway_s
+                            ),
+                            line_id: Some(line.id),
+                            xy: None,
+                        });
+                    }
                 }
             }
         }
@@ -236,48 +263,68 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
             });
         }
 
-        // Station spacing & horizontal curve radius checks
+        // Station spacing & horizontal curve radius checks (check reverse_stops too when paired
+        // inbound platforms differ from a simple reversal of forward_stops!)
         let stop_xys: Vec<MetersXY> = line
             .forward_stops
             .iter()
             .filter_map(|sid| net.stops.get(sid.as_usize()).map(|s| s.xy))
             .collect();
+        let rev_distinct = !line.reverse_stops.is_empty()
+            && (line.reverse_stops.len() != line.forward_stops.len()
+                || line
+                    .reverse_stops
+                    .iter()
+                    .zip(line.forward_stops.iter().rev())
+                    .any(|(a, b)| a != b));
+        let rev_stop_xys: Vec<MetersXY> = if rev_distinct {
+            line.reverse_stops
+                .iter()
+                .filter_map(|sid| net.stops.get(sid.as_usize()).map(|s| s.xy))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        for (i, w) in stop_xys.windows(2).enumerate() {
-            let d = w[0].distance_to(w[1]);
-            if d < spec.min_station_spacing_m * 0.75 {
-                issues.push(EngineeringIssue {
-                    severity: IssueSeverity::Warning,
-                    code: "STATIONS_TOO_CLOSE".into(),
-                    message: format!(
-                        "Line '{}' stops {}–{} are only {:.0}m apart (recommended >= {:.0}m)",
-                        line.name,
-                        i + 1,
-                        i + 2,
-                        d,
-                        spec.min_station_spacing_m
-                    ),
-                    line_id: Some(line.id),
-                    xy: Some(w[1]),
-                });
-            } else if d > spec.max_station_spacing_m * 1.4 {
-                issues.push(EngineeringIssue {
-                    severity: IssueSeverity::Warning,
-                    code: "STATIONS_TOO_FAR".into(),
-                    message: format!(
-                        "Line '{}' stops {}–{} gap is {:.0}m (recommended <= {:.0}m)",
-                        line.name,
-                        i + 1,
-                        i + 2,
-                        d,
-                        spec.max_station_spacing_m
-                    ),
-                    line_id: Some(line.id),
-                    xy: Some(MetersXY::new(
-                        0.5 * (w[0].x + w[1].x),
-                        0.5 * (w[0].y + w[1].y),
-                    )),
-                });
+        for (dir_tag, dir_xys) in [("", &stop_xys), (" (inbound)", &rev_stop_xys)] {
+            for (i, w) in dir_xys.windows(2).enumerate() {
+                let d = w[0].distance_to(w[1]);
+                if d < spec.min_station_spacing_m * 0.75 {
+                    issues.push(EngineeringIssue {
+                        severity: IssueSeverity::Warning,
+                        code: "STATIONS_TOO_CLOSE".into(),
+                        message: format!(
+                            "Line '{}'{} stops {}–{} are only {:.0}m apart (recommended >= {:.0}m)",
+                            line.name,
+                            dir_tag,
+                            i + 1,
+                            i + 2,
+                            d,
+                            spec.min_station_spacing_m
+                        ),
+                        line_id: Some(line.id),
+                        xy: Some(w[1]),
+                    });
+                } else if d > spec.max_station_spacing_m * 1.4 {
+                    issues.push(EngineeringIssue {
+                        severity: IssueSeverity::Warning,
+                        code: "STATIONS_TOO_FAR".into(),
+                        message: format!(
+                            "Line '{}'{} stops {}–{} gap is {:.0}m (recommended <= {:.0}m)",
+                            line.name,
+                            dir_tag,
+                            i + 1,
+                            i + 2,
+                            d,
+                            spec.max_station_spacing_m
+                        ),
+                        line_id: Some(line.id),
+                        xy: Some(MetersXY::new(
+                            0.5 * (w[0].x + w[1].x),
+                            0.5 * (w[0].y + w[1].y),
+                        )),
+                    });
+                }
             }
         }
 
@@ -322,7 +369,10 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
                 }
                 let has_distinct_pair = nodes.windows(2).any(|w| w[0] != w[1]);
                 if !has_distinct_pair {
-                    return true;
+                    return matches!(
+                        line.lock_state,
+                        crate::LockState::ExistingLocked | crate::LockState::ExistingEditable
+                    );
                 }
                 if edges.is_empty() {
                     return false;
@@ -417,43 +467,62 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
                 });
             }
 
-            // Check horizontal turn radius on Tram / BRT alignments using actual street geometry
-            if matches!(line.mode, TransitMode::Tram | TransitMode::Brt)
-                && !line.forward_edges.is_empty()
-            {
-                let mut poly: Vec<MetersXY> = Vec::new();
-                for &eid in &line.forward_edges {
-                    let ei = eid.as_usize();
-                    if ei >= world.graph.num_edges() {
+            // Check horizontal turn radius across BOTH directions so a mild forward warning
+            // can never mask a severe reverse-direction hard curvature error!
+            if matches!(line.mode, TransitMode::Tram | TransitMode::Brt) {
+                let mut worst_curve_r = f32::INFINITY;
+                let mut worst_curve_xy: Option<MetersXY> = None;
+                for edges in [&line.forward_edges, &line.reverse_edges] {
+                    if edges.is_empty() {
                         continue;
                     }
-                    let p0 = world.geometry.point_offsets[ei] as usize;
-                    let p1 = world.geometry.point_offsets[ei + 1] as usize;
-                    for (k, &pt) in world.geometry.points_xy[p0..p1].iter().enumerate() {
-                        if k == 0 && !poly.is_empty() {
+                    let mut poly: Vec<MetersXY> = Vec::new();
+                    for &eid in edges {
+                        let ei = eid.as_usize();
+                        if ei >= world.graph.num_edges() {
                             continue;
                         }
-                        poly.push(pt);
+                        let p0 = world.geometry.point_offsets[ei] as usize;
+                        let p1 = world.geometry.point_offsets[ei + 1] as usize;
+                        for (k, &pt) in world.geometry.points_xy[p0..p1].iter().enumerate() {
+                            if k == 0 && !poly.is_empty() {
+                                continue;
+                            }
+                            poly.push(pt);
+                        }
+                    }
+                    let (min_r, xy) = min_surface_chord_radius_m(&poly, 30.0);
+                    if min_r < worst_curve_r {
+                        worst_curve_r = min_r;
+                        worst_curve_xy = xy;
                     }
                 }
-                let (min_r, worst_xy) = min_surface_chord_radius_m(&poly, 30.0);
-                if min_r < spec.min_curve_radius_m {
+                if worst_curve_r < spec.min_curve_radius_m {
+                    let hard_r = surface_hard_curve_error_radius_m(line.mode);
+                    let is_existing = matches!(
+                        line.lock_state,
+                        crate::LockState::ExistingLocked | crate::LockState::ExistingEditable
+                    );
                     issues.push(EngineeringIssue {
-                        severity: IssueSeverity::Warning,
+                        severity: if !is_existing && worst_curve_r < hard_r {
+                            IssueSeverity::Error
+                        } else {
+                            IssueSeverity::Warning
+                        },
                         code: "SURFACE_SHARP_CURVE".into(),
                         message: format!(
                             "{:?} '{}' has tight street turn radius {:.0}m (min {:.0}m)",
-                            line.mode, line.name, min_r, spec.min_curve_radius_m
+                            line.mode, line.name, worst_curve_r, spec.min_curve_radius_m
                         ),
                         line_id: Some(line.id),
-                        xy: worst_xy,
+                        xy: worst_curve_xy,
                     });
                 }
             }
         }
 
         // Fleet & Depot stabling capacity check (match by depot.id AND compatible mode!)
-        let round_trip_s = line.round_trip_free_flow_time_s(world, &net.stops);
+        let round_trip_s = line.planning_round_trip_s(world, &net.stops);
         let (_, total_fleet) = line.fleet_requirement_from_round_trip(round_trip_s);
         match line
             .depot_id

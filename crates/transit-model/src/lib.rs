@@ -426,6 +426,197 @@ mod tests {
         assert_eq!(flags(&net), original);
     }
 
+    #[test]
+    fn divided_oneway_boulevard_pairs_inbound_platforms_and_validates_cleanly() {
+        // 8x6 grid with 120m spacing: row 2 (eastbound) & row 3 (westbound) form a divided 120m
+        // one-way boulevard couplet crossed by 2-way north-south cross streets!
+        let mut city = build_grid_city(8, 120.0);
+        let g = &mut city.graph;
+        let mut ys: Vec<f32> = g.node_xy.iter().map(|p| p.y).collect();
+        ys.sort_by(|a, b| a.total_cmp(b));
+        ys.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+        let y_eb = ys[2];
+        let y_wb = ys[3];
+        for ei in 0..g.num_edges() {
+            let u = g.edge_sources[ei].as_usize();
+            let v = g.edge_targets[ei].as_usize();
+            let same_eb = (g.node_xy[u].y - y_eb).abs() < 1.0 && (g.node_xy[v].y - y_eb).abs() < 1.0;
+            let same_wb = (g.node_xy[u].y - y_wb).abs() < 1.0 && (g.node_xy[v].y - y_wb).abs() < 1.0;
+            if (same_eb && g.node_xy[v].x < g.node_xy[u].x)
+                || (same_wb && g.node_xy[v].x > g.node_xy[u].x)
+            {
+                g.edge_access[ei] = core_types::AccessMask::WALK;
+                g.edge_twins[ei] = core_types::EdgeId::INVALID;
+                // Also clear twin pointer on the surviving opposite edge
+                for ej in g.outgoing_edge_range(core_types::NodeId::new(v as u32)) {
+                    if g.edge_targets[ej] == core_types::NodeId::new(u as u32) {
+                        g.edge_twins[ej] = core_types::EdgeId::INVALID;
+                    }
+                }
+            }
+        }
+        let min_x = g.node_xy.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let max_x = g.node_xy.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+        let anchors = [MetersXY::new(min_x, y_eb), MetersXY::new(max_x, y_eb)];
+        let tpl = precompute_auto_spaced_line(&city, TransitMode::Bus, &anchors, None, None)
+            .expect("120m divided boulevard couplet must route cleanly");
+        assert!(tpl.reverse_stop_nodes.len() >= 2);
+        let mut net = TransitNetwork::default();
+        let lid = net
+            .add_precomputed_line(
+                &city,
+                "Couplet B1".into(),
+                &tpl,
+                false,
+                false,
+                LockState::Proposed,
+                None,
+                None,
+            )
+            .expect("precomputed couplet line should insert");
+        let depot = net.add_depot_raw(&city, "D1".into(), TransitMode::Bus, anchors[0], 50, false);
+        net.lines[lid.as_usize()].depot_id = Some(depot);
+        let report = validate_transit_network(&city, &net);
+        assert!(
+            !report.issues.iter().any(|i| i.code == "SURFACE_DISCONNECTED_ROUTE"),
+            "paired inbound platforms must satisfy strict surface chain validation: {:?}",
+            report.issues
+        );
+        assert_eq!(report.error_count, 0, "expected 0 errors, got {:?}", report.issues);
+    }
+
+    #[test]
+    fn manual_snapping_stays_local_and_malformed_timetable_does_not_panic() {
+        let mut city = build_grid_city(6, 100.0);
+        // Mark row 0 as Primary arterial and rows 1..5 as Residential
+        let min_y = city.graph.node_xy.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        for ei in 0..city.graph.num_edges() {
+            let u = city.graph.edge_sources[ei].as_usize();
+            let v = city.graph.edge_targets[ei].as_usize();
+            if (city.graph.node_xy[u].y - min_y).abs() < 1.0
+                && (city.graph.node_xy[v].y - min_y).abs() < 1.0
+            {
+                city.graph.edge_road_class[ei] = core_types::RoadClass::Primary;
+            } else {
+                city.graph.edge_road_class[ei] = core_types::RoadClass::Residential;
+            }
+        }
+        // Place manual bus stops on row 2 (200m away from row 0 arterial)
+        let target_y = min_y + 200.0;
+        let min_x = city.graph.node_xy.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let mut net = TransitNetwork::default();
+        let lid = net
+            .add_line_from_waypoints(
+                &city,
+                "Local B1".into(),
+                TransitMode::Bus,
+                &[
+                    MetersXY::new(min_x, target_y),
+                    MetersXY::new(min_x + 300.0, target_y),
+                ],
+                false,
+                false,
+                LockState::ManualLocked,
+                None,
+            )
+            .expect("manual residential bus should snap locally");
+        // Must NOT have been dragged 200m onto row 0 arterial!
+        for &sid in &net.lines[lid.as_usize()].forward_stops {
+            let nd = net.stops[sid.as_usize()].snapped_node.as_usize();
+            assert!(
+                (city.graph.node_xy[nd].y - target_y).abs() < 5.0,
+                "manual stop should stay on residential street, got y={}",
+                city.graph.node_xy[nd].y
+            );
+        }
+        // Inject a malformed longer timetable run; direction_times_s must not panic!
+        net.lines[lid.as_usize()].timetable.push(vec![[100, 100], [200, 200], [300, 300]]);
+        let times = net.lines[lid.as_usize()].direction_times_s(&city, &net.stops, false, |_| 0.0);
+        assert_eq!(times.len(), 2);
+    }
+
+    #[test]
+    fn validator_checks_inbound_spacing_normalizes_terminal_90deg_and_keeps_metro_anchors() {
+        // 1. Metro anchor at 0m must NOT be overwritten when second anchor is 150m away
+        let city = build_grid_city(6, 300.0);
+        let metro_tpl = precompute_auto_spaced_line(
+            &city,
+            TransitMode::Metro,
+            &[
+                MetersXY::new(0.0, 0.0),
+                MetersXY::new(150.0, 0.0),
+                MetersXY::new(1000.0, 0.0),
+            ],
+            None,
+            None,
+        )
+        .expect("metro template");
+        assert!(
+            metro_tpl.stop_xy[0].distance_to(MetersXY::new(0.0, 0.0)) < 1.0,
+            "start anchor must be preserved, got {:?}",
+            metro_tpl.stop_xy
+        );
+
+        // 2. Ordinary 90° turn 20m from terminus must normalize to ~15m (warning, NOT 10m hard error)
+        let poly_90_near_end = vec![
+            MetersXY::new(0.0, 0.0),
+            MetersXY::new(20.0, 0.0),
+            MetersXY::new(20.0, 120.0),
+        ];
+        let (r_term, _) = crate::validator::min_surface_chord_radius_m(&poly_90_near_end, 30.0);
+        assert!(
+            r_term >= crate::validator::surface_hard_curve_error_radius_m(TransitMode::Tram),
+            "ordinary 90° turn 20m from terminus must not become a hard error: r={r_term:.1}m"
+        );
+
+        // 3. Inbound platform spacing issues must be checked independently of outbound stops
+        let mut net = TransitNetwork::default();
+        let lid = net
+            .add_line_from_waypoints(
+                &city,
+                "Split B1".into(),
+                TransitMode::Bus,
+                &[city.graph.node_xy[0], city.graph.node_xy[3]],
+                false,
+                false,
+                LockState::Proposed,
+                None,
+            )
+            .unwrap();
+        let depot = net.add_depot_raw(
+            &city,
+            "D1".into(),
+            TransitMode::Bus,
+            city.graph.node_xy[0],
+            50,
+            false,
+        );
+        net.lines[lid.as_usize()].depot_id = Some(depot);
+        // Inject a tightly spaced inbound intermediate stop (80m apart < 0.75 * 220m)
+        let close_sid = core_types::StopId::new(net.stops.len() as u32);
+        let p0 = net.stops[net.lines[lid.as_usize()].reverse_stops[0].as_usize()].xy;
+        net.stops.push(Station {
+            id: close_sid,
+            name: "Split B1 #R2".into(),
+            xy: MetersXY::new(p0.x - 80.0, p0.y),
+            surface_elev_m: 0.0,
+            platform_elev_m: 0.0,
+            snapped_node: net.stops[0].snapped_node,
+            mode: TransitMode::Bus,
+            vertical_access_s: 15.0,
+            is_park_and_ride: false,
+        });
+        net.lines[lid.as_usize()].reverse_stops.insert(1, close_sid);
+        let rep = validate_transit_network(&city, &net);
+        assert!(
+            rep.issues
+                .iter()
+                .any(|i| i.code == "STATIONS_TOO_CLOSE" && i.message.contains("(inbound)")),
+            "expected inbound STATIONS_TOO_CLOSE warning, got {:?}",
+            rep.issues
+        );
+    }
+
     trait Helper {
         fn transfers_or_ic_ok(&self, net: &TransitNetwork) -> bool;
     }

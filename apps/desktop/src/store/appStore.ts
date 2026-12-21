@@ -86,6 +86,8 @@ interface AppStoreState {
   simProgress: SimProgress | null;
   simPopulation: number;
   simIters: number;
+  pointQueues: boolean;
+  setPointQueues: (enabled: boolean) => void;
   maxVisualTrips: number;
   simTimeSec: number;
   isPlaying: boolean;
@@ -115,6 +117,7 @@ interface AppStoreState {
   // Stage 4: Economics (CAPEX/OPEX/NPV), Lock & Optimize Pareto Front, A/B Scenario Diff
   econParams: EconParamsRequest;
   economicsSummary: EconomicsSummary | null;
+  economicsSummaryRunId: number | null;
   optimizerOpen: boolean;
   optAllowedModes: TransitMode[];
   optMaxNewLines: number;
@@ -170,7 +173,13 @@ interface AppStoreState {
   colorMode: RoadColorMode;
   layers: LayerVisibility;
   hoverInfo: HoverInfo | null;
-  cameraJumpTarget: { lon: number; lat: number; zoom: number; nonce: number } | null;
+  cameraJumpTarget: {
+    lon: number;
+    lat: number;
+    zoom: number;
+    nonce: number;
+    smooth?: boolean;
+  } | null;
 
   refreshCities: () => Promise<void>;
   loadInstantDemoCity: () => Promise<void>;
@@ -278,6 +287,7 @@ interface AppStoreState {
   setHoverInfo: (info: HoverInfo | null) => void;
   clearError: () => void;
   jumpTo: (lon: number, lat: number, zoom?: number) => void;
+  flyToPlace: (lon: number, lat: number, zoom: number, label?: string) => void;
 }
 
 let transitAccessSeqCounter = 0;
@@ -305,6 +315,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   simProgress: null,
   simPopulation: 60_000,
   simIters: 5,
+  pointQueues: true,
   maxVisualTrips: 32_000,
   simTimeSec: 8 * 3600, // Start timeline at 08:00 AM Peak
   isPlaying: false,
@@ -340,6 +351,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     include_farebox_revenue: true,
   },
   economicsSummary: null,
+  economicsSummaryRunId: null,
   optimizerOpen: false,
   optAllowedModes: ["Bus", "Brt", "Tram", "Metro"],
   optMaxNewLines: 10,
@@ -461,6 +473,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         followAgent: false,
         gtfsStatusMessage: null,
         economicsSummary: null,
+  economicsSummaryRunId: null,
         isOptimizing: false,
         optProgress: null,
         optPreviewLines: [],
@@ -557,6 +570,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         followAgent: false,
         gtfsStatusMessage: null,
         economicsSummary: null,
+  economicsSummaryRunId: null,
         isOptimizing: false,
         optProgress: null,
         optPreviewLines: [],
@@ -657,6 +671,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         followAgent: false,
         gtfsStatusMessage: null,
         economicsSummary: null,
+  economicsSummaryRunId: null,
         isOptimizing: false,
         optProgress: null,
         optPreviewLines: [],
@@ -742,6 +757,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         followAgent: false,
         gtfsStatusMessage: null,
         economicsSummary: null,
+  economicsSummaryRunId: null,
         isOptimizing: false,
         optProgress: null,
         optPreviewLines: [],
@@ -793,6 +809,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       activeCity,
       simPopulation,
       simIters,
+      pointQueues,
       maxVisualTrips,
       econParams,
       cordonEnabled,
@@ -828,6 +845,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const result = await api.runSimulation({
         population: simPopulation,
         equilibriumIters: simIters,
+        pointQueues,
         externalCommuterShare: 0.14,
         seed: 42,
         maxVisualTrips,
@@ -849,14 +867,27 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const prevColorMode = get().colorMode;
       const keepDelta =
         prevColorMode === "delta" && get().baselineEdgeLoads !== null;
-      const inputsChangedInFlight = get().simInputEpoch !== startEpoch;
+      const inputsChangedInFlight =
+        get().simInputEpoch !== startEpoch || get().transitSnapshot !== snapTransitAtStart;
       const brushAddedPop = demandBrushes.reduce(
         (acc, b) => acc + Math.round(Math.max(0, b.brush.added_residents)),
         0,
       );
       const effectivePopAtStart = Math.min(650_000, simPopulation + brushAddedPop);
+      const fleet = new Map(
+        result.verified_fleet.map(([id, peak_fleet, total_fleet, one_way_time_min]) =>
+          [id, { peak_fleet, total_fleet, one_way_time_min }] as const
+        ),
+      );
+      const verified = snapTransitAtStart && {
+        ...snapTransitAtStart,
+        validation: result.verified_validation,
+        lines: snapTransitAtStart.lines.map((line) => ({ ...line, ...fleet.get(line.id) })),
+      };
       set({
         simResult: result,
+        economicsSummaryRunId: null,
+        transitSnapshot: inputsChangedInFlight ? get().transitSnapshot : verified,
         simRunProvenance: {
           runId: result.run_id,
           population: effectivePopAtStart,
@@ -864,7 +895,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           cordonTollUsd,
           cordonRadiusM,
           brushCount: brushCountAtStart,
-          transitSnapshot: snapTransitAtStart,
+          transitSnapshot: verified,
         },
         simStale: inputsChangedInFlight,
         selectLinkResult: null,
@@ -910,7 +941,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       simInputEpoch: s.simInputEpoch + 1,
       simStale: s.simResult !== null,
     })),
-  setSimIters: (iters) => set({ simIters: iters }),
+  setSimIters: (simIters) => set((s) => ({
+    simIters, simInputEpoch: s.simInputEpoch + 1, simStale: s.simResult !== null,
+  })),
+  setPointQueues: (pointQueues) => set((s) => ({
+    pointQueues, simInputEpoch: s.simInputEpoch + 1, simStale: s.simResult !== null,
+  })),
   setMaxVisualTrips: (n) => set({ maxVisualTrips: Math.max(4_000, Math.min(60_000, Math.round(n))) }),
   setSimProgress: (p) => set({ simProgress: p }),
   setSimTimeSec: (t) => set({ simTimeSec: ((t % 86400) + 86400) % 86400 }),
@@ -1031,6 +1067,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         transitSnapshot: snap,
         draftWaypoints: [],
         editorTool: "inspect",
+        appliedParetoId: null,
         simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
         error: null,
@@ -1057,7 +1094,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         lat,
         capacityVehicles: cap,
       });
-      set({ transitSnapshot: snap, error: null });
+      set((s) => ({
+        transitSnapshot: snap,
+        appliedParetoId: null,
+        simInputEpoch: s.simInputEpoch + 1,
+        simStale: s.simResult !== null,
+        error: null,
+      }));
       void get().refreshEconomics();
     } catch (err) {
       set({ error: String(err) });
@@ -1067,7 +1110,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   toggleLineLock: async (lineId, locked) => {
     try {
       const snap = await api.updateTransitLine({ lineId, locked });
-      set({ transitSnapshot: snap, error: null });
+      set((s) => ({
+        transitSnapshot: snap,
+        simInputEpoch: s.simInputEpoch + 1,
+        error: null,
+      }));
     } catch (err) {
       set({ error: String(err) });
     }
@@ -1082,6 +1129,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       });
       set((s) => ({
         transitSnapshot: snap,
+        appliedParetoId: null,
+        simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
         error: null,
       }));
@@ -1096,6 +1145,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const snap = await api.updateTransitLine({ lineId, dedicatedLane: dedicated });
       set((s) => ({
         transitSnapshot: snap,
+        appliedParetoId: null,
+        simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
         error: null,
       }));
@@ -1113,6 +1164,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         transitSnapshot: snap,
         selectedLineId: sel,
         selectedLineProfile: sel === null ? null : s.selectedLineProfile,
+        appliedParetoId: null,
+        simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
         error: null,
       }));
@@ -1125,7 +1178,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   removeDepot: async (depotId) => {
     try {
       const snap = await api.deleteDepot(depotId);
-      set({ transitSnapshot: snap, error: null });
+      set((s) => ({
+        transitSnapshot: snap,
+        appliedParetoId: null,
+        simInputEpoch: s.simInputEpoch + 1,
+        simStale: s.simResult !== null,
+        error: null,
+      }));
       void get().refreshEconomics();
     } catch (err) {
       set({ error: String(err) });
@@ -1142,7 +1201,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         parkAndRideEnabled: snap.park_and_ride_enabled,
         selectedLineId: null,
         selectedLineProfile: null,
+        appliedParetoId: null,
         gtfsStatusMessage: null,
+        simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
         error: null,
       }));
@@ -1170,6 +1231,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         parkAndRideEnabled: res.snapshot.park_and_ride_enabled,
         selectedLineId: null,
         selectedLineProfile: null,
+        appliedParetoId: null,
         simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
         gtfsStatusMessage: `Imported ${res.imported_lines} lines (${res.imported_stops} stops, ${res.skipped_routes} skipped)`,
@@ -1236,6 +1298,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         bikeAccessEnabled: snapshot.bike_access_enabled,
         parkAndRideEnabled: snapshot.park_and_ride_enabled,
         transitSnapshot: snapshot,
+        appliedParetoId: null,
         simInputEpoch: s.simInputEpoch + 1,
         simStale: s.simResult !== null,
         error: null,
@@ -1337,7 +1400,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       rightPanelOpen: open ? true : s.rightPanelOpen,
     })),
   updateEconParams: (patch) => {
-    set((s) => ({ econParams: { ...s.econParams, ...patch } }));
+    set((s) => {
+      const econParams = { ...s.econParams, ...patch };
+      const fareChanged = econParams.fare_per_boarding_usd !== s.econParams.fare_per_boarding_usd ||
+        econParams.include_farebox_revenue !== s.econParams.include_farebox_revenue;
+      return {
+        econParams,
+        simInputEpoch: s.simInputEpoch + Number(fareChanged),
+        simStale: s.simStale || (fareChanged && s.simResult !== null),
+      };
+    });
     void get().refreshEconomics();
     void get().refreshScenarioDiff();
   },
@@ -1377,20 +1449,28 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set((s) => ({
       cordonRadiusM: r,
       simInputEpoch: s.cordonEnabled ? s.simInputEpoch + 1 : s.simInputEpoch,
-      simStale: s.simResult !== null && s.cordonEnabled,
+      simStale: s.simStale || (s.simResult !== null && s.cordonEnabled),
     })),
   setCordonTollUsd: (toll) =>
     set((s) => ({
       cordonTollUsd: toll,
       simInputEpoch: s.cordonEnabled ? s.simInputEpoch + 1 : s.simInputEpoch,
-      simStale: s.simResult !== null && s.cordonEnabled,
+      simStale: s.simStale || (s.simResult !== null && s.cordonEnabled),
     })),
 
   refreshEconomics: async () => {
     if (!get().activeCity) return;
     try {
-      const sum = await api.evaluateTransitEconomics(get().econParams);
-      set({ economicsSummary: sum });
+      const { activeCity, econParams, simInputEpoch, simResult } = get();
+      const sum = await api.evaluateTransitEconomics(econParams);
+      const current = get();
+      if (current.activeCity === activeCity && current.econParams === econParams &&
+          current.simInputEpoch === simInputEpoch && current.simResult === simResult) {
+        set({
+          economicsSummary: sum,
+          economicsSummaryRunId: !current.simStale && simResult ? simResult.run_id : null,
+        });
+      }
     } catch {
       // Ignore transient errors before city load
     }
@@ -1435,6 +1515,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         allowedModes: optAllowedModes,
         maxNewLines: optMaxNewLines,
         maxIterations: optIterations,
+        pointQueues: get().pointQueues,
+        equilibriumIters: get().simIters,
         paretoCount: 4,
         seed: 42,
         useRlPolicy: Boolean(useRlPolicy && loadedPolicy !== null),
@@ -1473,6 +1555,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         bikeAccessEnabled: res.snapshot.bike_access_enabled,
         parkAndRideEnabled: res.snapshot.park_and_ride_enabled,
         economicsSummary: res.economics,
+        economicsSummaryRunId: null,
         appliedParetoId: solutionId,
         selectedLineId: null,
         selectedLineProfile: null,
@@ -1558,7 +1641,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   refreshScenarioDiff: async () => {
     const { pinnedBaselineName, simResult, activeCity, econParams } = get();
-    if (!pinnedBaselineName || !simResult || !activeCity) return;
+    if (!pinnedBaselineName || !simResult || !activeCity || get().simStale) return;
     const seq = baselineSeqCounter;
     const startCityId = activeCity.meta.id;
     const startRunId = simResult.run_id;
@@ -1568,7 +1651,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         seq !== baselineSeqCounter ||
         !get().pinnedBaselineName ||
         get().activeCity?.meta.id !== startCityId ||
-        get().simResult?.run_id !== startRunId
+        get().simResult?.run_id !== startRunId || get().econParams !== econParams || get().simStale
       ) {
         return;
       }
@@ -1663,6 +1746,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       });
       set((s) => ({
         transitSnapshot: snap,
+        appliedParetoId: null,
+        economicsSummaryRunId: null,
         selectLinkResult: null,
         inspectedStop: null,
         simInputEpoch: s.simInputEpoch + 1,
@@ -1793,4 +1878,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   clearError: () => set({ error: null }),
   jumpTo: (lon, lat, zoom = 13.0) =>
     set({ cameraJumpTarget: { lon, lat, zoom, nonce: Date.now() } }),
+  flyToPlace: (lon, lat, zoom, label) =>
+    set((s) => ({
+      followAgent: false,
+      cameraJumpTarget: { lon, lat, zoom, nonce: Date.now(), smooth: true },
+      // When browsing before loading a city, also pre-fill the import name with the searched city
+      cityNameInput:
+        !s.activeCity && label && (!s.cityNameInput || s.cityNameInput === "Selected Zone")
+          ? label
+          : s.cityNameInput,
+    })),
 }));

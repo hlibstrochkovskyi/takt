@@ -54,7 +54,7 @@ export function buildTaktCaseStudyHtml(params: {
         <td>${esc(l.mode)}</td>
         <td>${l.length_km.toFixed(1)} km</td>
         <td>${l.stop_count}</td>
-        <td>${Math.round(l.peak_headway_s / 60)} min</td>
+        <td>${l.scheduled_runs ? l.scheduled_runs + " runs" : Math.round(l.peak_headway_s / 60) + " min"}</td>
         <td>${(rid?.daily_boardings ?? 0).toLocaleString()}</td>
         <td>${((rid?.peak_load_factor ?? 0) * 100).toFixed(0)}%</td>
         <td>$${(econ?.total_capex_m ?? 0).toFixed(1)}M</td>
@@ -74,7 +74,7 @@ function formatUsdM(val: number, decimals = 1, showPlus = false): string {
     ? `<section class="card">
         <h2>A/B Scenario Impact vs ${esc(diff.baseline_name)}${diff.demand_changed ? ` <span class="badge" style="color:#fbbf24;margin-left:8px">DEMAND CHANGED (${esc(diff.candidate_name)})</span>` : ""}</h2>
         <div class="grid4">
-          <div class="kpi"><span>Δ Avg Time</span><strong class="${diff.delta_avg_travel_time_min <= 0 ? "pos" : "neg"}">${diff.delta_avg_travel_time_min >= 0 ? "+" : ""}${diff.delta_avg_travel_time_min.toFixed(2)} min</strong></div>
+          <div class="kpi"><span>Δ Time · ${diff.matched_trips.toLocaleString()} matched trips</span><strong>${diff.delta_avg_travel_time_min === null ? (diff.model_changed ? "Model changed" : "No match") : diff.delta_avg_travel_time_min.toFixed(2) + " min"}</strong></div>
           <div class="kpi"><span>Δ Transit Share</span><strong class="${diff.delta_transit_share_pct >= 0 ? "pos" : "neg"}">${diff.delta_transit_share_pct >= 0 ? "+" : ""}${diff.delta_transit_share_pct.toFixed(1)} pp</strong></div>
           <div class="kpi"><span>Δ Car VKT</span><strong class="${diff.delta_car_vkt_km <= 0 ? "pos" : "neg"}">${diff.delta_car_vkt_km >= 0 ? "+" : ""}${Math.round(diff.delta_car_vkt_km).toLocaleString()} km</strong></div>
           <div class="kpi"><span>Δ Net Cost (NPV)</span><strong class="${diff.delta_npv_net_m <= 0 ? "pos" : "amber"}">${formatUsdM(diff.delta_npv_net_m, 1, true)}</strong></div>
@@ -135,14 +135,16 @@ function formatUsdM(val: number, decimals = 1, showPlus = false): string {
   </header>
 
   <section class="card">
-    <h2>24-Hour Multi-Modal Equilibrium KPIs</h2>
+    <h2>24-Hour Simulation · ${m.point_queues ? "Point queues" : "Spillback"}</h2>
     <div class="grid4">
-      <div class="kpi"><span>Avg / P90 Travel Time</span><strong>${m.avg_travel_time_min.toFixed(1)} / ${m.p90_travel_time_min.toFixed(1)} m</strong></div>
+      <div class="kpi"><span>Avg / P90 · completed</span><strong>${m.avg_travel_time_min.toFixed(1)} / ${m.p90_travel_time_min.toFixed(1)} m</strong></div>
       <div class="kpi"><span>Mode Split (Car/PT/Walk)</span><strong>${m.car_share_pct.toFixed(0)} / ${m.transit_share_pct.toFixed(0)} / ${m.walk_share_pct.toFixed(0)}%</strong></div>
       <div class="kpi"><span>Avg Car Speed</span><strong class="amber">${m.avg_car_speed_kmh.toFixed(1)} km/h</strong></div>
       <div class="kpi"><span>Total Daily Car VKT</span><strong>${Math.round(m.total_vkt_km).toLocaleString()} km</strong></div>
     </div>
     <div class="meta" style="margin-top:12px">
+      Peak fleet incl. spares ${sim.required_fleet} · Depot shortfall ${sim.depot_shortfall}<br>
+      Completed ${(m.total_trips-m.active_at_midnight-m.deferred_trips-m.unreachable_trips).toLocaleString()} · In progress ${m.active_at_midnight.toLocaleString()} · Deferred ${m.deferred_trips.toLocaleString()} · Unreachable ${m.unreachable_trips.toLocaleString()}<br>
       Daily Trips: ${m.total_trips.toLocaleString()} · Transit Riders: ${m.transit_trips.toLocaleString()} · Congestion Delay: +${(m.congestion_index * 100).toFixed(1)}% · Policy: ${cordonEnabled ? `Cordon $${cordonTollUsd.toFixed(0)} (${(cordonRadiusM / 1000).toFixed(1)} km)` : "No Cordon"} · Demand Brushes: ${brushCount}
     </div>
   </section>
@@ -155,7 +157,7 @@ function formatUsdM(val: number, decimals = 1, showPlus = false): string {
     ${
       (transit?.lines.length ?? 0) > 0
         ? `<table>
-            <thead><tr><th>Line</th><th>Mode</th><th>Length</th><th>Stops</th><th>Headway</th><th>Boardings</th><th>Peak Load</th><th>CAPEX</th><th>OPEX</th></tr></thead>
+            <thead><tr><th>Line</th><th>Mode</th><th>Length</th><th>Stops</th><th>Service</th><th>Boardings</th><th>Peak Load</th><th>CAPEX</th><th>OPEX</th></tr></thead>
             <tbody>${linesRows}</tbody>
           </table>`
         : `<div class="meta">No public transit lines active (Car + Walk baseline scenario).</div>`

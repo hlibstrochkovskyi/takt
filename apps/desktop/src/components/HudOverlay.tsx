@@ -23,6 +23,7 @@ import { useShallow } from "zustand/react/shallow";
 import type { DemandBrushKind, EditorTool, TransitMode } from "../ipc/types";
 import { useAppStore } from "../store/appStore";
 import { CityCatalogContent, CitySwitcher } from "./CitySwitcher";
+import { PlaceSearch } from "./PlaceSearch";
 import { CrossSectionPanel } from "./CrossSectionPanel";
 import { OptimizerDock } from "./OptimizerDock";
 import { TimelineDock } from "./TimelineDock";
@@ -178,6 +179,7 @@ const LAYER_ROWS = [
 
 export function HudOverlay() {
   const [cityMenuOpen, setCityMenuOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [layersMenuOpen, setLayersMenuOpen] = useState(false);
   const [issuesOpen, setIssuesOpen] = useState(false);
   const [timingsOpen, setTimingsOpen] = useState(false);
@@ -193,6 +195,8 @@ export function HudOverlay() {
     simProgress,
     simPopulation,
     simIters,
+    pointQueues,
+    setPointQueues,
     maxVisualTrips,
     baselineEdgeLoads,
     demandBrushes,
@@ -290,6 +294,8 @@ export function HudOverlay() {
       simProgress: s.simProgress,
       simPopulation: s.simPopulation,
       simIters: s.simIters,
+      pointQueues: s.pointQueues,
+      setPointQueues: s.setPointQueues,
       maxVisualTrips: s.maxVisualTrips,
       baselineEdgeLoads: s.baselineEdgeLoads,
       demandBrushes: s.demandBrushes,
@@ -384,6 +390,7 @@ export function HudOverlay() {
   useEffect(() => {
     if (selectionMode) {
       setCityMenuOpen(false);
+      setSearchOpen(false);
       setLayersMenuOpen(false);
     }
   }, [selectionMode]);
@@ -480,10 +487,24 @@ export function HudOverlay() {
             open={cityMenuOpen}
             setOpen={(v) => {
               setCityMenuOpen(v);
-              if (v) setLayersMenuOpen(false);
+              if (v) {
+                setLayersMenuOpen(false);
+                setSearchOpen(false);
+              }
             }}
             leftPanelOpen={leftPanelOpen}
             onOpenLauncher={() => setLeftPanelOpen(true)}
+          />
+
+          <PlaceSearch
+            open={searchOpen}
+            setOpen={(v) => {
+              setSearchOpen(v);
+              if (v) {
+                setCityMenuOpen(false);
+                setLayersMenuOpen(false);
+              }
+            }}
           />
         </div>
 
@@ -547,7 +568,10 @@ export function HudOverlay() {
                   onClick={() => {
                     const next = !layersMenuOpen;
                     setLayersMenuOpen(next);
-                    if (next) setCityMenuOpen(false);
+                    if (next) {
+                      setCityMenuOpen(false);
+                      setSearchOpen(false);
+                    }
                   }}
                   className={`flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[11px] font-medium transition-colors ${
                     layersMenuOpen
@@ -662,7 +686,7 @@ export function HudOverlay() {
               <button
                 type="button"
                 aria-pressed={isDemandViewOn}
-                disabled={!simResult}
+                disabled={!simResult || simStale}
                 onClick={toggleDemandView}
                 className={`flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[11px] font-medium transition-colors disabled:opacity-35 ${
                   isDemandViewOn
@@ -704,7 +728,7 @@ export function HudOverlay() {
               ) : (
                 <button
                   type="button"
-                  disabled={!simResult}
+                  disabled={!simResult || simStale}
                   onClick={() => void pinCurrentAsBaselineA()}
                   className="takt-btn-ghost flex h-7 items-center gap-1 rounded-[6px] px-2 text-[11px] font-medium disabled:opacity-35"
                   title="Pin current 24h simulation as Baseline A"
@@ -717,7 +741,7 @@ export function HudOverlay() {
               <button
                 type="button"
                 aria-label="Export HTML Case Study Report"
-                disabled={!simResult}
+                disabled={!simResult || simStale}
                 onClick={() => void exportCaseStudyReport()}
                 className="takt-btn-ghost flex h-7 items-center gap-1 rounded-[6px] px-2 text-[11px] font-medium disabled:opacity-35"
                 title="Export HTML Case Study Report"
@@ -1032,8 +1056,26 @@ export function HudOverlay() {
                     }
                   />
 
+                  <div className="flex items-center justify-between text-[11px] text-[var(--takt-text-2)]">
+                    Road queues
+                    <div className="flex rounded-md border border-white/10 bg-[var(--takt-well)] p-0.5">
+                      {[true, false].map((point) => (
+                        <button
+                          key={String(point)}
+                          type="button"
+                          aria-pressed={pointQueues === point}
+                          title={point ? "Capacity-limited flow with unlimited queue storage" : "Full streets can block upstream intersections"}
+                          onClick={() => setPointQueues(point)}
+                          className={`rounded px-2 py-1 ${pointQueues === point ? "bg-white/10 text-[var(--takt-text)]" : ""}`}
+                        >
+                          {point ? "Point" : "Spillback"}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   <PrecisionSlider
-                    label="Convergence"
+                    label="Iterations"
                     valueDisplay={`${simIters} iter`}
                     value={simIters}
                     min={1}
@@ -1244,11 +1286,12 @@ export function HudOverlay() {
 
                               <button
                                 type="button"
+                                disabled={line.scheduled_runs > 0}
                                 onClick={() => void updateLineHeadway(line.id, nextHw)}
                                 className="rounded-[4px] border border-white/[0.08] bg-white/[0.05] px-1 py-0.5 font-mono text-[10px] text-[var(--takt-text-2)] tabular-nums hover:border-white/20 hover:text-[var(--takt-text)]"
-                                title="Click to cycle peak headway (3 / 5 / 7 / 10 min)"
+                                title={line.scheduled_runs > 0 ? "Imported directional GTFS schedule" : "Click to cycle peak headway (3 / 5 / 7 / 10 min)"}
                               >
-                                {hwMin}m
+                                {line.scheduled_runs > 0 ? `${line.scheduled_runs} runs` : `${hwMin}m`}
                               </button>
                               {line.mode === "Tram" && (
                                 <button
@@ -1379,14 +1422,14 @@ export function HudOverlay() {
                       </div>
                       <p className="text-[11px] text-[var(--takt-text-3)]">
                         Click <span className="text-[var(--takt-text-2)]">Run 24h</span> on the left
-                        to compute traffic equilibrium, or switch to{" "}
+                        to simulate traffic, or switch to{" "}
                         <span className="text-[var(--takt-text-2)]">Optimize</span>.
                       </p>
                     </div>
                   )}
 
                   {/* A/B Diff vs Baseline A (top priority when active) */}
-                  {scenarioDiff && (
+                  {scenarioDiff && !simStale && (
                     <div className="space-y-2">
                       <SectionHeader
                         title={`Diff vs ${scenarioDiff.baseline_name}`}
@@ -1415,17 +1458,17 @@ export function HudOverlay() {
                       <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono text-[11.5px] tabular-nums">
                         <div>
                           <div className="text-[10px] font-sans text-[var(--takt-text-3)]">
-                            Avg Time
+                            Matched time · {scenarioDiff.matched_trips.toLocaleString()} trips
                           </div>
                           <div
                             className={
-                              scenarioDiff.delta_avg_travel_time_min <= 0
-                                ? "text-emerald-400"
-                                : "text-rose-400"
+                              scenarioDiff.delta_avg_travel_time_min === null ? "text-amber-300" :
+                              scenarioDiff.delta_avg_travel_time_min <= 0 ? "text-emerald-400" : "text-rose-400"
                             }
                           >
-                            {scenarioDiff.delta_avg_travel_time_min >= 0 ? "+" : ""}
-                            {scenarioDiff.delta_avg_travel_time_min.toFixed(1)} min
+                            {scenarioDiff.delta_avg_travel_time_min === null
+                              ? (scenarioDiff.model_changed ? "Model changed" : "No match")
+                              : `${scenarioDiff.delta_avg_travel_time_min >= 0 ? "+" : ""}${scenarioDiff.delta_avg_travel_time_min.toFixed(1)} min`}
                           </div>
                         </div>
                         <div>
@@ -1479,10 +1522,10 @@ export function HudOverlay() {
                   {/* 24h Equilibrium Metrics (immediately visible!) */}
                   {simResult && (
                     <div
-                      className={`space-y-2.5 ${scenarioDiff ? "border-t border-white/[0.07] pt-2.5" : ""}`}
+                      className={`space-y-2.5 ${scenarioDiff && !simStale ? "border-t border-white/[0.07] pt-2.5" : ""}`}
                     >
                       <SectionHeader
-                        title="24h Equilibrium"
+                        title={simResult.metrics.point_queues ? "24h · Point queues" : "24h · Spillback"}
                         right={
                           <span className="font-mono text-[10px] text-[var(--takt-text-3)] tabular-nums">
                             1:{simResult.agent_scale} scale
@@ -1490,10 +1533,27 @@ export function HudOverlay() {
                         }
                       />
 
+                      <div className="text-[11px] tabular-nums text-[var(--takt-text-2)]">
+                        {simStale && <div className="text-amber-300">Previous run · inputs changed</div>}
+                        {simResult.metrics.iteration_deltas.length > 0 && (
+                          <div title="Relative change in modeled road travel times on used edges during the last iteration">
+                            Last road time update {((simResult.metrics.iteration_deltas.at(-1) ?? 0) * 100).toFixed(1)}%
+                          </div>
+                        )}
+                        {simResult.required_fleet > 0 && (
+                          <div className={simResult.depot_shortfall ? "text-amber-300" : ""}>
+                            Peak fleet incl. spares {simResult.required_fleet} · Depot shortfall {simResult.depot_shortfall}
+                          </div>
+                        )}
+                        Completed {(simResult.metrics.total_trips - simResult.metrics.unreachable_trips - simResult.metrics.active_at_midnight - simResult.metrics.deferred_trips).toLocaleString()} / {simResult.metrics.total_trips.toLocaleString()}
+                        <div className={simResult.metrics.active_at_midnight + simResult.metrics.deferred_trips + simResult.metrics.unreachable_trips > 0 ? "text-amber-300" : ""}>
+                          In progress {simResult.metrics.active_at_midnight.toLocaleString()} · Deferred {simResult.metrics.deferred_trips.toLocaleString()} · Unreachable {simResult.metrics.unreachable_trips.toLocaleString()}
+                        </div>
+                      </div>
                       <div className="grid grid-cols-2 gap-x-3 gap-y-2 font-mono tabular-nums">
                         <div>
                           <div className="font-sans text-[10.5px] text-[var(--takt-text-3)]">
-                            Avg / P90 Time
+                            Avg / P90 · completed
                           </div>
                           <div className="text-[13px] font-semibold text-[var(--takt-text)]">
                             {simResult.metrics.avg_travel_time_min.toFixed(1)}
@@ -1737,16 +1797,9 @@ export function HudOverlay() {
                         >
                           {formatUsdM(economicsSummary.npv_net_cost_m, 1)}
                         </span>
-                        <span className="font-sans text-[var(--takt-text-2)]">Annual CO₂</span>
-                        <span
-                          className={`text-right ${
-                            economicsSummary.annual_co2_saved_tons >= 0
-                              ? "text-emerald-400"
-                              : "text-rose-400"
-                          }`}
-                        >
-                          {economicsSummary.annual_co2_saved_tons >= 0 ? "-" : "+"}
-                          {Math.abs(economicsSummary.annual_co2_saved_tons / 1000).toFixed(1)} kt/yr
+                        <span className="font-sans text-[var(--takt-text-2)]">Transit CO₂</span>
+                        <span className="text-right">
+                          {(economicsSummary.annual_transit_co2_tons / 1000).toFixed(1)} kt/yr
                         </span>
                       </div>
                     </div>
@@ -1787,7 +1840,7 @@ export function HudOverlay() {
                         </span>
                         {simResult && (
                           <>
-                            <span className="font-sans">Gridlock Releases</span>
+                            <span className="font-sans">Queue exchanges</span>
                             <span className="text-right text-[var(--takt-text)]">
                               {simResult.metrics.gridlock_releases.toLocaleString()}
                             </span>
@@ -1841,7 +1894,7 @@ export function HudOverlay() {
                 <div className="mt-2 grid grid-cols-3 gap-2 font-mono tabular-nums">
                   <div>
                     <div className="font-sans text-[10px] text-[var(--takt-text-3)]">
-                      24h Vehicles
+                      Completed trips
                     </div>
                     <div className="text-[12.5px] font-semibold text-[var(--takt-text)]">
                       {selectLinkResult.daily_vehicles.toLocaleString()}
@@ -1997,7 +2050,7 @@ export function HudOverlay() {
                 </div>
                 <div className="mt-2 max-h-28 divide-y divide-white/[0.06] overflow-y-auto font-mono text-[10.5px] tabular-nums">
                   {inspectedAgent.legs.map((leg) => {
-                    const hh = String(Math.floor(leg.departure_s / 3600) % 24).padStart(2, "0");
+                    const hh = String(Math.floor(leg.departure_s / 3600)).padStart(2, "0");
                     const mm = String(Math.floor((leg.departure_s % 3600) / 60)).padStart(2, "0");
                     const active = leg.trip_id === inspectedAgent.selected_trip_id;
                     return (

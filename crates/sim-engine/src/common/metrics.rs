@@ -18,8 +18,14 @@ pub struct SimMetrics {
     pub car_trips: u32,
     pub walk_trips: u32,
     pub transit_trips: u32,
+    #[serde(default)]
+    pub point_queues: bool,
     pub completed_car_trips: u32,
     pub active_at_midnight: u32,
+    #[serde(default)]
+    pub deferred_trips: u32,
+    #[serde(default)]
+    pub deferred_transit_trips: u32,
     pub unreachable_trips: u32,
     pub gridlock_releases: u32,
 
@@ -49,4 +55,20 @@ pub struct SimMetrics {
     pub hourly_avg_speed_kmh: Vec<f32>,
     /// Relative travel-time change across equilibrium iterations (convergence trace).
     pub iteration_deltas: Vec<f32>,
+}
+
+impl SimMetrics {
+    /// Aggregate denials are a conservative proxy. Transfers and midnight-deferred trips do not generate fares.
+    pub fn fare_journeys(&self) -> u32 {
+        self.transit_trips
+            .saturating_sub(self.deferred_transit_trips)
+            .saturating_sub(self.denied_boardings)
+    }
+
+    pub fn completed_trips(&self) -> u32 {
+        self.total_trips
+            .saturating_sub(self.unreachable_trips)
+            .saturating_sub(self.active_at_midnight)
+            .saturating_sub(self.deferred_trips)
+    }
 }

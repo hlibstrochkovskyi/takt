@@ -171,8 +171,9 @@ impl CorridorRouteCache {
                     if !length_valid_for_mode(tpl.length_m, mode, city_span_m) {
                         continue;
                     }
-                    // Require clean hard grade & curvature envelopes for Tram/Metro
-                    if matches!(mode, TransitMode::Tram | TransitMode::Metro) && !tpl.geometry_clean
+                    // Require clean hard grade & curvature envelopes for BRT/Tram/Metro
+                    if matches!(mode, TransitMode::Brt | TransitMode::Tram | TransitMode::Metro)
+                        && !tpl.geometry_clean
                     {
                         continue;
                     }
@@ -246,7 +247,9 @@ impl CorridorRouteCache {
     }
 
     /// Length-weighted undirected street overlap `[0, 1]` between two surface corridors (built from
-    /// `forward_edges ∪ reverse_edges`, invariant to travel direction and OSM way subdivision!).
+    /// `forward_edges ∪ reverse_edges`, invariant to travel direction and OSM way subdivision), or
+    /// station-catchment overlap `[0, 1]` between two underground Metro corridors (allowing 1 free
+    /// central interchange station so orthogonal crosses score `0.0` while parallel spokes score high).
     pub fn surface_edge_overlap_ratio(
         &self,
         c1: usize,
@@ -254,6 +257,43 @@ impl CorridorRouteCache {
         c2: usize,
         m2: TransitMode,
     ) -> f32 {
+        if m1 == TransitMode::Metro && m2 == TransitMode::Metro {
+            let Some(ta) = self.get(c1, TransitMode::Metro) else {
+                return 0.0;
+            };
+            let Some(tb) = self.get(c2, TransitMode::Metro) else {
+                return 0.0;
+            };
+            if ta.stop_xy.len() < 2 || tb.stop_xy.len() < 2 {
+                return 0.0;
+            }
+            // Symmetric greedy 1-to-1 station matching within 650m so overlap(A, B) == overlap(B, A)
+            // always, and two stops on one line can never double-match a single central hub!
+            let r2 = 650.0f32 * 650.0f32;
+            let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
+            for (ia, pa) in ta.stop_xy.iter().enumerate() {
+                for (ib, pb) in tb.stop_xy.iter().enumerate() {
+                    let d2 = pa.distance_sq(*pb);
+                    if d2 <= r2 {
+                        pairs.push((d2, ia, ib));
+                    }
+                }
+            }
+            pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+            let mut used_a = vec![false; ta.stop_xy.len()];
+            let mut used_b = vec![false; tb.stop_xy.len()];
+            let mut matched = 0usize;
+            for (_, ia, ib) in pairs {
+                if !used_a[ia] && !used_b[ib] {
+                    used_a[ia] = true;
+                    used_b[ib] = true;
+                    matched += 1;
+                }
+            }
+            let excess = matched.saturating_sub(1);
+            let denom = ta.stop_xy.len().min(tb.stop_xy.len()).saturating_sub(1).max(1);
+            return ((excess as f32) / (denom as f32)).clamp(0.0, 1.0);
+        }
         if m1 == TransitMode::Metro || m2 == TransitMode::Metro {
             return 0.0;
         }
@@ -570,9 +610,15 @@ pub fn discover_candidate_corridors_with_flows(
     //    Guarantees every major trunk converges on the EXACT SAME Takt interchange hub!
     // -----------------------------------------------------------------------
     let mut sector_anchors: [Option<(f32, MetersXY)>; 8] = [None; 8];
+    let max_zone_act = zones
+        .iter()
+        .map(|z| (z.residents as f32) + (z.jobs as f32) * 1.15)
+        .fold(1.0f32, f32::max);
+    let min_urban_act = (max_zone_act * 0.06).clamp(10.0, 180.0);
+
     if let Some(hub0) = core_hub {
-        let min_r = (city_span * 0.18).max(400.0);
-        let max_r = (city_span * 0.56).max(min_r + 300.0);
+        let min_r = (city_span * 0.16).max(400.0);
+        let max_r = (city_span * 0.48).max(min_r + 300.0);
         for z in zones {
             if is_in_water(world, z.center_xy) {
                 continue;
@@ -582,11 +628,12 @@ pub fn discover_candidate_corridors_with_flows(
                 continue;
             }
             let act = (z.residents as f32) + (z.jobs as f32) * 1.15;
-            if act <= 10.0 {
+            if act < min_urban_act {
                 continue;
             }
-            // Prefer well-populated outer urban districts (distance-weighted so lines reach suburbs!)
-            let radial_w = (d / max_r).clamp(0.35, 1.0);
+            // Concave distance weighting: favors genuine populated urban districts at useful
+            // transit reach without artificially pushing terminals onto empty bbox borders.
+            let radial_w = ((d / min_r).sqrt()).clamp(0.75, 1.35);
             let sc = act * radial_w;
             let ang = (z.center_xy.y - hub0.y).atan2(z.center_xy.x - hub0.x);
             let bin = (((ang + std::f32::consts::PI) / std::f32::consts::TAU) * 8.0)
@@ -685,14 +732,75 @@ pub fn discover_candidate_corridors_with_flows(
     }
 
     // -----------------------------------------------------------------------
-    // 3. Top Desire-Line Backbones (snapped cleanly through Hub 0 if passing nearby!)
+    // 2b. Flow-Driven Arterial Spines (extracted directly from routed 24h street flows,
+    //     zero assumption that the city is monocentric or radial!)
     // -----------------------------------------------------------------------
+    if let Some(flows) = arterial_edge_flows {
+        let spines = extract_flow_driven_spines(
+            world,
+            flows,
+            min_corridor_len,
+            (city_span * 0.72).max(min_corridor_len + 500.0),
+            6,
+        );
+        for (idx_s, (a, mid, b, flow_sc)) in spines.into_iter().enumerate() {
+            if selected.len() >= trunk_limit {
+                break;
+            }
+            if is_in_water(world, a) || is_in_water(world, b) {
+                continue;
+            }
+            if is_duplicate(&selected, a, b, dedup_radius) {
+                continue;
+            }
+            let (len, grade, mid_hubs) = match mid {
+                Some(m) if a.distance_to(m) >= 350.0 && m.distance_to(b) >= 350.0 => (
+                    a.distance_to(m) + m.distance_to(b),
+                    estimate_corridor_grade(world, a, m).max(estimate_corridor_grade(world, m, b)),
+                    vec![m],
+                ),
+                _ => (a.distance_to(b), estimate_corridor_grade(world, a, b), Vec::new()),
+            };
+            if len < min_corridor_len {
+                continue;
+            }
+            let id = selected.len();
+            selected.push(CandidateCorridor {
+                id,
+                label: format!("Flow Spine {}", idx_s + 1),
+                role: CorridorRole::Trunk,
+                start_xy: a,
+                end_xy: b,
+                length_m: len,
+                daily_demand_score: base_desire_score * (1.15 - 0.06 * idx_s as f32).max(0.6)
+                    + flow_sc.min(base_desire_score),
+                approx_max_grade_pct: grade,
+                hub_points: mid_hubs,
+            });
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Top Urban Desire-Line Backbones (filtering out pure motorway-border gateway spikes!)
+    // -----------------------------------------------------------------------
+    let zone_act = |zi: u16| -> f32 {
+        zones
+            .get(zi as usize)
+            .map(|z| (z.residents as f32) + (z.jobs as f32) * 1.15)
+            .unwrap_or(0.0)
+    };
     let mut raw_desires: Vec<(MetersXY, MetersXY, f32)> = desires
         .iter()
-        .take(80)
-        .filter(|dl| dl.distance_m >= min_corridor_len && dl.daily_trips > 0)
+        .take(100)
+        .filter(|dl| {
+            dl.distance_m >= min_corridor_len
+                && dl.daily_trips > 0
+                && zone_act(dl.from_zone) >= min_urban_act
+                && zone_act(dl.to_zone) >= min_urban_act
+        })
         .map(|dl| {
-            let sc = (dl.daily_trips as f32) * (dl.distance_m / 1000.0).clamp(0.8, 6.0);
+            // Concave length factor: prioritize high ridership without artificially favoring bbox corners
+            let sc = (dl.daily_trips as f32) * (dl.distance_m / 1000.0).sqrt().clamp(0.8, 2.8);
             (dl.from_xy, dl.to_xy, sc)
         })
         .collect();
@@ -952,6 +1060,173 @@ pub fn road_depot_sites(world: &CityWorld) -> Vec<(f32, MetersXY)> {
     sites
 }
 
+/// Extracts up to `max_spines` continuous high-flow arterial spines directly from simulated
+/// or routed 24h edge flows (`arterial_edge_flows`), peeling covered flow after each spine so
+/// independent corridors emerge naturally for monocentric, polycentric, or linear cities.
+fn extract_flow_driven_spines(
+    world: &CityWorld,
+    flows: &[f32],
+    min_len_m: f32,
+    max_len_m: f32,
+    max_spines: usize,
+) -> Vec<(MetersXY, Option<MetersXY>, MetersXY, f32)> {
+    let g = &world.graph;
+    let m = g.num_edges();
+    let n = g.num_nodes();
+    if m == 0 || n == 0 || flows.len() < m {
+        return Vec::new();
+    }
+
+    // Build undirected residual flow per arterial edge (excluding Motorways/Trunks where urban transit stops cannot sit)
+    let mut residual = vec![0.0f32; m];
+    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    for e in 0..m {
+        if matches!(
+            g.edge_road_class[e],
+            RoadClass::Motorway | RoadClass::Trunk | RoadClass::Service | RoadClass::Track
+        ) {
+            continue;
+        }
+        let f = flows[e];
+        if f <= 1.0 {
+            continue;
+        }
+        let u = g.edge_sources[e].as_usize();
+        let v = g.edge_targets[e].as_usize();
+        if u == v || u >= n || v >= n {
+            continue;
+        }
+        let twin_f = if g.edge_twins[e].is_valid() {
+            flows.get(g.edge_twins[e].as_usize()).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let combined = f + twin_f;
+        residual[e] = combined;
+        adj[u].push((v, e));
+        adj[v].push((u, e));
+    }
+
+    let mut out = Vec::new();
+    for _ in 0..max_spines {
+        // Pick the highest-residual-flow arterial seed edge
+        let mut best_e = None;
+        let mut best_f = 0.0f32;
+        for (e, &f) in residual.iter().enumerate() {
+            if f > best_f {
+                best_f = f;
+                best_e = Some(e);
+            }
+        }
+        let Some(seed_e) = best_e else {
+            break;
+        };
+        if best_f < 10.0 {
+            break;
+        }
+        let min_continue_f = best_f * 0.14;
+        let u0 = g.edge_sources[seed_e].as_usize();
+        let v0 = g.edge_targets[seed_e].as_usize();
+
+        let walk_dir = |start_node: usize,
+                        prev_node: usize,
+                        visited: &mut Vec<bool>,
+                        max_walk: f32|
+         -> (Vec<usize>, Vec<usize>, f32) {
+            let mut nodes = vec![start_node];
+            let mut edges = Vec::new();
+            let mut cur = start_node;
+            let mut prev = prev_node;
+            let mut dist = 0.0f32;
+            while dist < max_walk {
+                let p_xy = g.node_xy[prev];
+                let c_xy = g.node_xy[cur];
+                let dx = c_xy.x - p_xy.x;
+                let dy = c_xy.y - p_xy.y;
+                let dlen = (dx * dx + dy * dy).sqrt().max(1e-3);
+                let (ux, uy) = (dx / dlen, dy / dlen);
+
+                let mut next_pick = None;
+                let mut next_sc = 0.0f32;
+                for &(nb, ei) in &adj[cur] {
+                    if nb == prev || visited[nb] {
+                        continue;
+                    }
+                    let rf = residual[ei];
+                    if rf < min_continue_f {
+                        continue;
+                    }
+                    let n_xy = g.node_xy[nb];
+                    let vx = n_xy.x - c_xy.x;
+                    let vy = n_xy.y - c_xy.y;
+                    let vlen = (vx * vx + vy * vy).sqrt().max(1e-3);
+                    let dot = (ux * vx + uy * vy) / vlen;
+                    // Smooth forward continuation (<= ~75° bend)
+                    if dot < 0.25 {
+                        continue;
+                    }
+                    let sc = rf * (0.55 + 0.45 * dot);
+                    if sc > next_sc {
+                        next_sc = sc;
+                        next_pick = Some((nb, ei));
+                    }
+                }
+                let Some((nb, ei)) = next_pick else {
+                    break;
+                };
+                visited[nb] = true;
+                dist += g.edge_length_m[ei];
+                nodes.push(nb);
+                edges.push(ei);
+                prev = cur;
+                cur = nb;
+            }
+            (nodes, edges, dist)
+        };
+
+        let mut visited = vec![false; n];
+        visited[u0] = true;
+        visited[v0] = true;
+        let half_max = max_len_m * 0.5;
+        let (fwd_nodes, fwd_edges, fwd_d) = walk_dir(v0, u0, &mut visited, half_max);
+        let (bwd_nodes, bwd_edges, bwd_d) = walk_dir(u0, v0, &mut visited, half_max);
+
+        // Peel residual flow along all traversed edges (and their twins) so subsequent spines diversify
+        let mut spine_edges = Vec::with_capacity(fwd_edges.len() + bwd_edges.len() + 1);
+        spine_edges.push(seed_e);
+        spine_edges.extend(fwd_edges);
+        spine_edges.extend(bwd_edges);
+        for &ei in &spine_edges {
+            residual[ei] *= 0.18;
+            let tw = g.edge_twins[ei];
+            if tw.is_valid() {
+                residual[tw.as_usize()] *= 0.18;
+            }
+        }
+
+        let total_d = fwd_d + bwd_d + g.edge_length_m[seed_e];
+        if total_d < min_len_m {
+            continue;
+        }
+        let mut full_nodes = Vec::with_capacity(bwd_nodes.len() + fwd_nodes.len());
+        for &nd in bwd_nodes.iter().rev() {
+            full_nodes.push(nd);
+        }
+        full_nodes.extend(fwd_nodes);
+        if full_nodes.len() < 2 {
+            continue;
+        }
+        let start_xy = g.node_xy[*full_nodes.first().unwrap()];
+        let end_xy = g.node_xy[*full_nodes.last().unwrap()];
+        let mid_xy = g.node_xy[full_nodes[full_nodes.len() / 2]];
+        if start_xy.distance_to(end_xy) < min_len_m * 0.55 {
+            continue; // Reject looping paths that fold back onto themselves
+        }
+        out.push((start_xy, Some(mid_xy), end_xy, best_f));
+    }
+    out
+}
+
 /// Precomputes ranked dry, low-land-cost peripheral depot candidate sites ONCE per optimization run.
 pub fn precompute_depot_sites(world: &CityWorld, demand: &DemandModel) -> Vec<(f32, MetersXY)> {
     let mut candidates: Vec<(f32, MetersXY)> = Vec::new();
@@ -966,7 +1241,7 @@ pub fn precompute_depot_sites(world: &CityWorld, demand: &DemandModel) -> Vec<(f
         candidates = road_depot_sites(world);
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-    candidates.truncate(16);
+    candidates.truncate(48);
     candidates
 }
 
@@ -983,7 +1258,7 @@ pub fn pick_depot_site_near(
         .iter()
         .map(|&(land, xy)| {
             let dist_km = xy.distance_to(anchor_xy) / 1000.0;
-            (land + dist_km * 0.14, xy)
+            (land + dist_km * 0.45, xy)
         })
         .collect();
     scored.sort_by(|a, b| a.0.total_cmp(&b.0));

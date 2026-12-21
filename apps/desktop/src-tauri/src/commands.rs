@@ -292,6 +292,8 @@ pub async fn get_roads_bin(state: State<'_, AppState>) -> Result<tauri::ipc::Res
 pub struct RunSimRequest {
     pub population: u32,
     pub equilibrium_iters: u32,
+    #[serde(default)]
+    pub point_queues: bool,
     pub external_commuter_share: f32,
     pub seed: u64,
     pub max_visual_trips: usize,
@@ -317,6 +319,11 @@ pub struct SimulationPayload {
     pub timings: Vec<StageTiming>,
     pub agent_scale: u16,
     pub sampled_visual_trips: usize,
+    pub required_fleet: u32,
+    pub depot_shortfall: u32,
+    /// Line ID, peak vehicles, fleet with spares, and peak one-way time (min).
+    pub verified_fleet: Vec<(u16, u32, u32, f32)>,
+    pub verified_validation: ValidationReport,
 }
 
 #[tauri::command]
@@ -361,7 +368,7 @@ pub async fn run_simulation(
 
     let world_bg = Arc::clone(&world);
     let transit_snap = state.current_transit();
-    let transit_arc = Arc::new(transit_snap.clone());
+    let mut verified_net = transit_snap.clone();
     let brushes = state.current_demand_brushes();
     let demand_sig = AppState::demand_brushes_signature(&brushes);
     let effective_pop = effective_population_with_brushes(req.population, &brushes);
@@ -402,6 +409,7 @@ pub async fn run_simulation(
 
         let mut s_cfg = SimConfig {
             equilibrium_iters: req.equilibrium_iters.clamp(1, 20),
+            point_queues: req.point_queues,
             max_visual_trips: req.max_visual_trips.min(60_000),
             seed: req.seed,
             ..Default::default()
@@ -476,7 +484,22 @@ pub async fn run_simulation(
         (false, 0, 0)
     };
 
+    let (required_fleet, depot_shortfall) =
+        verified_net.update_peak_fleet(&world, &sim.period_road_tt);
     let payload = SimulationPayload {
+        required_fleet,
+        depot_shortfall,
+        verified_validation: validate_transit_network(&world, &verified_net),
+        verified_fleet: verified_net.lines.iter().map(|line| {
+            let time = line.planning_round_trip_s(&world, &verified_net.stops);
+            let (peak, total) = line.fleet_requirement_from_round_trip(time);
+            let one_way_min = if line.is_loop || line.reverse_stops.is_empty() {
+                time / 60.0
+            } else {
+                time / 120.0
+            };
+            (line.id.0, peak, total, one_way_min)
+        }).collect(),
         run_id,
         metrics: sim.metrics.clone(),
         patterns: demand.patterns.clone(),
@@ -493,7 +516,7 @@ pub async fn run_simulation(
         demand_signature: demand_sig,
         cordon_signature: cordon_sig,
         world,
-        transit: transit_arc,
+        transit: Arc::new(verified_net),
         demand: Arc::new(demand),
         sim: Arc::new(sim),
     });
@@ -587,6 +610,7 @@ pub struct TransitLineDto {
     pub tsp_enabled: bool,
     pub peak_headway_s: u32,
     pub offpeak_headway_s: u32,
+    pub scheduled_runs: usize,
     pub stop_count: usize,
     pub length_km: f32,
     pub one_way_time_min: f32,
@@ -721,8 +745,16 @@ fn build_transit_snapshot(world: &CityWorld, net: &TransitNetwork) -> TransitNet
         .lines
         .iter()
         .map(|line| {
-            let one_way_s = line.free_flow_one_way_time_s(world, &net.stops);
-            let round_trip_s = line.round_trip_free_flow_time_s(world, &net.stops);
+            let round_trip_s = line.planning_round_trip_s(world, &net.stops);
+            let one_way_s = if line.planning_cycle_s.is_some() {
+                if line.is_loop || line.reverse_stops.is_empty() {
+                    round_trip_s
+                } else {
+                    round_trip_s * 0.5
+                }
+            } else {
+                line.free_flow_one_way_time_s(world, &net.stops)
+            };
             let len_m = line.one_way_length_m(world, &net.stops);
             let (peak_fleet, total_fleet) = line.fleet_requirement_from_round_trip(round_trip_s);
 
@@ -755,6 +787,12 @@ fn build_transit_snapshot(world: &CityWorld, net: &TransitNetwork) -> TransitNet
                             pts.push([xy.x, xy.y, 0.0]);
                         }
                     }
+                    for &e in &line.reverse_edges {
+                        let ei = e.as_usize();
+                        if ei < g.num_edges() {
+                            mg = mg.max(g.edge_max_grade_pct[ei]);
+                        }
+                    }
                     (pts, 0.0, 0.0, 0.0, mg)
                 } else {
                     let pts: Vec<[f32; 3]> = line
@@ -777,6 +815,7 @@ fn build_transit_snapshot(world: &CityWorld, net: &TransitNetwork) -> TransitNet
                 tsp_enabled: line.tsp_enabled,
                 peak_headway_s: line.service.peak_headway_s,
                 offpeak_headway_s: line.service.offpeak_headway_s,
+                scheduled_runs: line.timetable.len(),
                 stop_count: line.forward_stops.len(),
                 length_km: len_m / 1000.0,
                 one_way_time_min: one_way_s / 60.0,
@@ -787,7 +826,15 @@ fn build_transit_snapshot(world: &CityWorld, net: &TransitNetwork) -> TransitNet
                 max_depth_m: max_depth,
                 max_grade_pct: max_grade,
                 path_xy_depth,
-                stop_ids: line.forward_stops.iter().map(|s| s.0).collect(),
+                stop_ids: {
+                    let mut ids: Vec<u32> = line.forward_stops.iter().map(|s| s.0).collect();
+                    for s in &line.reverse_stops {
+                        if !ids.contains(&s.0) {
+                            ids.push(s.0);
+                        }
+                    }
+                    ids
+                },
             }
         })
         .collect();
@@ -913,31 +960,65 @@ pub async fn update_transit_line(
             .find(|l| l.id.0 == req.line_id)
             .ok_or_else(|| format!("transit line #{} not found", req.line_id))?;
 
+        if !line.timetable.is_empty()
+            && (req.peak_headway_s.is_some() || req.offpeak_headway_s.is_some())
+        {
+            return Err("GTFS departures are fixed by the imported timetable".into());
+        }
+        let mut sim_changed = false;
         if let Some(locked) = req.locked {
-            line.lock_state = if locked {
-                LockState::ManualLocked
-            } else {
-                LockState::Proposed
+            let existing = matches!(
+                line.lock_state,
+                LockState::ExistingLocked | LockState::ExistingEditable
+            );
+            line.lock_state = match (existing, locked) {
+                (true, true) => LockState::ExistingLocked,
+                (true, false) => LockState::ExistingEditable,
+                (false, true) => LockState::ManualLocked,
+                (false, false) => LockState::Proposed,
             };
         }
+        if req.dedicated_lane.is_some() || req.tsp_enabled.is_some() {
+            line.planning_cycle_s = None;
+        }
         if let Some(ded) = req.dedicated_lane {
-            line.dedicated_lane = line.mode == TransitMode::Brt || ded;
+            let next_ded = line.mode == TransitMode::Brt || ded;
+            if next_ded != line.dedicated_lane {
+                line.dedicated_lane = next_ded;
+                sim_changed = true;
+            }
         }
         if let Some(tsp) = req.tsp_enabled {
-            line.tsp_enabled = matches!(line.mode, TransitMode::Tram | TransitMode::Brt) && tsp;
+            let next_tsp = matches!(line.mode, TransitMode::Tram | TransitMode::Brt) && tsp;
+            if next_tsp != line.tsp_enabled {
+                line.tsp_enabled = next_tsp;
+                sim_changed = true;
+            }
         }
         if let Some(hw) = req.peak_headway_s {
-            line.service.peak_headway_s = hw.clamp(90, 3600);
+            let next_hw = hw.clamp(90, 3600);
+            if next_hw != line.service.peak_headway_s {
+                line.service.peak_headway_s = next_hw;
+                sim_changed = true;
+            }
         }
         if let Some(ohw) = req.offpeak_headway_s {
-            line.service.offpeak_headway_s = ohw.clamp(120, 3600);
+            let next_ohw = ohw.clamp(120, 3600);
+            if next_ohw != line.service.offpeak_headway_s {
+                line.service.offpeak_headway_s = next_ohw;
+                sim_changed = true;
+            }
         }
         if let Some(name) = req.name {
             if !name.trim().is_empty() {
                 line.name = name.trim().to_string();
             }
         }
-        state.bump_network_revision();
+        // Only bump network_revision when simulation-affecting service/infra fields change
+        // so locking or renaming a line preserves verified 24h economics, A/B diff & baseline!
+        if sim_changed {
+            state.bump_network_revision();
+        }
         guard.clone()
     };
 
@@ -1152,7 +1233,7 @@ fn build_osm_network(
             .iter()
             .filter(|l| l.mode == mode)
             .map(|l| {
-                let rt = l.round_trip_free_flow_time_s(world, &net.stops);
+                let rt = l.planning_round_trip_s(world, &net.stops);
                 l.fleet_requirement_from_round_trip(rt).1
             })
             .sum();
@@ -1483,6 +1564,10 @@ impl EconParamsRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RunOptimizerRequest {
+    #[serde(default)]
+    pub point_queues: bool,
+    #[serde(default)]
+    pub equilibrium_iters: u32,
     pub population: u32,
     pub econ: EconParamsRequest,
     pub weights: ObjectiveWeights,
@@ -1527,6 +1612,7 @@ pub struct ParetoAlternativeDto {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OptimizationPayloadDto {
+    pub used_simulated_roads: bool,
     pub run_id: u64,
     pub policy_name: Option<String>,
     pub evaluated_candidates: u32,
@@ -1543,35 +1629,31 @@ pub struct ApplyParetoPayloadDto {
     pub economics: EconomicsSummary,
 }
 
-fn current_boardings_and_vkt_saved(state: &AppState) -> (u32, f64) {
-    let snap_opt = state.current_sim_snapshot();
-    let base_opt = state.baseline_scenario.read().ok().and_then(|g| g.clone());
-    match snap_opt {
-        Some(snap) => {
-            let sim = &snap.sim;
-            let boardings: u32 = sim
-                .metrics
-                .line_ridership
-                .iter()
-                .map(|r| r.daily_boardings)
-                .sum::<u32>()
-                .max(sim.metrics.transit_trips);
-            let vkt_saved = match base_opt {
-                Some(ref base) => {
-                    let demand_changed = base.population != snap.demand.config.population
-                        || base.demand_signature != snap.demand_signature;
-                    if demand_changed {
-                        0.0
-                    } else {
-                        (base.metrics.total_vkt_km - sim.metrics.total_vkt_km).max(0.0)
-                    }
-                }
-                None => (sim.metrics.transit_trips as f64) * 3.8,
-            };
-            (boardings, vkt_saved)
-        }
-        None => (0, 0.0),
-    }
+fn trip_signature(snap: &SimSnapshot) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let t = &snap.demand.trips;
+    let mut hash = DefaultHasher::new();
+    t.agent_scale.hash(&mut hash);
+    t.agent_id.hash(&mut hash);
+    t.origin_node.hash(&mut hash);
+    t.dest_node.hash(&mut hash);
+    t.departure_s.hash(&mut hash);
+    hash.finish()
+}
+
+fn current_journeys_and_vkt_saved(state: &AppState, snap: &SimSnapshot) -> (u32, f64) {
+    let base = state.baseline_scenario.read().ok().and_then(|g| g.clone());
+    let saved = base
+        .filter(|a| {
+            a.point_queues == snap.sim.config.point_queues
+                && a.iterations == snap.sim.config.equilibrium_iters
+                && a.demand_signature == snap.demand_signature
+                && a.trip_signature == trip_signature(snap)
+        })
+        .map_or(0., |a| {
+            a.metrics.total_vkt_km - snap.sim.metrics.total_vkt_km
+        });
+    (snap.sim.metrics.fare_journeys(), saved)
 }
 
 #[tauri::command]
@@ -1582,10 +1664,16 @@ pub fn evaluate_transit_economics(
     let world = state
         .current_world()
         .ok_or_else(|| "no active city loaded".to_string())?;
-    let net = state.current_transit();
     let cfg = req.to_econ_config();
-    let (boardings, vkt_saved) = current_boardings_and_vkt_saved(&state);
-    Ok(evaluate_economics(&world, &net, &cfg, boardings, vkt_saved))
+    if let Some(snap) = state.current_sim_snapshot().filter(|s| {
+        (s.city_revision, s.network_revision) == state.current_revisions()
+            && s.demand_revision == state.current_demand_revision()
+    }) {
+        let (journeys, vkt_saved) = current_journeys_and_vkt_saved(&state, &snap);
+        Ok(evaluate_economics(&snap.world, &snap.transit, &cfg, journeys, vkt_saved))
+    } else {
+        Ok(evaluate_economics(&world, &state.current_transit(), &cfg, 0, 0.0))
+    }
 }
 
 #[tauri::command]
@@ -1617,23 +1705,40 @@ pub async fn run_optimizer_cmd(
     };
     let brushes = state.current_demand_brushes();
     let effective_pop = effective_population_with_brushes(req.population, &brushes);
+    let base_net = state.current_transit();
+    let effective_fare = if req.econ.include_farebox_revenue {
+        req.econ.fare_per_boarding_usd as f32
+    } else {
+        0.0
+    };
     let existing_snap = state.current_sim_snapshot();
     let existing_demand = existing_snap
         .as_ref()
         .filter(|s| {
-            s.demand_revision == demand_rev && s.demand.config.population == effective_pop
+            s.demand_revision == demand_rev
+                && s.demand.config.population == effective_pop
+                && s.demand.config.seed == req.seed
+                && s.demand.config.external_commuter_share == 0.14
         })
         .map(|s| Arc::clone(&s.demand));
     let existing_sim = existing_snap
         .as_ref()
         .filter(|s| {
-            s.network_revision == net_rev
+            // Only reuse measured 24h road times as the FastEval no-transit baseline when the
+            // cached simulation was itself a clean no-transit baseline (prevents double-counting
+            // dedicated-lane penalties or biasing VKT relief against an already-built network!).
+            s.transit.lines.is_empty()
                 && s.demand_revision == demand_rev
                 && s.demand.config.population == effective_pop
+                && s.demand.config.seed == req.seed
+                && s.demand.config.external_commuter_share == 0.14
+                && (s.sim.config.transit_fare_usd - effective_fare).abs() < 0.001
+                && s.sim.config.point_queues == req.point_queues
+                && s.sim.config.equilibrium_iters == req.equilibrium_iters.clamp(1, 20)
                 && s.cordon_signature == cordon_sig
         })
         .map(|s| Arc::clone(&s.sim));
-    let base_net = state.current_transit();
+    let used_simulated_roads = existing_sim.is_some();
     let active_policy = if req.use_rl_policy {
         state.current_policy()
     } else {
@@ -1684,7 +1789,12 @@ pub async fn run_optimizer_cmd(
         };
         let tt_opt = existing_sim.as_ref().map(|s| s.period_road_tt.as_slice());
 
-        let mut opt_sim_cfg = SimConfig::default();
+        let mut opt_sim_cfg = SimConfig {
+            point_queues: req.point_queues,
+            equilibrium_iters: req.equilibrium_iters.clamp(1, 20),
+            transit_fare_usd: effective_fare,
+            ..SimConfig::default()
+        };
         if req.cordon_enabled && req.cordon_toll_usd > 0.0 && req.cordon_radius_m >= 100.0 {
             let center = match (req.cordon_lon, req.cordon_lat) {
                 (Some(lon), Some(lat)) => world_bg.meta.proj.to_local(LonLat::new(lon, lat)),
@@ -1772,6 +1882,7 @@ pub async fn run_optimizer_cmd(
     }
 
     Ok(OptimizationPayloadDto {
+        used_simulated_roads,
         run_id,
         policy_name,
         evaluated_candidates: opt_res.evaluated_candidates,
@@ -1936,17 +2047,16 @@ pub fn pin_scenario_baseline(
     let snap = state
         .current_sim_snapshot()
         .ok_or_else(|| "run a 24h simulation before pinning Scenario A baseline".to_string())?;
+    if (snap.city_revision, snap.network_revision) != state.current_revisions()
+        || snap.demand_revision != state.current_demand_revision()
+    {
+        return Err("Re-run the simulation before pinning this network".into());
+    }
     let sim = &snap.sim;
     // Price Baseline A against the EXACT transit network that produced `snap` (never a later edit!)
     let net = &snap.transit;
     let cfg = req.to_econ_config();
-    let boardings: u32 = sim
-        .metrics
-        .line_ridership
-        .iter()
-        .map(|r| r.daily_boardings)
-        .sum::<u32>()
-        .max(sim.metrics.transit_trips);
+    let boardings = sim.metrics.fare_journeys();
     let economics = evaluate_economics(&world, net, &cfg, boardings, 0.0);
     let pinned_name = if name.trim().is_empty() {
         "Baseline A".to_string()
@@ -1960,6 +2070,10 @@ pub fn pin_scenario_baseline(
             population: snap.demand.config.population,
             demand_revision: snap.demand_revision,
             demand_signature: snap.demand_signature,
+            trip_signature: trip_signature(&snap),
+            iterations: sim.config.equilibrium_iters,
+            point_queues: sim.config.point_queues,
+            completed_times: sim.xray.completed_times(),
             metrics: sim.metrics.clone(),
             economics,
         });
@@ -1982,6 +2096,11 @@ pub async fn get_scenario_diff(
     let Some(snap) = state.current_sim_snapshot() else {
         return Ok(None);
     };
+    if (snap.city_revision, snap.network_revision) != state.current_revisions()
+        || snap.demand_revision != state.current_demand_revision()
+    {
+        return Ok(None);
+    }
     let baseline = match state.baseline_scenario.read() {
         Ok(g) => g.clone(),
         Err(_) => None,
@@ -1990,26 +2109,34 @@ pub async fn get_scenario_diff(
         return Ok(None);
     };
 
-    let net = state.current_transit();
     let cfg = req.to_econ_config();
     tokio::task::spawn_blocking(move || {
-        let boardings: u32 = snap
-            .sim
-            .metrics
-            .line_ridership
-            .iter()
-            .map(|r| r.daily_boardings)
-            .sum::<u32>()
-            .max(snap.sim.metrics.transit_trips);
+        let net = &snap.transit;
         let demand_changed = base.population != snap.demand.config.population
-            || base.demand_signature != snap.demand_signature;
-        // Reserve network-attributed VKT/CO2 savings strictly for matched demand scenarios!
-        let vkt_saved = if demand_changed {
-            0.0
+            || base.demand_signature != snap.demand_signature
+            || base.trip_signature != trip_signature(&snap);
+        let model_changed = base.point_queues != snap.sim.config.point_queues
+            || base.iterations != snap.sim.config.equilibrium_iters;
+        let comparable = !demand_changed && !model_changed;
+        let (matched_trips, delta_avg_travel_time_min, delta_p90_travel_time_min) = if comparable {
+            snap.sim
+                .xray
+                .paired_times(&base.completed_times, snap.demand.trips.agent_scale)
         } else {
-            (base.metrics.total_vkt_km - snap.sim.metrics.total_vkt_km).max(0.0)
+            (0, None, None)
         };
-        let cand_econ = evaluate_economics(&snap.world, &net, &cfg, boardings, vkt_saved);
+        let vkt_saved = if comparable {
+            base.metrics.total_vkt_km - snap.sim.metrics.total_vkt_km
+        } else {
+            0.
+        };
+        let cand_econ = evaluate_economics(
+            &snap.world,
+            net,
+            &cfg,
+            snap.sim.metrics.fare_journeys(),
+            vkt_saved,
+        );
 
         let candidate_name = if demand_changed {
             if base.population != snap.demand.config.population {
@@ -2029,10 +2156,10 @@ pub async fn get_scenario_diff(
         Some(ScenarioDiff {
             baseline_name: base.name,
             candidate_name,
-            delta_avg_travel_time_min: snap.sim.metrics.avg_travel_time_min
-                - base.metrics.avg_travel_time_min,
-            delta_p90_travel_time_min: snap.sim.metrics.p90_travel_time_min
-                - base.metrics.p90_travel_time_min,
+            matched_trips,
+            model_changed,
+            delta_avg_travel_time_min,
+            delta_p90_travel_time_min,
             delta_transit_share_pct: snap.sim.metrics.transit_share_pct
                 - base.metrics.transit_share_pct,
             delta_car_share_pct: snap.sim.metrics.car_share_pct - base.metrics.car_share_pct,
@@ -2387,6 +2514,12 @@ pub async fn select_link_analysis(
         let mut total_passing = 0u32;
 
         for (ci, &(r0, r1)) in xray.car_path_ranges.iter().enumerate() {
+            let Some(&ti) = xray.car_trip_indices.get(ci) else {
+                continue;
+            };
+            if !xray.completed[ti as usize] {
+                continue;
+            }
             let hits = *range_matches.entry((r0, r1)).or_insert_with(|| {
                 let slice = &xray.car_path_edges[r0 as usize..r1 as usize];
                 slice.iter().any(|&eid| eid == target_a || Some(eid) == target_b)
@@ -2569,9 +2702,17 @@ pub async fn inspect_agent(
             legs.push(AgentLegDto {
                 trip_id: idx as u32,
                 purpose: format!("{:?}", demand.trips.kind[idx]),
-                departure_s: demand.trips.departure_s[idx],
+                departure_s: sim.xray.departure_s[idx].min(86_400),
                 duration_min: dur_min,
-                mode: mode_label(m),
+                mode: if m == 255 {
+                    mode_label(m)
+                } else if sim.xray.departure_s[idx] >= 86_400 {
+                    "Deferred".into()
+                } else if !sim.xray.completed[idx] {
+                    format!("{} · in progress", mode_label(m))
+                } else {
+                    mode_label(m)
+                },
                 origin_xy: [o.x, o.y],
                 dest_xy: [d.x, d.y],
                 distance_km: o.distance_to(d) / 1000.0,
@@ -2858,4 +2999,24 @@ fn osm_import_checks_existing_depot_and_access() {
     assert!(net.depots[0].xy.x.abs() > 75.0);
     assert!(net.depots[0].is_existing);
     assert_eq!(net.lines[0].lock_state, LockState::ExistingLocked);
+}
+#[cfg(test)]
+#[test]
+fn paired_times_exclude_unfinished_and_fares_exclude_transfers() {
+    let candidate = sim_engine::SimXRayIndex {
+        completed: vec![true, false, true],
+        trip_duration_s: vec![120., 12., 500.],
+        ..Default::default()
+    };
+    assert_eq!(
+        candidate.paired_times(&[Some(180.), Some(30.), None], 2),
+        (2, Some(-1.), Some(-1.))
+    );
+    assert_eq!(candidate.paired_times(&[None; 3], 2), (0, None, None));
+    let m = SimMetrics {
+        transit_trips: 10,
+        denied_boardings: 2,
+        ..Default::default()
+    };
+    assert_eq!(m.fare_journeys(), 8);
 }

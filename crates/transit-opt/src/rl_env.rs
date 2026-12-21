@@ -238,8 +238,14 @@ impl<'a> TransitDesignEnv<'a> {
             })
             .collect();
 
-        let (init_net, _) =
-            materialize_network_mapped(w, &retained_base, &corridors, &depot_sites, &[]);
+        let (init_net, _) = materialize_network_mapped(
+            w,
+            &fast_ctx,
+            &retained_base,
+            &corridors,
+            &depot_sites,
+            &[],
+        );
         let base_eval = eval_network(w, &fast_ctx, &config, init_net);
         let init_score = base_eval.score;
 
@@ -623,6 +629,7 @@ impl<'a> TransitDesignEnv<'a> {
             let w = self.world.as_world();
             let (net, spec_map) = materialize_network_mapped(
                 w,
+                &self.fast_ctx,
                 &self.retained_base,
                 &self.corridors,
                 &self.depot_sites,

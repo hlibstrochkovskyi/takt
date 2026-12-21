@@ -114,12 +114,20 @@ body,
   }
 }
 
+button:focus:not(:focus-visible),
+[role="button"]:focus:not(:focus-visible),
+[role="switch"]:focus:not(:focus-visible),
+[role="tab"]:focus:not(:focus-visible),
+input:not([type="range"]):focus:not(:focus-visible) {
+  outline: none;
+}
+
 button:focus-visible,
 [role="button"]:focus-visible,
 [role="switch"]:focus-visible,
 [role="tab"]:focus-visible,
 input:not([type="range"]):focus-visible {
-  outline: 1.5px solid rgba(238, 240, 244, 0.72);
+  outline: 1px solid rgba(255, 255, 255, 0.24);
   outline-offset: 1px;
 }
 

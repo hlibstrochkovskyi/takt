@@ -496,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_spatial_queue_engine_is_deterministic_and_conserves_mass() {
+    fn fifo_queue_engine_is_deterministic_and_conserves_mass() {
         // 20x20 grid has 400 nodes and 1,520 directed edges -> triggers 6-core 1-barrier parallel engine!
         let city = build_grid_city(20, 120.0);
         assert!(city.graph.num_edges() >= 1024);
@@ -519,15 +519,19 @@ mod tests {
         let r1 = run_meso_simulation(&city, &demand, &cfg, None, None).unwrap();
         let r2 = run_meso_simulation(&city, &demand, &cfg, None, None).unwrap();
 
-        assert!(r1.metrics.car_trips >= 2000, "must exercise parallel spatial path");
+        assert!(r1.metrics.car_trips >= 2000, "must exercise a large batch");
         assert_eq!(r1.metrics.car_trips, r2.metrics.car_trips);
         assert_eq!(r1.metrics.walk_trips, r2.metrics.walk_trips);
         assert_eq!(r1.metrics.completed_car_trips, r2.metrics.completed_car_trips);
         assert_eq!(r1.metrics.active_at_midnight, r2.metrics.active_at_midnight);
         assert_eq!(r1.metrics.gridlock_releases, r2.metrics.gridlock_releases);
         assert_eq!(
-            r1.metrics.completed_car_trips + r1.metrics.active_at_midnight,
-            r1.metrics.car_trips
+            r1.xray.completed.iter().filter(|&&done| done).count() as u32
+                * demand.trips.agent_scale as u32
+                + r1.metrics.active_at_midnight
+                + r1.metrics.deferred_trips
+                + r1.metrics.unreachable_trips,
+            r1.metrics.total_trips
         );
         assert_eq!(r1.edge_congestion_x1000, r2.edge_congestion_x1000);
         assert!((r1.metrics.avg_travel_time_min - r2.metrics.avg_travel_time_min).abs() < 1e-6);
@@ -719,5 +723,140 @@ mod tests {
             "empty network surrogate must report ~0.0 km VKT saved, got {:.3} km",
             surr.car_vkt_saved_km
         );
+    }
+
+    #[test]
+    fn agent_tours_never_overlap_and_conserve_inventory_in_both_queue_modes() {
+        let city = build_grid_city(7, 250.0);
+        let demand = generate_demand(
+            &city,
+            &DemandConfig {
+                population: 12_000,
+                agent_scale: 1,
+                external_commuter_share: 0.14,
+                seed: 42,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for point_queues in [true, false] {
+            let cfg = SimConfig {
+                equilibrium_iters: 4,
+                point_queues,
+                max_visual_trips: 0,
+                seed: 42,
+                ..Default::default()
+            };
+            let out = run_meso_simulation(&city, &demand, &cfg, None, None).unwrap();
+            let scale = demand.trips.agent_scale as u32;
+            let completed_cnt = out.xray.completed.iter().filter(|&&c| c).count() as u32 * scale;
+            assert_eq!(
+                completed_cnt
+                    + out.metrics.active_at_midnight
+                    + out.metrics.deferred_trips
+                    + out.metrics.unreachable_trips,
+                out.metrics.total_trips,
+                "inventory mismatch for point_queues={point_queues}"
+            );
+
+            let mut by_agent: std::collections::BTreeMap<u32, Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for ti in 0..demand.trips.len() {
+                by_agent
+                    .entry(demand.trips.agent_id[ti].0)
+                    .or_default()
+                    .push(ti);
+            }
+            for trips in by_agent.values_mut() {
+                trips.sort_by_key(|&ti| (demand.trips.departure_s[ti], ti));
+                let mut prev_end: Option<f32> = None;
+                let mut stopped = false;
+                for &ti in trips.iter() {
+                    if out.xray.trip_mode[ti] == 255 {
+                        continue; // unreachable
+                    }
+                    let dep = out.xray.departure_s[ti];
+                    if stopped {
+                        assert!(
+                            dep >= SECONDS_PER_DAY,
+                            "trip {ti} departed at {dep} after an unfinished earlier leg (point_queues={point_queues})"
+                        );
+                        continue;
+                    }
+                    if let Some(end) = prev_end {
+                        if dep < SECONDS_PER_DAY {
+                            assert!(
+                                (dep as f32) + 1.5 >= end,
+                                "overlapping tour legs for trip {ti}: dep={dep}, prev_end={end:.1} (point_queues={point_queues})"
+                            );
+                        }
+                    }
+                    if out.xray.completed[ti] {
+                        prev_end = Some(dep as f32 + out.xray.trip_duration_s[ti]);
+                    } else {
+                        stopped = true;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exported_period_road_tt_excludes_origin_admission_queue_across_iters() {
+        use core_types::{AgentId, NodeId};
+        use demand_gen::{DemandConfig, DemandModel, TripKind, TripTable};
+
+        let mut city = build_grid_city(3, 5.0);
+        city.graph.edge_lanes.fill(1);
+        city.graph.edge_length_m.fill(5.0);
+        city.graph.edge_max_speed_mps.fill(0.5); // 5m / 0.5 m/s = 10s free-flow per edge
+        city.graph.edge_green_ratio.fill(1.0);
+        let e01 = city
+            .graph
+            .outgoing_edge_range(NodeId::new(0))
+            .find(|&e| city.graph.edge_targets[e] == NodeId::new(1))
+            .unwrap();
+        let ff = city.graph.free_flow_time_s(core_types::EdgeId::new(e01 as u32));
+
+        // Two cars simultaneously enter storage=1 edge (0 -> 1) at 08:00 (period 1).
+        // Car 1 traverses in 10s; Car 2 waits 10s in origin admission queue, then traverses in 10s.
+        let demand = DemandModel {
+            config: DemandConfig {
+                population: 2,
+                agent_scale: 1,
+                ..Default::default()
+            },
+            trips: TripTable {
+                agent_id: vec![AgentId::new(0), AgentId::new(1)],
+                origin_node: vec![NodeId::new(0), NodeId::new(0)],
+                dest_node: vec![NodeId::new(1), NodeId::new(1)],
+                origin_zone: vec![0, 0],
+                dest_zone: vec![0, 0],
+                departure_s: vec![8 * 3600, 8 * 3600],
+                kind: vec![TripKind::HomeToWork, TripKind::HomeToWork],
+                agent_scale: 1,
+            },
+            patterns: Default::default(),
+            timings: Vec::new(),
+        };
+        // Disable walking so both agents deterministically drive!
+        let mut cfg = SimConfig {
+            equilibrium_iters: 3,
+            point_queues: false,
+            max_walk_dist_m: 0.0,
+            max_visual_trips: 0,
+            seed: 1,
+            ..Default::default()
+        };
+        for iters in [1u32, 3u32] {
+            cfg.equilibrium_iters = iters;
+            let out = run_meso_simulation(&city, &demand, &cfg, None, None).unwrap();
+            let exported = out.period_road_tt[1][e01];
+            assert!(
+                (exported - ff).abs() < 0.25,
+                "iters={iters}: exported link time must remain pure in-link {ff:.2}s without origin queue leak, got {exported:.2}s"
+            );
+        }
     }
 }

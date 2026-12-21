@@ -147,6 +147,8 @@ export interface SimMetrics {
   transit_trips: number;
   completed_car_trips: number;
   active_at_midnight: number;
+  deferred_trips: number;
+  point_queues: boolean;
   unreachable_trips: number;
   gridlock_releases: number;
   car_share_pct: number;
@@ -183,6 +185,10 @@ export interface SimulationPayload {
   timings: StageTiming[];
   agent_scale: number;
   sampled_visual_trips: number;
+  required_fleet: number;
+  depot_shortfall: number;
+  verified_fleet: [number, number, number, number][];
+  verified_validation: ValidationReport;
 }
 
 export type TransitMode = "Bus" | "Brt" | "Tram" | "Metro";
@@ -214,6 +220,7 @@ export interface TransitLineDto {
   tsp_enabled: boolean;
   peak_headway_s: number;
   offpeak_headway_s: number;
+  scheduled_runs: number;
   stop_count: number;
   length_km: number;
   one_way_time_min: number;
@@ -463,6 +470,7 @@ export interface ParetoAlternativeDto {
 }
 
 export interface OptimizationPayloadDto {
+  used_simulated_roads: boolean;
   run_id: number;
   policy_name?: string | null;
   evaluated_candidates: number;
@@ -481,8 +489,10 @@ export interface ApplyParetoPayloadDto {
 export interface ScenarioDiff {
   baseline_name: string;
   candidate_name: string;
-  delta_avg_travel_time_min: number;
-  delta_p90_travel_time_min: number;
+  matched_trips: number;
+  model_changed: boolean;
+  delta_avg_travel_time_min: number | null;
+  delta_p90_travel_time_min: number | null;
   delta_transit_share_pct: number;
   delta_car_share_pct: number;
   delta_car_vkt_km: number;

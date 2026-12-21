@@ -1,10 +1,7 @@
 use crate::common::{mode_in_vehicle_comfort_mult, routing_period, NUM_ROUTING_PERIODS};
 use core_types::{CityWorld, EdgeId, LineId, MetersXY, StopId};
 use rstar::{PointDistance, RTree, RTreeObject, AABB};
-use transit_model::{
-    kinematic_segment_time_s, station_vertical_egress_s, ServiceProfile, TransitMode,
-    TransitNetwork,
-};
+use transit_model::{station_vertical_egress_s, ServiceProfile, TransitMode, TransitNetwork};
 
 /// Optimization objective for RAPTOR label comparisons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +32,111 @@ pub struct RaptorRoute {
     pub service: ServiceProfile,
     /// Surface road edges (empty for underground Metro).
     pub road_edges: Vec<EdgeId>,
+    pub timetable: Vec<Vec<[u32; 2]>>,
+    /// Per-run in-vehicle crowding multiplier `[run_idx][seg]` for scheduled GTFS routes (`>= 1.0`).
+    pub run_crowd_mult: Vec<Vec<f32>>,
+    /// Per-run denied-boarding wait penalty (seconds) `[run_idx][stop_pos]` for scheduled GTFS routes.
+    pub run_denied_wait: Vec<Vec<f32>>,
+    // Sorted `(departure_s, run_idx)` per stop within this FIFO (non-overtaking) run group.
+    departures: Vec<Vec<(u32, usize)>>,
+}
+
+impl RaptorRoute {
+    pub fn departures_in_period(&self, p: usize) -> f32 {
+        let bounds = [0, 6, 10, 15, 19, 22, 24];
+        if self.timetable.is_empty() {
+            self.service
+                .departures_between(bounds[p] * 3600, bounds[p + 1] * 3600)
+        } else {
+            self.timetable
+                .iter()
+                .filter(|run| run[0][1] < 86_400 && routing_period(run[0][1]) == p)
+                .count() as f32
+        }
+    }
+
+    fn boarding_candidates(
+        &self,
+        pos: usize,
+        ready: f32,
+        objective: RaptorObjective,
+    ) -> ([Option<(f32, usize, Option<usize>)>; 3], usize) {
+        let mut out = [None; 3];
+        let sec = ready.ceil() as u32;
+        if sec >= 86400 {
+            return (out, 0);
+        }
+        if self.timetable.is_empty() {
+            let p = routing_period(sec);
+            let penalty = self.stop_denied_wait_by_period[p][pos];
+            if let Some(hw) = self.service.headway_at_s(sec) {
+                out[0] = Some((hw as f32 * 0.5 + penalty, p, None));
+                return (out, 1);
+            }
+            return (out, 0);
+        }
+        let Some(times) = self.departures.get(pos) else {
+            return (out, 0);
+        };
+        let idx = times.partition_point(|&(t, _)| (t as f32) < ready);
+        let Some(slice) = times.get(idx..(idx + 3).min(times.len())) else {
+            return (out, 0);
+        };
+        if objective == RaptorObjective::Clock {
+            // Clock-only routing: earliest feasible departure with minimal denied-boarding wait dominates.
+            let mut best: Option<(f32, usize, usize)> = None;
+            for &(t, run) in slice {
+                if t >= 86400 {
+                    break;
+                }
+                let pen = self
+                    .run_denied_wait
+                    .get(run)
+                    .and_then(|v| v.get(pos))
+                    .copied()
+                    .unwrap_or(0.0);
+                let wait = (t as f32 - ready) + pen;
+                if best.map(|(bw, _, _)| wait < bw).unwrap_or(true) {
+                    best = Some((wait, routing_period(self.timetable[run][0][1]), run));
+                }
+                if pen <= 0.0 {
+                    break;
+                }
+            }
+            if let Some((wait, p, run)) = best {
+                out[0] = Some((wait, p, Some(run)));
+                return (out, 1);
+            }
+            return (out, 0);
+        }
+        // Generalized-cost routing: retain up to 3 consecutive runs whenever an earlier run carries
+        // denied-boarding delay OR downstream in-vehicle crowding (`crowd_mult > 1.0`), stopping as
+        // soon as an uncrowded zero-penalty run is reached (which strictly dominates all later runs!).
+        let mut count = 0usize;
+        for &(t, run) in slice {
+            if t >= 86400 {
+                break;
+            }
+            let pen = self
+                .run_denied_wait
+                .get(run)
+                .and_then(|v| v.get(pos))
+                .copied()
+                .unwrap_or(0.0);
+            let has_crowding = self
+                .run_crowd_mult
+                .get(run)
+                .and_then(|v| v.get(pos..))
+                .is_some_and(|tail| tail.iter().any(|&m| m > 1.0 + 1e-4));
+            let wait = (t as f32 - ready) + pen;
+            out[count] = Some((wait, routing_period(self.timetable[run][0][1]), Some(run)));
+            count += 1;
+            if pen <= 0.0 && !has_crowding {
+                break;
+            }
+        }
+        (out, count)
+    }
 }
 
 struct StopRTreeItem {
@@ -81,6 +183,9 @@ pub struct TransitLeg {
     pub route_idx: u32,
     pub board_pos: u16,
     pub alight_pos: u16,
+    pub service_period: usize,
+    /// Index of the exact scheduled departure within `RaptorRoute::timetable`, or `None` for frequency service.
+    pub run_idx: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +204,8 @@ struct RideParent {
     route_idx: u32,
     board_pos: u16,
     alight_pos: u16,
+    service_period: usize,
+    run_idx: Option<u32>,
 }
 
 /// Result of a One-to-All RAPTOR query from a single origin point & departure time.
@@ -122,20 +229,18 @@ impl RaptorNetwork {
         net: &TransitNetwork,
         period_road_tt: &[Vec<f32>],
     ) -> Self {
-        Self::build_with_overlay(world, net, period_road_tt, None, [0.0; NUM_ROUTING_PERIODS])
+        Self::build_with_overlay(world, net, period_road_tt, None)
     }
 
-    /// Zero-clone variant that applies a sparse per-edge dedicated-lane car-penalty overlay directly
-    /// without cloning `period_road_tt`.
+    /// Zero-clone variant that applies a shared per-edge, per-period dedicated-lane car-penalty
+    /// overlay directly without cloning `period_road_tt`.
     pub fn build_with_overlay(
         world: &CityWorld,
         net: &TransitNetwork,
         period_road_tt: &[Vec<f32>],
-        edge_ded_penalty_s: Option<&[f32]>,
-        period_ded_scale: [f32; NUM_ROUTING_PERIODS],
+        edge_ded_penalty_by_period: Option<&[[f32; NUM_ROUTING_PERIODS]]>,
     ) -> Self {
         let num_stops = net.stops.len();
-        let num_edges = world.graph.num_edges();
         let stop_xy: Vec<MetersXY> = net.stops.iter().map(|s| s.xy).collect();
         let stop_vertical_access_s: Vec<f32> =
             net.stops.iter().map(|s| s.vertical_access_s).collect();
@@ -145,16 +250,6 @@ impl RaptorNetwork {
             .map(|s| station_vertical_egress_s(s.mode, s.depth_m()))
             .collect();
         let stop_is_pnr: Vec<bool> = net.stops.iter().map(|s| s.is_park_and_ride).collect();
-
-        let tree_items: Vec<StopRTreeItem> = net
-            .stops
-            .iter()
-            .map(|s| StopRTreeItem {
-                stop_id: s.id,
-                xy: [s.xy.x, s.xy.y],
-            })
-            .collect();
-        let stop_tree = RTree::bulk_load(tree_items);
 
         let mut routes = Vec::new();
         let mut stop_to_routes = vec![Vec::new(); num_stops];
@@ -176,104 +271,127 @@ impl RaptorNetwork {
                     continue;
                 }
 
-                // Compute cumulative stop-to-stop travel times per routing period.
-                // Dedicated lanes only insulate from traffic on edges that actually have >= 2 lanes
-                // (single-lane streets cannot physically separate a lane without closing to cars).
-                let cum_time_by_period: [Vec<f32>; NUM_ROUTING_PERIODS] =
-                    std::array::from_fn(|p| {
-                        let mut cum = Vec::with_capacity(stops.len());
-                        cum.push(0.0f32);
-
-                        let road_cong_mult = if line.mode == TransitMode::Metro || edges.is_empty()
-                        {
-                            1.0f32
-                        } else {
-                            let mut ff_sum = 0.0f32;
-                            let mut cur_sum = 0.0f32;
-                            for &e in edges {
-                                let ei = e.as_usize();
-                                if ei >= num_edges {
-                                    continue;
-                                }
-                                let ff = world.graph.free_flow_time_s(e).max(0.5);
-                                let edge_has_dedicated_sep =
-                                    line.dedicated_lane && world.graph.edge_lanes[ei] >= 2;
-                                let cur = if edge_has_dedicated_sep {
-                                    ff
-                                } else {
-                                    let base_tt = period_road_tt
-                                        .get(p)
-                                        .and_then(|v| v.get(ei))
-                                        .copied()
-                                        .unwrap_or(ff);
-                                    let extra = edge_ded_penalty_s
-                                        .and_then(|ov| ov.get(ei))
-                                        .copied()
-                                        .unwrap_or(0.0)
-                                        * period_ded_scale[p];
-                                    base_tt + extra
-                                };
-                                ff_sum += ff;
-                                cur_sum += cur;
-                            }
-                            if ff_sum > 0.0 {
-                                (cur_sum / ff_sum).clamp(1.0, 4.5)
-                            } else {
-                                1.0
-                            }
-                        };
-
-                        // TSP reduces signal delay rather than speeding up kinematic acceleration
-                        let tsp_signal_saving = if line.tsp_enabled { 4.5 } else { 0.0 };
-                        let mut acc = 0.0f32;
-                        for w in stops.windows(2) {
-                            let a = stop_xy[w[0].as_usize()];
-                            let b = stop_xy[w[1].as_usize()];
-                            let dist = if line.mode == TransitMode::Metro {
-                                a.distance_to(b)
-                            } else {
-                                a.distance_to(b) * 1.22
-                            };
-                            let base_run = kinematic_segment_time_s(dist, &spec, None);
-                            let seg_run = (base_run * road_cong_mult - tsp_signal_saving)
-                                .max(base_run * 0.85);
-                            acc += seg_run + spec.dwell_time_s;
-                            cum.push(acc);
-                        }
-                        cum
-                    });
+                let cum_time_by_period = std::array::from_fn(|p| {
+                    line.direction_times_s(world, &net.stops, dir == 1, |e| {
+                        let time = period_road_tt
+                            .get(p)
+                            .and_then(|v| v.get(e))
+                            .copied()
+                            .unwrap_or(0.);
+                        let extra = edge_ded_penalty_by_period
+                            .and_then(|v| v.get(e))
+                            .map(|arr| arr[p])
+                            .unwrap_or(0.);
+                        time + extra
+                    })
+                });
 
                 let num_segs = stops.len() - 1;
-                let seg_crowd_mult_by_period: [Vec<f32>; NUM_ROUTING_PERIODS] =
-                    std::array::from_fn(|_| vec![1.0f32; num_segs]);
-                let stop_denied_wait_by_period: [Vec<f32>; NUM_ROUTING_PERIODS] =
-                    std::array::from_fn(|_| vec![0.0f32; stops.len()]);
+                // Partition scheduled timetables into FIFO (non-overtaking) run groups (Delling et al. 2015)
+                // so express runs overtaking local runs on the same stop sequence are always evaluated!
+                let run_groups: Vec<Vec<Vec<[u32; 2]>>> = if line.timetable.is_empty() {
+                    vec![Vec::new()]
+                } else {
+                    let mut sorted: Vec<Vec<[u32; 2]>> = line
+                        .timetable
+                        .iter()
+                        .filter(|run| run.len() == stops.len())
+                        .cloned()
+                        .collect();
+                    sorted.sort_by_key(|run| (run[0][1], run.last().map(|t| t[0]).unwrap_or(0)));
+                    let mut groups: Vec<Vec<Vec<[u32; 2]>>> = Vec::new();
+                    for run in sorted {
+                        if let Some(g) = groups.iter_mut().find(|g| {
+                            let prev = g.last().unwrap();
+                            prev.iter()
+                                .zip(run.iter())
+                                .all(|(a, b)| a[0] <= b[0] && a[1] <= b[1])
+                        }) {
+                            g.push(run);
+                        } else {
+                            groups.push(vec![run]);
+                        }
+                    }
+                    if groups.is_empty() {
+                        vec![Vec::new()]
+                    } else {
+                        groups
+                    }
+                };
 
-                let route_idx = routes.len() as u32;
-                for (pos, &sid) in stops.iter().enumerate() {
-                    stop_to_routes[sid.as_usize()].push((route_idx, pos as u16));
+                for group_tt in run_groups {
+                    let seg_crowd_mult_by_period: [Vec<f32>; NUM_ROUTING_PERIODS] =
+                        std::array::from_fn(|_| vec![1.0f32; num_segs]);
+                    let stop_denied_wait_by_period: [Vec<f32>; NUM_ROUTING_PERIODS] =
+                        std::array::from_fn(|_| vec![0.0f32; stops.len()]);
+
+                    let route_idx = routes.len() as u32;
+                    for (pos, &sid) in stops.iter().enumerate() {
+                        stop_to_routes[sid.as_usize()].push((route_idx, pos as u16));
+                    }
+
+                    let mut departures = Vec::new();
+                    let run_crowd_mult = if group_tt.is_empty() {
+                        Vec::new()
+                    } else {
+                        for i in 0..stops.len() {
+                            let mut times: Vec<_> = group_tt
+                                .iter()
+                                .enumerate()
+                                .map(|(r, run)| (run[i][1], r))
+                                .collect();
+                            times.sort_unstable();
+                            departures.push(times);
+                        }
+                        vec![vec![1.0f32; num_segs]; group_tt.len()]
+                    };
+                    let run_denied_wait = if group_tt.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![vec![0.0f32; stops.len()]; group_tt.len()]
+                    };
+
+                    routes.push(RaptorRoute {
+                        departures,
+                        timetable: group_tt,
+                        run_crowd_mult,
+                        run_denied_wait,
+                        route_idx,
+                        line_id: line.id,
+                        dir,
+                        mode: line.mode,
+                        stops: stops.clone(),
+                        cum_time_by_period: cum_time_by_period.clone(),
+                        seg_crowd_mult_by_period,
+                        stop_denied_wait_by_period,
+                        vehicle_capacity: spec.vehicle_capacity,
+                        service: line.service,
+                        road_edges: edges.clone(),
+                    });
                 }
-
-                routes.push(RaptorRoute {
-                    route_idx,
-                    line_id: line.id,
-                    dir,
-                    mode: line.mode,
-                    stops: stops.clone(),
-                    cum_time_by_period,
-                    seg_crowd_mult_by_period,
-                    stop_denied_wait_by_period,
-                    vehicle_capacity: spec.vehicle_capacity,
-                    service: line.service,
-                    road_edges: edges.clone(),
-                });
             }
         }
+
+        // Index ONLY actively served stops in the spatial R-tree so deleted/orphan stations
+        // never bias Voronoi stop-cluster dispersion or nearest-stop accessibility!
+        let tree_items: Vec<StopRTreeItem> = net
+            .stops
+            .iter()
+            .enumerate()
+            .filter(|(si, _)| !stop_to_routes[*si].is_empty())
+            .map(|(_, s)| StopRTreeItem {
+                stop_id: s.id,
+                xy: [s.xy.x, s.xy.y],
+            })
+            .collect();
+        let stop_tree = RTree::bulk_load(tree_items);
 
         let mut transfers = vec![Vec::new(); num_stops];
         for tr in &net.transfers {
             if tr.from_stop.as_usize() < num_stops
                 && tr.to_stop.as_usize() < num_stops
+                && !stop_to_routes[tr.from_stop.as_usize()].is_empty()
+                && !stop_to_routes[tr.to_stop.as_usize()].is_empty()
                 && tr.walk_time_s.is_finite()
                 && tr.walk_time_s >= 0.0
             {
@@ -302,7 +420,24 @@ impl RaptorNetwork {
 
     /// Runs a 3-round (up to 2 transfers) One-to-All RAPTOR query optimizing generalized cost.
     pub fn query_one_to_all(&self, origin_xy: MetersXY, dep_s: u32) -> RaptorResult {
-        self.query_one_to_all_with_objective(origin_xy, dep_s, RaptorObjective::Generalized)
+        self.query_one_to_all_inner(origin_xy, dep_s, RaptorObjective::Generalized, 0.0)
+    }
+
+    /// Runs a 3-round One-to-All RAPTOR query for a spatially aggregated zone centroid with
+    /// intra-zone RMS dispersion `origin_sigma_m` (`E[||X - s||] ≈ sqrt(d^2 + 0.5 * sigma^2)`),
+    /// eliminating the centroid-on-stop zero-walk optimism bias in `FastEval`.
+    pub fn query_one_to_all_with_dispersion(
+        &self,
+        origin_xy: MetersXY,
+        dep_s: u32,
+        origin_sigma_m: f32,
+    ) -> RaptorResult {
+        self.query_one_to_all_inner(
+            origin_xy,
+            dep_s,
+            RaptorObjective::Generalized,
+            origin_sigma_m.max(0.0),
+        )
     }
 
     /// Runs a 3-round One-to-All RAPTOR query optimizing either `Generalized` cost or earliest `Clock` arrival.
@@ -311,6 +446,47 @@ impl RaptorNetwork {
         origin_xy: MetersXY,
         dep_s: u32,
         objective: RaptorObjective,
+    ) -> RaptorResult {
+        self.query_one_to_all_inner(origin_xy, dep_s, objective, 0.0)
+    }
+
+    /// Counts spatially distinct stop clusters (`>= 120m` apart, up to `6`) inside `1.4 * sigma_m`
+    /// of `center`. By 2D Poisson/Voronoi geometry, when a zone has `k` spatially spread stops
+    /// (dense multi-line network), the expected distance from a random resident to their NEAREST
+    /// stop shrinks as `sigma / sqrt(k)` while remaining exact (`k = 1`) for a single corridor!
+    #[inline]
+    fn local_stop_cluster_count(&self, center: MetersXY, sigma_m: f32) -> f32 {
+        if sigma_m <= 1.0 {
+            return 1.0;
+        }
+        let r = (sigma_m * 1.4).max(160.0);
+        let r2 = r * r;
+        let sep2 = 120.0f32 * 120.0f32;
+        let env = AABB::from_corners([center.x - r, center.y - r], [center.x + r, center.y + r]);
+        let mut reps = [MetersXY::new(0.0, 0.0); 6];
+        let mut count = 0usize;
+        for item in self.stop_tree.locate_in_envelope_intersecting(&env) {
+            let xy = self.stop_xy[item.stop_id.as_usize()];
+            if center.distance_sq(xy) > r2 {
+                continue;
+            }
+            if reps[..count].iter().all(|p| p.distance_sq(xy) >= sep2) {
+                reps[count] = xy;
+                count += 1;
+                if count == reps.len() {
+                    break;
+                }
+            }
+        }
+        (count.max(1)) as f32
+    }
+
+    fn query_one_to_all_inner(
+        &self,
+        origin_xy: MetersXY,
+        dep_s: u32,
+        objective: RaptorObjective,
+        origin_sigma_m: f32,
     ) -> RaptorResult {
         let n = self.num_stops;
         let mut round_gen = vec![f32::INFINITY; n];
@@ -352,9 +528,16 @@ impl RaptorNetwork {
         let bike_mps = 3.8f32;
         let pnr_mps = 8.5f32;
 
+        let k_clusters = self.local_stop_cluster_count(origin_xy, origin_sigma_m);
+        let sigma2_half = 0.5 * origin_sigma_m * origin_sigma_m / k_clusters;
         for item in self.stop_tree.locate_in_envelope_intersecting(&env) {
             let sid = item.stop_id.as_usize();
-            let straight = origin_xy.distance_to(self.stop_xy[sid]);
+            let raw_straight = origin_xy.distance_to(self.stop_xy[sid]);
+            let straight = if sigma2_half > 0.0 {
+                (raw_straight * raw_straight + sigma2_half).sqrt()
+            } else {
+                raw_straight
+            };
             let d = straight * 1.18;
             let vert = self.stop_vertical_access_s[sid];
 
@@ -450,8 +633,23 @@ impl RaptorNetwork {
 
                 let mode_comfort = mode_in_vehicle_comfort_mult(route.mode);
 
-                // Active boarded state: (board_pos, board_stop, board_period, b_gen_with_wait, b_clock_with_wait, b_round, b_via_xfer, acc_gen_inveh, acc_clock_inveh)
-                let mut boarded: Option<(u16, StopId, usize, f32, f32, u8, bool, f32, f32)> = None;
+                // Active boarded labels (1 for frequency/uncrowded routes; up to 3 competing runs
+                // when scheduled runs have differing in-vehicle crowding multipliers so a less crowded
+                // slightly later departure is never prematurely discarded before alighting!).
+                #[derive(Clone, Copy)]
+                struct Onboard {
+                    run_index: Option<usize>,
+                    b_pos: u16,
+                    b_sid: StopId,
+                    service_period: usize,
+                    b_gen_w: f32,
+                    b_clock_w: f32,
+                    b_round: u8,
+                    b_xfer: bool,
+                    acc_g: f32,
+                    acc_c: f32,
+                }
+                let mut onboard: Vec<Onboard> = Vec::with_capacity(4);
 
                 for pos in (start_pos as usize)..route.stops.len() {
                     let sid = route.stops[pos];
@@ -459,34 +657,53 @@ impl RaptorNetwork {
 
                     // Advance on-board in-vehicle time, empirical mode comfort, & multiplicative crowding discomfort across segment (pos-1 -> pos)
                     if pos > 0 {
-                        if let Some(ref mut b) = boarded {
-                            let bp = b.2;
+                        for b in &mut onboard {
+                            let bp = b.service_period;
                             let cum_t = &route.cum_time_by_period[bp];
-                            let seg_dt = (cum_t[pos] - cum_t[pos - 1]).max(0.0);
-                            let mult = route.seg_crowd_mult_by_period[bp][pos - 1];
-                            b.7 += seg_dt * mode_comfort * mult; // Generalized in-vehicle time (comfort + crowding)
-                            b.8 += seg_dt; // Pure clock in-vehicle time (NO fake time distortion)
+                            let seg_dt = if let Some(idx) = b.run_index {
+                                let run = &route.timetable[idx];
+                                let from = if pos - 1 == b.b_pos as usize {
+                                    run[pos - 1][1]
+                                } else {
+                                    run[pos - 1][0]
+                                };
+                                run[pos][0].saturating_sub(from) as f32
+                            } else {
+                                (cum_t[pos] - cum_t[pos - 1]).max(0.0)
+                            };
+                            let mult = if let Some(idx) = b.run_index {
+                                route
+                                    .run_crowd_mult
+                                    .get(idx)
+                                    .and_then(|v| v.get(pos - 1))
+                                    .copied()
+                                    .unwrap_or(1.0)
+                            } else {
+                                route.seg_crowd_mult_by_period[bp][pos - 1]
+                            };
+                            b.acc_g += seg_dt * mode_comfort * mult; // Generalized in-vehicle time (comfort + crowding)
+                            b.acc_c += seg_dt; // Pure clock in-vehicle time (NO fake time distortion)
                         }
                     }
 
-                    // Try alighting if currently on board
-                    if let Some((b_pos, b_sid, _, b_gen_w, b_clock_w, b_round, b_xfer, acc_g, acc_c)) =
-                        boarded
-                    {
-                        let cand_gen = b_gen_w + acc_g;
-                        let cand_clock = b_clock_w + acc_c;
+                    // Try alighting from any currently active onboard run
+                    for b in &onboard {
+                        let cand_gen = b.b_gen_w + b.acc_g;
+                        let cand_clock = b.b_clock_w + b.acc_c;
                         if is_better(cand_gen, cand_clock, ride_gen[si], ride_clock[si])
                             && is_better(cand_gen, cand_clock, best_tr_gen[si], best_tr_clock[si])
                         {
                             ride_gen[si] = cand_gen;
                             ride_clock[si] = cand_clock;
                             ride_parents[si][round] = Some(RideParent {
-                                prev_stop: b_sid,
-                                prev_round: b_round,
-                                prev_via_xfer: b_xfer,
+                                prev_stop: b.b_sid,
+                                prev_round: b.b_round,
+                                prev_via_xfer: b.b_xfer,
                                 route_idx: r_idx,
-                                board_pos: b_pos,
+                                board_pos: b.b_pos,
                                 alight_pos: pos as u16,
+                                service_period: b.service_period,
+                                run_idx: b.run_index.map(|i| i as u32),
                             });
                             ride_improved[si] = true;
 
@@ -506,39 +723,122 @@ impl RaptorNetwork {
                         }
                     }
 
-                    // Check if boarding at `pos` from previous round improves current boarded state.
-                    // Evaluate service availability & headway at the ACTUAL boarding stop clock time!
+                    // Check if boarding at `pos` from previous round improves or introduces a competing run.
                     let prev_g = prev_gen[si];
                     let prev_c = prev_clock[si];
                     if prev_g.is_finite() && prev_c.is_finite() {
-                        let board_abs_s = dep_s.saturating_add(prev_c.max(0.0) as u32);
-                        if let Some(headway_s) = route.service.headway_at_s(board_abs_s) {
-                            let bp = routing_period(board_abs_s);
-                            let denied_w = route.stop_denied_wait_by_period[bp][pos];
-                            let wait_clock = 0.5 * (headway_s as f32) + denied_w;
-                            let wait_gen = wait_clock * 1.5
-                                + if round > 1 { transfer_penalty_s } else { 0.0 };
+                        let ready = dep_s as f32 + prev_c.max(0.);
+                        let (cands, cand_cnt) = route.boarding_candidates(pos, ready, objective);
+                        for (wait_clock, bp, run) in cands[..cand_cnt].iter().flatten().copied() {
+                            let wait_gen =
+                                wait_clock * 1.5 + if round > 1 { transfer_penalty_s } else { 0.0 };
                             let cand_b_gen = prev_g + wait_gen;
                             let cand_b_clock = prev_c + wait_clock;
-
-                            let replace = match boarded {
-                                None => true,
-                                Some((_, _, _, cur_bg, cur_bc, _, _, acc_g, acc_c)) => {
-                                    is_better(cand_b_gen, cand_b_clock, cur_bg + acc_g, cur_bc + acc_c)
-                                }
+                            let new_label = Onboard {
+                                run_index: run,
+                                b_pos: pos as u16,
+                                b_sid: sid,
+                                service_period: bp,
+                                b_gen_w: cand_b_gen,
+                                b_clock_w: cand_b_clock,
+                                b_round: prev_board_round[si],
+                                b_xfer: prev_board_xfer[si],
+                                acc_g: 0.0,
+                                acc_c: 0.0,
                             };
-                            if replace {
-                                boarded = Some((
-                                    pos as u16,
-                                    sid,
-                                    bp,
-                                    cand_b_gen,
-                                    cand_b_clock,
-                                    prev_board_round[si],
-                                    prev_board_xfer[si],
-                                    0.0,
-                                    0.0,
-                                ));
+
+                            if route.timetable.is_empty() || objective == RaptorObjective::Clock {
+                                let replace = match onboard.first() {
+                                    None => true,
+                                    Some(cur) => {
+                                        let dwell = cur
+                                            .run_index
+                                            .filter(|_| pos + 1 < route.stops.len())
+                                            .map(|idx| {
+                                                let r = &route.timetable[idx];
+                                                r[pos][1].saturating_sub(r[pos][0]) as f32
+                                            })
+                                            .unwrap_or(0.0);
+                                        let dwell_g = if dwell > 0.0 {
+                                            let m = cur
+                                                .run_index
+                                                .and_then(|idx| {
+                                                    route
+                                                        .run_crowd_mult
+                                                        .get(idx)
+                                                        .and_then(|v| v.get(pos))
+                                                        .copied()
+                                                })
+                                                .unwrap_or_else(|| {
+                                                    route.seg_crowd_mult_by_period[cur.service_period]
+                                                        [pos]
+                                                });
+                                            dwell * mode_comfort * m
+                                        } else {
+                                            0.0
+                                        };
+                                        is_better(
+                                            cand_b_gen,
+                                            cand_b_clock,
+                                            cur.b_gen_w + cur.acc_g + dwell_g,
+                                            cur.b_clock_w + cur.acc_c + dwell,
+                                        )
+                                    }
+                                };
+                                if replace {
+                                    onboard.clear();
+                                    onboard.push(new_label);
+                                }
+                            } else {
+                                // Scheduled Generalized routing: compare only against the same `run_index`
+                                // (keeping distinct competing runs alive until alighting!).
+                                if let Some(cur) = onboard.iter_mut().find(|b| b.run_index == run) {
+                                    let dwell = run
+                                        .filter(|_| pos + 1 < route.stops.len())
+                                        .map(|idx| {
+                                            let r = &route.timetable[idx];
+                                            r[pos][1].saturating_sub(r[pos][0]) as f32
+                                        })
+                                        .unwrap_or(0.0);
+                                    let dwell_g = if dwell > 0.0 {
+                                        let m = run
+                                            .and_then(|idx| {
+                                                route
+                                                    .run_crowd_mult
+                                                    .get(idx)
+                                                    .and_then(|v| v.get(pos))
+                                                    .copied()
+                                            })
+                                            .unwrap_or(1.0);
+                                        dwell * mode_comfort * m
+                                    } else {
+                                        0.0
+                                    };
+                                    if is_better(
+                                        cand_b_gen,
+                                        cand_b_clock,
+                                        cur.b_gen_w + cur.acc_g + dwell_g,
+                                        cur.b_clock_w + cur.acc_c + dwell,
+                                    ) {
+                                        *cur = new_label;
+                                    }
+                                } else {
+                                    // Keep at most 4 distinct active runs per route scan (pruning worst generalized)
+                                    if onboard.len() < 4 {
+                                        onboard.push(new_label);
+                                    } else if let Some((wi, _)) = onboard
+                                        .iter()
+                                        .enumerate()
+                                        .max_by(|(_, a), (_, b)| {
+                                            (a.b_gen_w + a.acc_g)
+                                                .total_cmp(&(b.b_gen_w + b.acc_g))
+                                        })
+                                    {
+                                        if cand_b_gen < onboard[wi].b_gen_w + onboard[wi].acc_g {
+                                            onboard[wi] = new_label;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -599,6 +899,17 @@ impl RaptorNetwork {
         res: &RaptorResult,
         dest_xy: MetersXY,
     ) -> Option<TransitJourney> {
+        self.evaluate_destination_with_dispersion(res, dest_xy, 0.0)
+    }
+
+    /// Evaluates the best multi-modal transit journey to a spatially aggregated destination zone
+    /// with intra-zone RMS dispersion `dest_sigma_m`.
+    pub fn evaluate_destination_with_dispersion(
+        &self,
+        res: &RaptorResult,
+        dest_xy: MetersXY,
+        dest_sigma_m: f32,
+    ) -> Option<TransitJourney> {
         let egress_r = 1200.0f32;
         let walk_mps = 1.25f32;
         let env = AABB::from_corners(
@@ -609,13 +920,21 @@ impl RaptorNetwork {
         let mut best_stop: Option<usize> = None;
         let mut best_total_gen = f32::INFINITY;
         let mut best_total_clock = f32::INFINITY;
+        let eff_sigma = dest_sigma_m.max(0.0);
+        let k_clusters = self.local_stop_cluster_count(dest_xy, eff_sigma);
+        let sigma2_half = 0.5 * eff_sigma * eff_sigma / k_clusters;
 
         for item in self.stop_tree.locate_in_envelope_intersecting(&env) {
             let si = item.stop_id.as_usize();
             if res.best_round[si] == 0 || !res.best_gen_s[si].is_finite() {
                 continue; // Must take at least 1 transit ride
             }
-            let straight = dest_xy.distance_to(self.stop_xy[si]);
+            let raw_straight = dest_xy.distance_to(self.stop_xy[si]);
+            let straight = if sigma2_half > 0.0 {
+                (raw_straight * raw_straight + sigma2_half).sqrt()
+            } else {
+                raw_straight
+            };
             if straight > egress_r {
                 continue;
             }
@@ -659,6 +978,8 @@ impl RaptorNetwork {
                     route_idx: rp.route_idx,
                     board_pos: rp.board_pos,
                     alight_pos: rp.alight_pos,
+                    service_period: rp.service_period,
+                    run_idx: rp.run_idx,
                 });
                 cur_stop = rp.prev_stop.as_usize();
                 cur_round = rp.prev_round as usize;
@@ -678,4 +999,187 @@ impl RaptorNetwork {
             legs,
         })
     }
+}
+
+#[test]
+fn boarding_uses_actual_run_including_wait_and_intermediate_dwell() {
+    let city = core_types::synthetic::build_grid_city(8, 500.);
+    let mut net = TransitNetwork::default();
+    let points = [0, 3, 7].map(|i| city.graph.node_xy[i]);
+    net.add_line_from_waypoints(
+        &city,
+        "B".into(),
+        TransitMode::Bus,
+        &points,
+        false,
+        false,
+        transit_model::LockState::ExistingLocked,
+        None,
+    )
+    .unwrap();
+    let line = &mut net.lines[0];
+    line.reverse_stops.clear();
+    line.reverse_edges.clear();
+    line.timetable = vec![
+        vec![[25200, 25200], [25380, 25440], [25680, 25680]],
+        vec![[32400, 32400], [33180, 33240], [34080, 34080]],
+    ];
+    let rn = RaptorNetwork::build(&city, &net, &[]);
+    assert_eq!(rn.routes.len(), 1);
+    assert_eq!(rn.routes[0].departures_in_period(1), 2.);
+    assert_eq!(rn.routes[0].departures_in_period(2), 0.);
+    for (depart, expected) in [(25100, 580.), (25300, 8780.), (32300, 1780.)] {
+        let result = rn.query_one_to_all(points[0], depart);
+        assert_eq!(result.best_clock_s[2], expected);
+    }
+    let late = rn.query_one_to_all(points[0], 32500);
+    assert!(!late.best_clock_s[2].is_finite());
+    let reverse = rn.query_one_to_all(points[2], 25000);
+    assert!(!reverse.best_clock_s[0].is_finite());
+}
+
+#[test]
+fn boarding_at_intermediate_stop_accounts_for_onboard_dwell_and_ignores_post_midnight_runs() {
+    let city = core_types::synthetic::build_grid_city(8, 300.);
+    let mut net = TransitNetwork::default();
+    let points = [0, 1, 5].map(|i| city.graph.node_xy[i]);
+    net.add_line_from_waypoints(
+        &city,
+        "B".into(),
+        TransitMode::Bus,
+        &points,
+        false,
+        false,
+        transit_model::LockState::ExistingLocked,
+        None,
+    )
+    .unwrap();
+    let line = &mut net.lines[0];
+    line.reverse_stops.clear();
+    line.reverse_edges.clear();
+    // Run 0 departs stop 0 at 07:00, arrives stop 1 at 07:01, dwells 600s until 07:11, arrives stop 2 at 07:16.
+    // Run 1 overtakes during that dwell: departs stop 1 at 07:02 and arrives stop 2 at 07:05.
+    // Run 2 departs after midnight (24:30) and must not inflate period-5 capacity.
+    line.timetable = vec![
+        vec![[25200, 25200], [25260, 25860], [26160, 26160]],
+        vec![[25140, 25140], [25320, 25320], [25500, 25500]],
+        vec![[88200, 88200], [88300, 88300], [88600, 88600]],
+    ];
+    let rn = RaptorNetwork::build(&city, &net, &[]);
+    let p1_deps: f32 = rn.routes.iter().map(|r| r.departures_in_period(1)).sum();
+    let p5_deps: f32 = rn.routes.iter().map(|r| r.departures_in_period(5)).sum();
+    assert_eq!(p1_deps, 2.);
+    assert_eq!(p5_deps, 0.);
+
+    // Departing at 07:00:00 (25200s) from 50m west of stop 1 (250m east of stop 0):
+    // stop 0 is missed for Run 1 (06:59) and missed for Run 0 (07:00, walk takes 236s);
+    // test instead from stop 0 at 07:00:00 (25200s): boarding Run 0 at stop 0 is instant (0s wait),
+    // arrives stop 1 at 07:01 (60s), dwells 600s -> arrives stop 2 at 07:16 (960s).
+    // Walking 100m? Use origin at 50m from stop 1? At 25200s, from origin 20m from stop 0,
+    // actually put origin at stop 0 departing 06:59:50 (25190s) with stop 1 90m away (walk ~85s -> 07:01:15):
+    // Wait: grid spacing is 300m, so place origin 100m from stop 1 (walk ~94s) and 200m from stop 0 (walk ~189s),
+    // departing at 06:56:50 (25010s):
+    //   - Stop 0: arrives 06:59:59 -> boards Run 0 at 07:00:00 (1s wait), arrives stop 1 at 07:01:00, dwells to 07:11:00 -> stop 2 at 07:16:00 (1150s).
+    //   - Stop 1: arrives 06:58:24 -> boards Run 1 at 07:02:00 (216s wait) -> stop 2 at 07:05:00 (490s!).
+    // Without accounting for Run 0's 600s dwell at stop 1, RAPTOR would compare arrival 07:01 against departure 07:02 and refuse Run 1!
+    let origin = MetersXY::new(
+        (points[0].x + points[1].x * 2.0) / 3.0,
+        (points[0].y + points[1].y * 2.0) / 3.0,
+    );
+    let res = rn.query_one_to_all(origin, 25010);
+    assert!(
+        (res.best_clock_s[2] - 490.0).abs() < 1e-3,
+        "expected overtaking Run 1 arrival in 490s, got {}",
+        res.best_clock_s[2]
+    );
+    let j = rn.evaluate_destination(&res, points[2]).unwrap();
+    assert_eq!(j.legs.len(), 1);
+    assert_eq!(j.legs[0].board_pos, 1);
+    assert!(j.legs[0].run_idx.is_some());
+}
+
+#[test]
+fn raptor_selects_faster_overtaking_express_over_earlier_local() {
+    let city = core_types::synthetic::build_grid_city(6, 400.);
+    let mut net = TransitNetwork::default();
+    let points = [0, 4].map(|i| city.graph.node_xy[i]);
+    net.add_line_from_waypoints(
+        &city,
+        "E".into(),
+        TransitMode::Bus,
+        &points,
+        false,
+        false,
+        transit_model::LockState::ExistingLocked,
+        None,
+    )
+    .unwrap();
+    let line = &mut net.lines[0];
+    line.reverse_stops.clear();
+    line.reverse_edges.clear();
+    // Local departs 07:00 -> arrives 07:30; Express departs 07:05 -> arrives 07:15
+    line.timetable = vec![
+        vec![[25200, 25200], [27000, 27000]],
+        vec![[25500, 25500], [26100, 26100]],
+    ];
+    let rn = RaptorNetwork::build(&city, &net, &[]);
+    assert_eq!(rn.routes.len(), 2, "overtaking runs must split into 2 FIFO groups");
+    // Ready at 06:59 (25140s): Express arrives at 07:15 (960s total), beating Local at 07:30 (1860s)
+    let res = rn.query_one_to_all_with_objective(points[0], 25140, RaptorObjective::Clock);
+    assert!(
+        (res.best_clock_s[1] - 960.0).abs() < 1e-3,
+        "expected Express arrival in 960s, got {}",
+        res.best_clock_s[1]
+    );
+    let j = rn.evaluate_destination(&res, points[1]).unwrap();
+    assert_eq!(j.legs.len(), 1);
+    assert!(j.legs[0].run_idx.is_some());
+}
+
+#[test]
+fn raptor_prefers_less_crowded_later_scheduled_run_for_generalized_objective() {
+    let city = core_types::synthetic::build_grid_city(6, 400.);
+    let mut net = TransitNetwork::default();
+    let points = [0, 4].map(|i| city.graph.node_xy[i]);
+    net.add_line_from_waypoints(
+        &city,
+        "C".into(),
+        TransitMode::Bus,
+        &points,
+        false,
+        false,
+        transit_model::LockState::ExistingLocked,
+        None,
+    )
+    .unwrap();
+    let line = &mut net.lines[0];
+    line.reverse_stops.clear();
+    line.reverse_edges.clear();
+    // Two 20-minute runs departing 1 minute apart (07:00 and 07:01), zero denied wait on both.
+    line.timetable = vec![
+        vec![[25200, 25200], [26400, 26400]],
+        vec![[25260, 25260], [26460, 26460]],
+    ];
+    let mut rn = RaptorNetwork::build(&city, &net, &[]);
+    assert_eq!(rn.routes.len(), 1);
+    // Run 0 is crowded (1.15x generalized in-vehicle discomfort -> +180s > 1.5 * 60s = 90s wait)
+    rn.routes[0].run_crowd_mult[0][0] = 1.15;
+    rn.routes[0].run_crowd_mult[1][0] = 1.0;
+
+    // Depart at 06:59:30 (25170s) so after 15s platform access (ready=25185s) BOTH 07:00 and 07:01 are catchable!
+    // Generalized routing must pick uncrowded Run 1 instead of prematurely breaking on Run 0!
+    let res_gen = rn.query_one_to_all(points[0], 25170);
+    let j_gen = rn.evaluate_destination(&res_gen, points[1]).unwrap();
+    assert_eq!(
+        j_gen.legs[0].run_idx,
+        Some(1),
+        "Generalized RAPTOR must choose uncrowded Run 1 (gen={:.1}s), got run {:?}",
+        j_gen.total_generalized_s,
+        j_gen.legs[0].run_idx
+    );
+
+    // Clock-only routing still picks the earliest arrival (Run 0)
+    let res_clk = rn.query_one_to_all_with_objective(points[0], 25170, RaptorObjective::Clock);
+    let j_clk = rn.evaluate_destination(&res_clk, points[1]).unwrap();
+    assert_eq!(j_clk.legs[0].run_idx, Some(0));
 }

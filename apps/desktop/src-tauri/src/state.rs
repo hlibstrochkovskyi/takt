@@ -27,6 +27,10 @@ pub struct PinnedScenario {
     pub population: u32,
     pub demand_revision: u64,
     pub demand_signature: u64,
+    pub trip_signature: u64,
+    pub point_queues: bool,
+    pub iterations: u32,
+    pub completed_times: Arc<[Option<f32>]>,
     pub metrics: SimMetrics,
     pub economics: EconomicsSummary,
 }

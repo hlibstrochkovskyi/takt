@@ -253,14 +253,58 @@ pub fn synthesize_trips(
         })
         .collect();
 
+    // Check the final graph, including cities cached before this check existed.
+    // A one-way portal need not itself belong to the job component.
+    let g = &world.graph;
+    let mut forward = vec![Vec::new(); g.num_nodes()];
+    let mut reverse = vec![Vec::new(); g.num_nodes()];
+    for (e, access) in g.edge_access.iter().enumerate() {
+        if access.contains(core_types::AccessMask::CAR) {
+            let from = g.edge_sources[e].as_usize();
+            let to = g.edge_targets[e].as_usize();
+            forward[from].push(to);
+            reverse[to].push(from);
+        }
+    }
+    let (component, sizes) = core_types::connectivity::compute_car_sccs(g.num_nodes(), &forward);
+    let mut jobs = vec![0.0; sizes.len()];
+    for z in zones {
+        let mut previous = 0.0;
+        for (&node, &cum) in z.work_nodes.iter().zip(&z.work_cdf) {
+            jobs[component[node.as_usize()] as usize] += cum - previous;
+            previous = cum;
+        }
+    }
+    let core = (0..sizes.len())
+        .filter(|&i| sizes[i] > 1)
+        .max_by(|&a, &b| jobs[a].total_cmp(&jobs[b]))
+        .unwrap_or(usize::MAX);
+    let connected = |adj: &[Vec<usize>]| {
+        let mut seen: Vec<_> = component.iter().map(|&c| c as usize == core).collect();
+        let mut stack: Vec<_> = (0..seen.len()).filter(|&i| seen[i]).collect();
+        while let Some(u) = stack.pop() {
+            for &v in &adj[u] {
+                if !seen[v] {
+                    seen[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        seen
+    };
+    let can_enter = connected(&reverse);
+    let can_leave = connected(&forward);
     // Inbound & outbound gateways for external commuter traffic
     let mut inbound_gws: Vec<(NodeId, f64)> = Vec::new();
     let mut outbound_gws: Vec<(NodeId, f64)> = Vec::new();
     for gw in &world.gateways {
-        if gw.is_inbound && gw.inflow_weight > 0.0 {
+        if gw.is_inbound
+            && can_enter.get(gw.node.as_usize()) == Some(&true)
+            && gw.inflow_weight > 0.0
+        {
             inbound_gws.push((gw.node, gw.inflow_weight as f64));
         }
-        if gw.is_outbound {
+        if gw.is_outbound && can_leave.get(gw.node.as_usize()) == Some(&true) {
             let w = gw.inflow_weight.max(1.0) as f64;
             outbound_gws.push((gw.node, w));
         }
@@ -275,7 +319,6 @@ pub fn synthesize_trips(
         cdf
     };
     let in_gw_cdf = build_gw_cdf(&inbound_gws);
-    let out_gw_cdf = build_gw_cdf(&outbound_gws);
 
     // Map each gateway node to its nearest zone index for desire-line aggregation
     let gw_zone_of = |node: NodeId| -> u16 {
@@ -319,7 +362,6 @@ pub fn synthesize_trips(
                 .unwrap_or(0)
         })
         .collect();
-    let _ = out_gw_cdf;
     let num_ext_agents = ((num_agents as f32) * ext_share) as u32;
     let num_res_agents = num_agents.saturating_sub(num_ext_agents);
 
@@ -353,10 +395,13 @@ pub fn synthesize_trips(
                         if wn != hn {
                             // Morning peak: N(08:05, 42 min) clamped to 05:30..10:30
                             let dep_am = (8.08 * 3600.0 + rng.next_normal_f32() * 2520.0)
-                                .clamp(5.5 * 3600.0, 10.5 * 3600.0) as u32;
+                                .clamp(5.5 * 3600.0, 10.5 * 3600.0)
+                                as u32;
                             // Evening peak: ~9h after AM departure + N(0, 45 min), strictly >= 15:30
-                            let dep_pm = ((dep_am as f32) + 9.0 * 3600.0 + rng.next_normal_f32() * 2700.0)
-                                .clamp(15.5 * 3600.0, 21.5 * 3600.0) as u32;
+                            let dep_pm =
+                                ((dep_am as f32) + 9.0 * 3600.0 + rng.next_normal_f32() * 2700.0)
+                                    .clamp(15.5 * 3600.0, 21.5 * 3600.0)
+                                    as u32;
 
                             trips.push((
                                 agent_id,
@@ -377,11 +422,13 @@ pub fn synthesize_trips(
                                         [sample_cdf(&err_z.errand_cdf, rng.next_f64())];
                                     let latest_mid_ret = dep_pm.saturating_sub(2400);
                                     if en != wn && latest_mid_ret > 11 * 3600 + 1800 {
-                                        let dep_mid = (12.5 * 3600.0 + rng.next_normal_f32() * 2100.0)
+                                        let dep_mid = (12.5 * 3600.0
+                                            + rng.next_normal_f32() * 2100.0)
                                             .clamp(11.0 * 3600.0, (latest_mid_ret - 1800) as f32)
                                             as u32;
-                                        let ret_mid = (dep_mid + 2100 + (rng.next_u64() % 1500) as u32)
-                                            .min(latest_mid_ret);
+                                        let ret_mid =
+                                            (dep_mid + 2100 + (rng.next_u64() % 1500) as u32)
+                                                .min(latest_mid_ret);
                                         trips.push((
                                             agent_id,
                                             wn,
@@ -425,13 +472,13 @@ pub fn synthesize_trips(
                     let ez = sample_cdf(&errand_cdfs[hz], rng.next_f64());
                     let err_z = &zones[ez];
                     if !err_z.errand_nodes.is_empty() {
-                        let en =
-                            err_z.errand_nodes[sample_cdf(&err_z.errand_cdf, rng.next_f64())];
+                        let en = err_z.errand_nodes[sample_cdf(&err_z.errand_cdf, rng.next_f64())];
                         if en != hn {
                             let dep_out = (13.5 * 3600.0 + rng.next_normal_f32() * 9000.0)
-                                .clamp(7.0 * 3600.0, 20.0 * 3600.0) as u32;
-                            let dep_back = (dep_out + 3600 + (rng.next_u64() % 5400) as u32)
-                                .min(23 * 3600);
+                                .clamp(7.0 * 3600.0, 20.0 * 3600.0)
+                                as u32;
+                            let dep_back =
+                                (dep_out + 3600 + (rng.next_u64() % 5400) as u32).min(23 * 3600);
                             trips.push((
                                 agent_id,
                                 hn,
@@ -464,41 +511,71 @@ pub fn synthesize_trips(
                 let gw_i = sample_cdf(&in_gw_cdf, rng.next_f64());
                 let in_node = inbound_gws[gw_i].0;
                 let in_z = in_gw_zones[gw_i] as usize;
-                let wz = sample_cdf(&work_cdfs[in_z], rng.next_f64());
-                let work_z = &zones[wz];
-                if !work_z.work_nodes.is_empty() {
-                    let wn = work_z.work_nodes[sample_cdf(&work_z.work_cdf, rng.next_f64())];
-                    if wn != in_node {
-                        let dep_am = (7.9 * 3600.0 + rng.next_normal_f32() * 2400.0)
-                            .clamp(5.5 * 3600.0, 10.5 * 3600.0) as u32;
-                        trips.push((
-                            agent_id,
-                            in_node,
-                            wn,
-                            in_z as u16,
-                            wz as u16,
-                            dep_am,
-                            TripKind::ExternalInbound,
-                        ));
-                        if !outbound_gws.is_empty() {
-                            let out_i = in_to_nearest_out[gw_i];
-                            let out_node = outbound_gws[out_i].0;
-                            let out_z = out_gw_zones[out_i];
-                            let dep_pm = ((dep_am as f32) + 9.2 * 3600.0 + rng.next_normal_f32() * 2400.0)
-                                .clamp(15.5 * 3600.0, 21.5 * 3600.0) as u32;
-                            if wn != out_node {
-                                trips.push((
-                                    agent_id,
-                                    wn,
-                                    out_node,
-                                    wz as u16,
-                                    out_z,
-                                    dep_pm,
-                                    TripKind::ExternalOutbound,
-                                ));
-                            }
-                        }
+                // Keep the original gravity draw whenever possible. Reject destinations
+                // outside the common core, or coincident with an arrival/departure gate.
+                let out_node = outbound_gws[in_to_nearest_out[gw_i]].0;
+                let destination = (0..32).find_map(|_| {
+                    let wz = sample_cdf(&work_cdfs[in_z], rng.next_f64());
+                    let z = &zones[wz];
+                    if z.work_nodes.is_empty() {
+                        return None;
                     }
+                    let node = z.work_nodes[sample_cdf(&z.work_cdf, rng.next_f64())];
+                    (component[node.as_usize()] as usize == core
+                        && node != in_node
+                        && node != out_node)
+                        .then_some((wz, node))
+                });
+                // Rare sparse networks can miss the core on every draw. Reuse
+                // the highest-weight eligible node instead of dropping the tour.
+                let destination = destination.or_else(|| {
+                    zones
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(wz, z)| {
+                            z.work_nodes
+                                .iter()
+                                .enumerate()
+                                .filter_map(move |(j, &node)| {
+                                    let weight =
+                                        z.work_cdf[j] - if j == 0 { 0. } else { z.work_cdf[j - 1] };
+                                    (weight > 0.).then_some((wz, node, weight))
+                                })
+                        })
+                        .filter(|&(_, n, _)| {
+                            n != in_node
+                                && n != out_node
+                                && component[n.as_usize()] as usize == core
+                        })
+                        .max_by(|a, b| a.2.total_cmp(&b.2))
+                        .map(|(z, n, _)| (z, n))
+                });
+                if let Some((wz, wn)) = destination {
+                    let dep_am = (7.9 * 3600.0 + rng.next_normal_f32() * 2400.0)
+                        .clamp(5.5 * 3600.0, 10.5 * 3600.0) as u32;
+                    trips.push((
+                        agent_id,
+                        in_node,
+                        wn,
+                        in_z as u16,
+                        wz as u16,
+                        dep_am,
+                        TripKind::ExternalInbound,
+                    ));
+                    let out_i = in_to_nearest_out[gw_i];
+                    let out_z = out_gw_zones[out_i];
+                    let dep_pm = ((dep_am as f32) + 9.2 * 3600.0 + rng.next_normal_f32() * 2400.0)
+                        .clamp(15.5 * 3600.0, 21.5 * 3600.0)
+                        as u32;
+                    trips.push((
+                        agent_id,
+                        wn,
+                        out_node,
+                        wz as u16,
+                        out_z,
+                        dep_pm,
+                        TripKind::ExternalOutbound,
+                    ));
                     return AgentTrips {
                         home_zone: None,
                         work_zone: Some(wz as u16),

@@ -188,3 +188,35 @@ mod tests {
         assert!(huge >= 5_000 && huge <= 600_000);
     }
 }
+
+#[test]
+fn external_commuters_avoid_disconnected_portals_in_both_directions() {
+    let mut city = core_types::synthetic::build_grid_city(8, 250.);
+    let bad = city.gateways[0].node;
+    city.gateways[0].inflow_weight = 1e7;
+    for e in 0..city.graph.num_edges() {
+        if city.graph.edge_sources[e] == bad || city.graph.edge_targets[e] == bad {
+            city.graph.edge_access[e] = core_types::AccessMask::WALK;
+        }
+    }
+    let demand = generate_demand(
+        &city,
+        &DemandConfig {
+            population: 5000,
+            agent_scale: 1,
+            external_commuter_share: 0.2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let trips = &demand.trips;
+    let mut n = 0;
+    for (i, k) in trips.kind.iter().enumerate() {
+        if matches!(k, TripKind::ExternalInbound | TripKind::ExternalOutbound) {
+            assert_ne!(trips.origin_node[i], bad);
+            assert_ne!(trips.dest_node[i], bad);
+            n += 1;
+        }
+    }
+    assert_eq!(n, 2000);
+}

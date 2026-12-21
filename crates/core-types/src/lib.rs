@@ -1,3 +1,4 @@
+pub mod connectivity;
 pub mod error;
 pub mod geo;
 pub mod graph;

@@ -108,6 +108,7 @@ export async function getRoadsBinary(): Promise<DecodedRoadBuffers> {
 export async function runSimulation(params: {
   population: number;
   equilibriumIters: number;
+  pointQueues: boolean;
   externalCommuterShare: number;
   seed: number;
   maxVisualTrips: number;
@@ -122,6 +123,7 @@ export async function runSimulation(params: {
     req: {
       population: params.population,
       equilibrium_iters: params.equilibriumIters,
+      point_queues: params.pointQueues,
       external_commuter_share: params.externalCommuterShare,
       seed: params.seed,
       max_visual_trips: params.maxVisualTrips,
@@ -328,6 +330,8 @@ export async function runOptimizer(params: {
   allowedModes: TransitMode[];
   maxNewLines: number;
   maxIterations: number;
+  pointQueues: boolean;
+  equilibriumIters: number;
   paretoCount: number;
   seed: number;
   useRlPolicy?: boolean;
@@ -345,6 +349,8 @@ export async function runOptimizer(params: {
       allowed_modes: params.allowedModes,
       max_new_lines: params.maxNewLines,
       max_iterations: params.maxIterations,
+      point_queues: params.pointQueues,
+      equilibrium_iters: params.equilibriumIters,
       pareto_count: params.paretoCount,
       seed: params.seed,
       use_rl_policy: params.useRlPolicy ?? true,
