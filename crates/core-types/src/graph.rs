@@ -1,6 +1,7 @@
 use crate::error::CoreError;
 use crate::geo::{polyline_length, turn_deflection_rad, MetersXY};
 use crate::ids::{EdgeId, NodeId};
+use crate::junction::uniform_signal_delay_s;
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -27,6 +28,9 @@ bitflags! {
         const BUS_LANE       = 0b0000_0001_0000;
         const TRAM_TRACK     = 0b0000_0010_0000;
         const SIGNALIZED_END = 0b0000_0100_0000;
+        /// Short link between two signalized nodes of the same physical junction.
+        /// It shares the green split but does not add a second red-phase wait.
+        const JUNCTION_INTERNAL = 0b0000_1000_0000;
     }
 }
 
@@ -237,19 +241,32 @@ impl RoadGraph {
         (base_vph * self.edge_green_ratio[i]) / 3600.0
     }
 
-    /// Free-flow travel time in seconds for cars (with uphill grade penalty).
+    /// Mean red-phase wait (seconds) at the downstream signal, zero for unsignalized ends.
+    #[inline]
+    pub fn signal_delay_s(&self, edge: EdgeId) -> f32 {
+        let i = edge.as_usize();
+        let flags = self.edge_flags[i];
+        if !flags.contains(EdgeFlags::SIGNALIZED_END)
+            || flags.contains(EdgeFlags::JUNCTION_INTERNAL)
+        {
+            return 0.0;
+        }
+        uniform_signal_delay_s(self.edge_green_ratio[i])
+    }
+
+    /// Uncongested car travel time in seconds: running time (with an uphill penalty above 3%
+    /// grade) plus the mean red-phase wait at a signalized end.
     #[inline]
     pub fn free_flow_time_s(&self, edge: EdgeId) -> f32 {
         let i = edge.as_usize();
         let speed = self.edge_max_speed_mps[i].max(0.5);
-        // Gentle uphill penalty above 3% grade
         let grade = self.edge_grade_pct[i];
         let grade_factor = if grade > 3.0 {
             1.0 + 0.04 * (grade - 3.0)
         } else {
             1.0
         };
-        (self.edge_length_m[i] / speed) * grade_factor
+        (self.edge_length_m[i] / speed) * grade_factor + self.signal_delay_s(edge)
     }
 
     /// Validates all CSR and SoA structural invariants.
@@ -578,7 +595,7 @@ pub fn build_csr_graph(
     let mut edge_access = Vec::with_capacity(num_edges);
     let mut edge_osm_layer = Vec::with_capacity(num_edges);
     let mut edge_flags = Vec::with_capacity(num_edges);
-    let mut edge_green_ratio = vec![1.0f32; num_edges];
+    let edge_green_ratio = vec![1.0f32; num_edges];
     let mut edge_width_m = Vec::with_capacity(num_edges);
 
     let mut point_offsets = Vec::with_capacity(num_edges + 1);
@@ -674,57 +691,7 @@ pub fn build_csr_graph(
         .map_err(|_| CoreError::GraphInvariant("points_xy exceeds u32 index capacity".into()))?;
     point_offsets.push(final_pt_off);
 
-    // Compute intersection green-time ratios: decide signalization per intersection node FIRST,
-    // then apply green split consistently to ALL incoming car approaches of that junction.
-    let mut incoming_car_weight = vec![0.0f32; num_nodes];
-    let mut incoming_car_count = vec![0u16; num_nodes];
-    let mut has_major_incoming = vec![false; num_nodes];
-    for e in 0..num_edges {
-        if edge_access[e].contains(AccessMask::CAR) {
-            let t = edge_targets[e].as_usize();
-            incoming_car_count[t] = incoming_car_count[t].saturating_add(1);
-            if edge_road_class[e].is_major() {
-                has_major_incoming[t] = true;
-            }
-            let w = match edge_road_class[e] {
-                RoadClass::Motorway | RoadClass::Trunk => 3.0,
-                RoadClass::Primary => 2.5,
-                RoadClass::Secondary => 2.0,
-                RoadClass::Tertiary => 1.4,
-                _ => 1.0,
-            };
-            incoming_car_weight[t] += w;
-        }
-    }
-
-    let node_is_signalized_junction: Vec<bool> = (0..num_nodes)
-        .map(|u| {
-            incoming_car_count[u] >= 3
-                && (node_flags[u].contains(NodeFlags::SIGNALIZED)
-                    || (incoming_car_count[u] >= 4 && has_major_incoming[u]))
-        })
-        .collect();
-
-    for e in 0..num_edges {
-        if !edge_access[e].contains(AccessMask::CAR) {
-            continue;
-        }
-        let t = edge_targets[e].as_usize();
-        if node_is_signalized_junction[t] {
-            let w = match edge_road_class[e] {
-                RoadClass::Motorway | RoadClass::Trunk => 3.0,
-                RoadClass::Primary => 2.5,
-                RoadClass::Secondary => 2.0,
-                RoadClass::Tertiary => 1.4,
-                _ => 1.0,
-            };
-            let raw_share = (2.0 * w / incoming_car_weight[t].max(w)) * 0.88;
-            edge_green_ratio[e] = raw_share.clamp(0.18, 0.72);
-            edge_flags[e].insert(EdgeFlags::SIGNALIZED_END);
-        }
-    }
-
-    let graph = RoadGraph {
+    let mut graph = RoadGraph {
         node_offsets,
         node_xy,
         node_elev_m,
@@ -753,6 +720,7 @@ pub fn build_csr_graph(
         edge_name_idx,
     };
 
+    crate::junction::assign_signal_timing(&mut graph);
     graph.validate_invariants(&geom)?;
     Ok((graph, geom))
 }

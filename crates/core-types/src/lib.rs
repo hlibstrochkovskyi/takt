@@ -3,6 +3,7 @@ pub mod error;
 pub mod geo;
 pub mod graph;
 pub mod ids;
+pub mod junction;
 pub mod synthetic;
 pub mod units;
 pub mod world;
@@ -17,6 +18,7 @@ pub use ids::{
     AgentId, BuildingId, DepotId, EdgeId, GatewayId, LineId, NodeId, PoiId, ScenarioId, StopId,
     WaterId,
 };
+pub use junction::JunctionTopology;
 pub use units::{Currency, GradePct, Meters, Passengers, Seconds, SpeedMps};
 pub use world::{
     BuildingRecord, BuildingUse, CityMeta, CityWorld, DemGrid, GatewayPortal, InferenceTier,

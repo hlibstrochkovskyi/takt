@@ -274,7 +274,7 @@ pub fn load_city_bundle(path: &Path) -> Result<CityWorld, StoreError> {
     let water_bodies: Vec<WaterBody> = decode_chunk(&mut file, find_chunk(&entries, TAG_WATR)?)?;
     let gateways: Vec<GatewayPortal> = decode_chunk(&mut file, find_chunk(&entries, TAG_GATE)?)?;
 
-    let world = CityWorld {
+    let mut world = CityWorld {
         meta,
         graph,
         geometry,
@@ -285,5 +285,7 @@ pub fn load_city_bundle(path: &Path) -> Result<CityWorld, StoreError> {
         gateways,
     };
     world.validate()?;
+    // Signal timing is derived data: recompute it so older bundles follow the current rules.
+    core_types::junction::assign_signal_timing(&mut world.graph);
     Ok(world)
 }
