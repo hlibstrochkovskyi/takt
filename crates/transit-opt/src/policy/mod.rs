@@ -19,7 +19,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const MAX_POLICY_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MLP_LAYERS: usize = 8;
 const MAX_LAYER_WIDTH: usize = 2048;
-const MAX_TOTAL_PARAMS: usize = 4_000_000;
+
+fn invalid(message: impl Into<String>) -> OptError {
+    OptError::InvalidConfig(message.into())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Activation {
@@ -40,73 +43,41 @@ pub struct DenseLayer {
 }
 
 impl DenseLayer {
-    pub fn validate(&self) -> Result<(), OptError> {
-        if self.in_dim == 0
-            || self.out_dim == 0
-            || self.in_dim > MAX_LAYER_WIDTH
-            || self.out_dim > MAX_LAYER_WIDTH
+    fn validate(&self) -> Result<(), OptError> {
+        let size = format!("{}x{}", self.in_dim, self.out_dim);
+        let widths = 1..=MAX_LAYER_WIDTH;
+        if !widths.contains(&self.in_dim) || !widths.contains(&self.out_dim) {
+            return Err(invalid(format!(
+                "policy layer of size {size} is too large or empty"
+            )));
+        }
+        if self.weights.len() != self.in_dim * self.out_dim || self.bias.len() != self.out_dim {
+            return Err(invalid(format!(
+                "policy layer of size {size} has the wrong number of weights"
+            )));
+        }
+        if self
+            .weights
+            .iter()
+            .chain(&self.bias)
+            .any(|w| !w.is_finite())
         {
-            return Err(OptError::InvalidConfig(format!(
-                "invalid MLP layer dimensions {}x{}",
-                self.in_dim, self.out_dim
-            )));
-        }
-        let expected_w = self
-            .in_dim
-            .checked_mul(self.out_dim)
-            .ok_or_else(|| OptError::InvalidConfig("MLP layer weight count overflow".into()))?;
-        if self.weights.len() != expected_w || self.bias.len() != self.out_dim {
-            return Err(OptError::InvalidConfig(format!(
-                "MLP weight/bias length mismatch for {}x{} layer",
-                self.in_dim, self.out_dim
-            )));
-        }
-        if self.weights.iter().any(|w| !w.is_finite()) || self.bias.iter().any(|b| !b.is_finite()) {
-            return Err(OptError::InvalidConfig(
-                "MLP layer contains non-finite weights or biases".into(),
-            ));
+            return Err(invalid("policy contains infinite or undefined weights"));
         }
         Ok(())
     }
 
-    pub fn forward(&self, input: &[f32]) -> Result<Vec<f32>, OptError> {
-        if input.len() != self.in_dim {
-            return Err(OptError::InvalidConfig(format!(
-                "MLP layer expected input len {}, got {}",
-                self.in_dim,
-                input.len()
-            )));
-        }
-        let expected_w = self
-            .in_dim
-            .checked_mul(self.out_dim)
-            .ok_or_else(|| OptError::InvalidConfig("MLP layer dimension overflow".into()))?;
-        if self.weights.len() != expected_w || self.bias.len() != self.out_dim {
-            return Err(OptError::InvalidConfig(
-                "MLP layer weight/bias storage corrupted".into(),
-            ));
-        }
-
-        let mut out = vec![0.0f32; self.out_dim];
-        for o in 0..self.out_dim {
-            let row = &self.weights[o * self.in_dim..(o + 1) * self.in_dim];
-            let mut acc = self.bias[o];
-            for i in 0..self.in_dim {
-                acc += row[i] * input[i];
+    fn forward(&self, input: &[f32]) -> Vec<f32> {
+        let rows = self.weights.chunks_exact(self.in_dim).zip(&self.bias);
+        rows.map(|(row, &bias)| {
+            let sum = row.iter().zip(input).fold(bias, |sum, (w, x)| sum + w * x);
+            match self.activation {
+                Activation::Linear => sum,
+                Activation::Relu => sum.max(0.0),
+                Activation::Tanh => sum.tanh(),
             }
-            let val = match self.activation {
-                Activation::Linear => acc,
-                Activation::Relu => acc.max(0.0),
-                Activation::Tanh => acc.tanh(),
-            };
-            if !val.is_finite() {
-                return Err(OptError::InvalidConfig(
-                    "MLP forward pass produced non-finite activation/logit".into(),
-                ));
-            }
-            out[o] = val;
-        }
-        Ok(out)
+        })
+        .collect()
     }
 }
 
@@ -133,142 +104,95 @@ pub struct MlpPolicy {
 
 impl MlpPolicy {
     pub fn validate(&self) -> Result<(), OptError> {
-        if self.layers.is_empty() || self.layers.len() > MAX_MLP_LAYERS {
-            return Err(OptError::InvalidConfig(format!(
-                "policy must have 1..={MAX_MLP_LAYERS} layers, got {}",
-                self.layers.len()
+        let count = self.layers.len();
+        if !(1..=MAX_MLP_LAYERS).contains(&count) {
+            return Err(invalid(format!(
+                "policy has {count} layers, expected 1 to {MAX_MLP_LAYERS}"
             )));
         }
-        let mut total_params = 0usize;
-        for (idx, layer) in self.layers.iter().enumerate() {
+        let mut width = RL_OBS_DIM;
+        for (i, layer) in self.layers.iter().enumerate() {
             layer.validate()?;
-            total_params = total_params
-                .checked_add(layer.weights.len())
-                .and_then(|v| v.checked_add(layer.bias.len()))
-                .ok_or_else(|| OptError::InvalidConfig("policy parameter count overflow".into()))?;
-            if total_params > MAX_TOTAL_PARAMS {
-                return Err(OptError::InvalidConfig(format!(
-                    "policy parameter count {total_params} exceeds {MAX_TOTAL_PARAMS} limit"
-                )));
-            }
-            if idx == 0 && layer.in_dim != RL_OBS_DIM {
-                return Err(OptError::InvalidConfig(format!(
-                    "policy input dim {} != expected RL_OBS_DIM ({RL_OBS_DIM})",
+            if layer.in_dim != width {
+                return Err(invalid(format!(
+                    "policy layer {i} has {} inputs, expected {width}",
                     layer.in_dim
                 )));
             }
-            if idx > 0 && layer.in_dim != self.layers[idx - 1].out_dim {
-                return Err(OptError::InvalidConfig(format!(
-                    "policy layer {idx} input dim {} != previous output dim {}",
-                    layer.in_dim,
-                    self.layers[idx - 1].out_dim
-                )));
-            }
+            width = layer.out_dim;
         }
-        let last_out = self.layers.last().unwrap().out_dim;
-        if last_out != RL_ACTION_DIM {
-            return Err(OptError::InvalidConfig(format!(
-                "policy output dim {last_out} != expected RL_ACTION_DIM ({RL_ACTION_DIM})"
+        if width != RL_ACTION_DIM {
+            return Err(invalid(format!(
+                "policy has {width} outputs, expected {RL_ACTION_DIM}"
             )));
         }
         Ok(())
     }
 
     pub fn summary(&self) -> PolicySummary {
-        let mut layer_dims = Vec::with_capacity(self.layers.len() + 1);
-        if let Some(first) = self.layers.first() {
-            layer_dims.push(first.in_dim);
-        }
-        let mut total_params = 0usize;
-        for l in &self.layers {
-            layer_dims.push(l.out_dim);
-            total_params += l.weights.len() + l.bias.len();
-        }
+        let input = self.layers.first().map_or(0, |l| l.in_dim);
+        let widths = std::iter::once(input).chain(self.layers.iter().map(|l| l.out_dim));
         PolicySummary {
             name: self.name.clone(),
             format: self.format.clone(),
-            obs_dim: self.layers.first().map(|l| l.in_dim).unwrap_or(0),
-            action_dim: self.layers.last().map(|l| l.out_dim).unwrap_or(0),
-            layer_dims,
-            total_params,
+            obs_dim: input,
+            action_dim: self.layers.last().map_or(0, |l| l.out_dim),
+            layer_dims: widths.collect(),
+            total_params: self
+                .layers
+                .iter()
+                .map(|l| l.weights.len() + l.bias.len())
+                .sum(),
         }
     }
 
     /// Loads a policy from an `.onnx` or `.json` file.
     pub fn load_from_path(path: &Path) -> Result<Self, OptError> {
-        let file = File::open(path).map_err(|e| {
-            OptError::InvalidConfig(format!("failed to open policy '{}': {e}", path.display()))
-        })?;
-        let meta = file.metadata().map_err(|e| {
-            OptError::InvalidConfig(format!("failed to stat policy '{}': {e}", path.display()))
-        })?;
-        if !meta.is_file() {
-            return Err(OptError::InvalidConfig(format!(
-                "policy path '{}' is not a regular file",
-                path.display()
-            )));
+        let failed = |e: std::io::Error| invalid(format!("cannot read '{}': {e}", path.display()));
+        let file = File::open(path).map_err(failed)?;
+        if !file.metadata().map_err(failed)?.is_file() {
+            return Err(invalid(format!("'{}' is not a file", path.display())));
         }
-        if meta.len() > MAX_POLICY_FILE_BYTES {
-            return Err(OptError::InvalidConfig(format!(
-                "policy file '{}' exceeds {MAX_POLICY_FILE_BYTES} byte limit",
-                path.display()
-            )));
-        }
-
-        let mut bytes = Vec::with_capacity(meta.len().min(MAX_POLICY_FILE_BYTES) as usize);
+        // One byte more than permitted, so that the parsers notice files that are too large.
+        let mut bytes = Vec::new();
         file.take(MAX_POLICY_FILE_BYTES + 1)
             .read_to_end(&mut bytes)
-            .map_err(|e| {
-                OptError::InvalidConfig(format!("failed to read policy '{}': {e}", path.display()))
-            })?;
-        if bytes.len() as u64 > MAX_POLICY_FILE_BYTES {
-            return Err(OptError::InvalidConfig(format!(
-                "policy file '{}' grew past {MAX_POLICY_FILE_BYTES} byte limit",
-                path.display()
-            )));
-        }
+            .map_err(failed)?;
 
-        let file_name = path
+        let name = path
             .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("policy")
-            .to_string();
-
-        let ext = path
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let is_onnx = path
             .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        if ext == "onnx" {
-            parse_onnx_mlp(&bytes, file_name)
+            .is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
+        if is_onnx {
+            parse_onnx_mlp(&bytes, name)
         } else {
-            parse_json_mlp(&bytes, file_name)
+            parse_json_mlp(&bytes, name)
         }
     }
 
     /// Preference for each action, before the softmax.
     pub fn forward_logits(&self, obs: &[f32]) -> Result<Vec<f32>, OptError> {
-        if self.layers.is_empty() {
-            return Err(OptError::InvalidConfig("policy has no layers".into()));
-        }
-        if obs.len() != self.layers[0].in_dim {
-            return Err(OptError::InvalidConfig(format!(
-                "observation length {} != policy input dim {}",
-                obs.len(),
-                self.layers[0].in_dim
+        let expected = self.layers.first().map_or(0, |l| l.in_dim);
+        if obs.len() != expected {
+            return Err(invalid(format!(
+                "policy got {} inputs, expected {expected}",
+                obs.len()
             )));
         }
-        if obs.iter().any(|v| !v.is_finite()) {
-            return Err(OptError::InvalidConfig(
-                "observation contains non-finite values".into(),
+        let logits = self
+            .layers
+            .iter()
+            .fold(obs.to_vec(), |x, layer| layer.forward(&x));
+        if logits.iter().any(|v| !v.is_finite()) {
+            return Err(invalid(
+                "policy computed an infinite or undefined preference",
             ));
         }
-        let mut x = obs.to_vec();
-        for layer in &self.layers {
-            x = layer.forward(&x)?;
-        }
-        Ok(x)
+        Ok(logits)
     }
 
     /// Chooses one of the possible actions: the preferred one at temperature zero, else a random
@@ -282,54 +206,31 @@ impl MlpPolicy {
     ) -> Result<usize, OptError> {
         let logits = self.forward_logits(obs)?;
         if action_mask.len() != logits.len() {
-            return Err(OptError::InvalidConfig(format!(
-                "action_mask length {} != policy output dim {}",
-                action_mask.len(),
-                logits.len()
+            let (mask, actions) = (action_mask.len(), logits.len());
+            return Err(invalid(format!(
+                "action mask has {mask} entries, expected {actions}"
             )));
         }
-
-        let n = logits.len();
-        let mut best_a: Option<usize> = None;
-        let mut best_v = f32::NEG_INFINITY;
-
-        for a in 0..n {
-            if action_mask[a] && logits[a] > best_v {
-                best_v = logits[a];
-                best_a = Some(a);
-            }
-        }
-        let best_a = best_a.ok_or_else(|| {
-            OptError::InvalidConfig("no valid actions available in action_mask".into())
-        })?;
-
+        let possible = || (0..logits.len()).filter(|&a| action_mask[a]);
+        // The first one of equal actions.
+        let preferred = possible()
+            .rev()
+            .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+            .ok_or_else(|| invalid("no action is possible"))?;
         if !temperature.is_finite() || temperature <= 1e-4 {
-            return Ok(best_a);
+            return Ok(preferred);
         }
 
-        let inv_t = 1.0 / temperature.max(1e-3);
-        let mut probs = vec![0.0f64; n];
-        let mut sum = 0.0f64;
-        for a in 0..n {
-            if action_mask[a] {
-                let w = (((logits[a] - best_v) * inv_t).clamp(-40.0, 0.0) as f64).exp();
-                probs[a] = w;
-                sum += w;
-            }
-        }
-        if sum <= 1e-12 {
-            return Ok(best_a);
-        }
-        let mut draw = (rng.next_f32() as f64) * sum;
-        for a in 0..n {
-            if probs[a] > 0.0 {
-                draw -= probs[a];
-                if draw <= 0.0 {
-                    return Ok(a);
-                }
-            }
-        }
-        Ok(best_a)
+        let weight = |a: usize| {
+            let exponent = (logits[a] - logits[preferred]) / temperature.max(1e-3);
+            f64::from(exponent.max(-40.0)).exp()
+        };
+        let mut draw = f64::from(rng.next_f32()) * possible().map(weight).sum::<f64>();
+        let drawn = possible().find(|&a| {
+            draw -= weight(a);
+            draw <= 0.0
+        });
+        Ok(drawn.unwrap_or(preferred))
     }
 
     /// Lets the policy design networks and returns the best and the most used valid one of each
@@ -384,12 +285,12 @@ impl MlpPolicy {
 /// Reads and checks exported weights.
 pub fn parse_json_mlp(bytes: &[u8], fallback_name: String) -> Result<MlpPolicy, OptError> {
     if bytes.len() as u64 > MAX_POLICY_FILE_BYTES {
-        return Err(OptError::InvalidConfig(format!(
-            "JSON policy exceeds {MAX_POLICY_FILE_BYTES} byte limit"
+        return Err(invalid(format!(
+            "policy file exceeds {MAX_POLICY_FILE_BYTES} bytes"
         )));
     }
     let mut policy: MlpPolicy = serde_json::from_slice(bytes)
-        .map_err(|e| OptError::InvalidConfig(format!("invalid JSON policy: {e}")))?;
+        .map_err(|e| invalid(format!("policy file is not valid: {e}")))?;
     if policy.name.trim().is_empty() {
         policy.name = fallback_name;
     }
