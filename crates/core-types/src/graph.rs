@@ -1,7 +1,7 @@
 use crate::error::CoreError;
 use crate::geo::{polyline_length, turn_deflection_rad, MetersXY};
 use crate::ids::{EdgeId, NodeId};
-use crate::junction::uniform_signal_delay_s;
+use crate::junction::{link_capacity_vph, uniform_signal_delay_s};
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -233,12 +233,10 @@ impl RoadGraph {
     #[inline]
     pub fn edge_outflow_capacity_vps(&self, edge: EdgeId) -> f32 {
         let i = edge.as_usize();
-        let lanes = self.edge_lanes[i] as f32;
-        if lanes <= 0.0 || !self.edge_access[i].contains(AccessMask::CAR) {
+        if !self.edge_access[i].contains(AccessMask::CAR) {
             return 0.0;
         }
-        let base_vph = self.edge_road_class[i].lane_capacity_vph() * lanes;
-        (base_vph * self.edge_green_ratio[i]) / 3600.0
+        link_capacity_vph(self, i, self.edge_green_ratio[i]) / 3600.0
     }
 
     /// Mean red-phase wait (seconds) at the downstream signal, zero for unsignalized ends.

@@ -15,7 +15,7 @@ use crate::common::{
     routing_period, BIN_SECONDS, NUM_ROUTING_PERIODS, NUM_TIME_BINS, SECONDS_PER_DAY,
 };
 use crate::error::SimError;
-use core_types::junction::{is_signal_controlled, saturation_vph, JunctionTopology};
+use core_types::junction::{is_signal_controlled, link_capacity_vph, JunctionTopology};
 use core_types::{EdgeId, RoadClass, RoadGraph};
 use event_wheel::EventWheel;
 use spillback::SpillbackState;
@@ -258,13 +258,13 @@ impl QueueWorkspace {
         let raw_lanes = graph.edge_lanes[e].max(1);
         let dedicated = raw_lanes > 1 && dedicated_lane_mask.is_some_and(|mask| mask[e]);
         let lanes = (raw_lanes - u8::from(dedicated)) as f32;
-        let saturation_vps = saturation_vph(graph, e) * lanes / raw_lanes as f32 / 3600.0;
+        let open_share = lanes / raw_lanes as f32;
         let headway_ms: [u32; NUM_ROUTING_PERIODS] = std::array::from_fn(|p| {
             let green = self
                 .period_green
                 .get(e)
                 .map_or(graph.edge_green_ratio[e], |g| g[p]);
-            let capacity = saturation_vps * green;
+            let capacity = link_capacity_vph(graph, e, green) * open_share / 3600.0;
             let transit = self
                 .transit_bus_pcu_by_period
                 .get(e)

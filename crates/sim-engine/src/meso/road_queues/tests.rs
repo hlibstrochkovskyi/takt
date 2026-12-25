@@ -125,7 +125,8 @@ fn signalized_crossing_serves_both_axes_at_their_green_share() {
         let served = (0..1500)
             .filter(|i| (600..4200).contains(&q.arrival_s[2 * i + axis]))
             .count();
-        assert!((655..=665).contains(&served), "axis {axis}: {served}");
+        // 1,750 vehicles per hour of green, 44% green.
+        assert!((765..=775).contains(&served), "axis {axis}: {served}");
     }
 }
 

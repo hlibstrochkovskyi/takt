@@ -74,11 +74,13 @@ impl JunctionTopology {
                     (len > 1e-2).then(|| (e, dx / len, dy / len))
                 })
                 .collect();
-            let Some(&(_, ux, uy)) = approaches.iter().max_by(|a, b| {
-                saturation_vph(graph, a.0)
-                    .total_cmp(&saturation_vph(graph, b.0))
-                    .then(b.0.cmp(&a.0))
-            }) else {
+            let size = |e: usize| {
+                graph.edge_road_class[e].lane_capacity_vph() * graph.edge_lanes[e] as f32
+            };
+            let Some(&(_, ux, uy)) = approaches
+                .iter()
+                .max_by(|a, b| size(a.0).total_cmp(&size(b.0)).then(b.0.cmp(&a.0)))
+            else {
                 continue;
             };
             for &(e, x, y) in &approaches {
@@ -115,10 +117,27 @@ impl JunctionTopology {
     }
 }
 
-/// Saturation flow of the whole approach, before any green split.
+/// Saturation flow of one lane at the stop line of a signal. It depends on lane geometry, not
+/// on the road class (HCM base value 1,900 reduced for turning and heavy vehicles).
+const STOP_LINE_LANE_VPH: f32 = 1750.0;
+
+/// Discharge of a link with a continuous green phase.
 #[inline]
 pub fn saturation_vph(graph: &RoadGraph, e: usize) -> f32 {
-    graph.edge_road_class[e].lane_capacity_vph() * graph.edge_lanes[e] as f32
+    let lane = if is_signal_controlled(graph, EdgeId::new(e as u32)) {
+        STOP_LINE_LANE_VPH
+    } else {
+        graph.edge_road_class[e].lane_capacity_vph()
+    };
+    lane * graph.edge_lanes[e] as f32
+}
+
+/// Vehicles per hour a link can discharge. At a signal the smaller of the capacity along the
+/// link and of the stop line during `green` counts.
+#[inline]
+pub fn link_capacity_vph(graph: &RoadGraph, e: usize, green: f32) -> f32 {
+    let along = graph.edge_road_class[e].lane_capacity_vph() * graph.edge_lanes[e] as f32;
+    along.min(saturation_vph(graph, e) * green)
 }
 
 fn class_load(class: RoadClass) -> f32 {
