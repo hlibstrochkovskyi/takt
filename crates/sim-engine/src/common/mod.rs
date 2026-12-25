@@ -10,7 +10,8 @@ mod transit_roads;
 
 pub use agents::AgentTraits;
 pub use config::{
-    SimConfig, BIN_SECONDS, NUM_ROUTING_PERIODS, NUM_TIME_BINS, PERIOD_HOURS, SECONDS_PER_DAY,
+    SimConfig, BIN_SECONDS, NUM_ROUTING_PERIODS, NUM_TIME_BINS, PERIOD_HOURS, PERIOD_START_HOUR,
+    SECONDS_PER_DAY,
 };
 pub use cost::{
     bike_cost_min, car_cordon_toll_min, car_cost_min, routing_period, transit_cost_min,

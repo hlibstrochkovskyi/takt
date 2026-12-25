@@ -10,8 +10,7 @@ pub use journey::{TransitJourney, TransitLeg, TransitRide};
 pub use query::{RaptorScratch, StopReach, WAIT_COST_PER_HEADWAY};
 pub use route::RaptorRoute;
 
-use crate::common::NUM_ROUTING_PERIODS;
-use core_types::{CityWorld, EdgeId, MetersXY, StopId};
+use core_types::{CityWorld, MetersXY, StopId};
 use rstar::{PointDistance, RTree, RTreeObject, AABB};
 use transit_model::{station_vertical_egress_s, TransitNetwork};
 
@@ -81,163 +80,54 @@ pub struct RaptorNetwork {
 impl RaptorNetwork {
     /// Compiles the network with road travel times `[period][edge]`.
     pub fn build(world: &CityWorld, net: &TransitNetwork, period_road_tt: &[Vec<f32>]) -> Self {
-        let num_stops = net.stops.len();
-        let stop_xy: Vec<MetersXY> = net.stops.iter().map(|s| s.xy).collect();
-        let stop_vertical_access_s: Vec<f32> =
-            net.stops.iter().map(|s| s.vertical_access_s).collect();
-        let stop_vertical_egress_s: Vec<f32> = net
-            .stops
+        let directions = net
+            .lines
             .iter()
-            .map(|s| station_vertical_egress_s(s.depth_m()))
-            .collect();
-        let stop_is_pnr: Vec<bool> = net.stops.iter().map(|s| s.is_park_and_ride).collect();
-
-        let mut routes = Vec::new();
-        let mut stop_to_routes = vec![Vec::new(); num_stops];
-
-        for line in &net.lines {
-            let spec = line.mode.spec();
-            let dirs: [(u8, &Vec<StopId>, &Vec<EdgeId>); 2] = [
-                (0, &line.forward_stops, &line.forward_edges),
-                (1, &line.reverse_stops, &line.reverse_edges),
-            ];
-            for (dir, stops, edges) in dirs {
-                if dir == 1 && line.is_loop {
-                    continue;
-                }
-                if stops.len() < 2 || stops.len() > u16::MAX as usize {
-                    continue;
-                }
-                if stops.iter().any(|sid| sid.as_usize() >= num_stops) {
-                    continue;
-                }
-
-                let cum_time_by_period = std::array::from_fn(|p| {
-                    let road_s = |e| period_road_tt.get(p).and_then(|tt| tt.get(e));
-                    line.direction_times_s(world, &net.stops, dir == 1, |e| {
-                        road_s(e).copied().unwrap_or(0.0)
-                    })
-                });
-
-                let num_segs = stops.len() - 1;
-                // Partition scheduled timetables into FIFO (non-overtaking) run groups (Delling et al. 2015)
-                // so express runs overtaking local runs on the same stop sequence are always evaluated!
-                let run_groups: Vec<Vec<Vec<[u32; 2]>>> = if line.timetable.is_empty() {
-                    vec![Vec::new()]
-                } else {
-                    let mut sorted: Vec<Vec<[u32; 2]>> = line
-                        .timetable
-                        .iter()
-                        .filter(|run| run.len() == stops.len())
-                        .cloned()
-                        .collect();
-                    sorted.sort_by_key(|run| (run[0][1], run.last().map(|t| t[0]).unwrap_or(0)));
-                    let mut groups: Vec<Vec<Vec<[u32; 2]>>> = Vec::new();
-                    for run in sorted {
-                        if let Some(g) = groups.iter_mut().find(|g| {
-                            let prev = g.last().unwrap();
-                            prev.iter()
-                                .zip(run.iter())
-                                .all(|(a, b)| a[0] <= b[0] && a[1] <= b[1])
-                        }) {
-                            g.push(run);
-                        } else {
-                            groups.push(vec![run]);
-                        }
-                    }
-                    if groups.is_empty() {
-                        vec![Vec::new()]
-                    } else {
-                        groups
-                    }
-                };
-
-                for group_tt in run_groups {
-                    let seg_crowd_mult_by_period: [Vec<f32>; NUM_ROUTING_PERIODS] =
-                        std::array::from_fn(|_| vec![1.0f32; num_segs]);
-                    let stop_denied_wait_by_period: [Vec<f32>; NUM_ROUTING_PERIODS] =
-                        std::array::from_fn(|_| vec![0.0f32; stops.len()]);
-
-                    let route_idx = routes.len() as u32;
-                    for (pos, &sid) in stops.iter().enumerate() {
-                        stop_to_routes[sid.as_usize()].push((route_idx, pos as u16));
-                    }
-
-                    let mut departures = Vec::new();
-                    let run_crowd_mult = if group_tt.is_empty() {
-                        Vec::new()
-                    } else {
-                        for i in 0..stops.len() {
-                            let mut times: Vec<_> = group_tt
-                                .iter()
-                                .enumerate()
-                                .map(|(r, run)| (run[i][1], r))
-                                .collect();
-                            times.sort_unstable();
-                            departures.push(times);
-                        }
-                        vec![vec![1.0f32; num_segs]; group_tt.len()]
-                    };
-                    let run_denied_wait = if group_tt.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![vec![0.0f32; stops.len()]; group_tt.len()]
-                    };
-
-                    routes.push(RaptorRoute {
-                        departures,
-                        timetable: group_tt,
-                        run_crowd_mult,
-                        run_denied_wait,
-                        route_idx,
-                        line_id: line.id,
-                        dir,
-                        mode: line.mode,
-                        stops: stops.clone(),
-                        cum_time_by_period: cum_time_by_period.clone(),
-                        seg_crowd_mult_by_period,
-                        stop_denied_wait_by_period,
-                        vehicle_capacity: spec.vehicle_capacity,
-                        service: line.service,
-                        road_edges: edges.clone(),
-                    });
-                }
-            }
-        }
-
-        // Index ONLY actively served stops in the spatial R-tree so deleted/orphan stations
-        // never bias Voronoi stop-cluster dispersion or nearest-stop accessibility!
-        let tree_items: Vec<StopRTreeItem> = net
-            .stops
-            .iter()
-            .enumerate()
-            .filter(|(si, _)| !stop_to_routes[*si].is_empty())
-            .map(|(_, s)| StopRTreeItem {
-                stop_id: s.id,
-                xy: [s.xy.x, s.xy.y],
+            .flat_map(|line| [(line, false), (line, true)]);
+        let mut routes: Vec<RaptorRoute> = directions
+            .flat_map(|(line, reverse)| {
+                RaptorRoute::of_direction(world, net, line, reverse, period_road_tt)
             })
             .collect();
-        let stop_tree = RTree::bulk_load(tree_items);
-
-        let mut transfers = vec![Vec::new(); num_stops];
-        for tr in &net.transfers {
-            if tr.from_stop.as_usize() < num_stops
-                && tr.to_stop.as_usize() < num_stops
-                && !stop_to_routes[tr.from_stop.as_usize()].is_empty()
-                && !stop_to_routes[tr.to_stop.as_usize()].is_empty()
-                && tr.walk_time_s.is_finite()
-                && tr.walk_time_s >= 0.0
-            {
-                transfers[tr.from_stop.as_usize()].push((tr.to_stop, tr.walk_time_s));
+        let mut stop_to_routes = vec![Vec::new(); net.stops.len()];
+        for (i, route) in routes.iter_mut().enumerate() {
+            route.route_idx = i as u32;
+            for (pos, stop) in route.stops.iter().enumerate() {
+                stop_to_routes[stop.as_usize()].push((i as u32, pos as u16));
             }
         }
 
+        // Stops of deleted lines stay in the network, but nobody can use them.
+        let served = |stop: StopId| {
+            stop_to_routes
+                .get(stop.as_usize())
+                .is_some_and(|routes| !routes.is_empty())
+        };
+        let mut transfers = vec![Vec::new(); net.stops.len()];
+        for transfer in &net.transfers {
+            let walk_s = transfer.walk_time_s;
+            let possible = walk_s.is_finite() && walk_s >= 0.0;
+            if possible && served(transfer.from_stop) && served(transfer.to_stop) {
+                transfers[transfer.from_stop.as_usize()].push((transfer.to_stop, walk_s));
+            }
+        }
+        let positions = net.stops.iter().filter(|stop| served(stop.id));
+        let positions = positions.map(|stop| StopRTreeItem {
+            stop_id: stop.id,
+            xy: [stop.xy.x, stop.xy.y],
+        });
+        let stop_tree = RTree::bulk_load(positions.collect());
+
         Self {
-            num_stops,
-            stop_xy,
-            stop_vertical_access_s,
-            stop_vertical_egress_s,
-            stop_is_pnr,
+            num_stops: net.stops.len(),
+            stop_xy: net.stops.iter().map(|s| s.xy).collect(),
+            stop_vertical_access_s: net.stops.iter().map(|s| s.vertical_access_s).collect(),
+            stop_vertical_egress_s: net
+                .stops
+                .iter()
+                .map(|s| station_vertical_egress_s(s.depth_m()))
+                .collect(),
+            stop_is_pnr: net.stops.iter().map(|s| s.is_park_and_ride).collect(),
             routes,
             stop_to_routes,
             transfers,

@@ -11,7 +11,7 @@ pub struct LineRidershipSummary {
     pub denied_boardings: u32,
 }
 
-/// Comprehensive multi-modal analytical KPIs produced by every simulation run.
+/// Results of a simulated day. Counts refer to people, not to simulated agents.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SimMetrics {
     pub total_trips: u32,
@@ -44,18 +44,17 @@ pub struct SimMetrics {
     pub avg_transit_time_min: f32,
     pub avg_car_speed_kmh: f32,
     pub total_vkt_km: f64,
-    /// Weighted ratio `(actual_car_time / free_flow_car_time) - 1.0`.
+    /// Extra time of all drivers because of other traffic, relative to empty streets.
     pub congestion_index: f32,
 
-    /// Public transit quality metrics.
     pub avg_transit_transfers: f32,
     pub denied_boardings: u32,
     pub peak_crowding_ratio: f32,
     pub line_ridership: Vec<LineRidershipSummary>,
 
-    /// Total trip departures per hour `0..24` (scaled to real human population).
+    /// Departures in each hour of the day.
     pub hourly_departures: Vec<u32>,
-    /// Mean realized car speed in km/h per hour `0..24`.
+    /// Mean speed of cars in each hour of the day.
     pub hourly_avg_speed_kmh: Vec<f32>,
     /// Vehicle-weighted difference between simulated and expected link times per iteration.
     pub iteration_deltas: Vec<f32>,
@@ -71,7 +70,9 @@ pub struct SimMetrics {
 }
 
 impl SimMetrics {
-    /// Aggregate denials are a conservative proxy. Transfers and midnight-deferred trips do not generate fares.
+    /// Journeys that pay a fare: one fare includes all transfers. People who cannot board or do not
+    /// leave before midnight pay nothing. Somebody can be denied several times, so that this is
+    /// rather too low than too high.
     pub fn fare_journeys(&self) -> u32 {
         self.transit_trips
             .saturating_sub(self.deferred_transit_trips)

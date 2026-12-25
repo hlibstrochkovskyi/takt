@@ -553,20 +553,22 @@ impl RaptorNetwork {
             }
             let transfer = if round > 1 { TRANSFER_PENALTY_S } else { 0.0 };
             let ready = dep_s as f32 + clock;
-            let (departures, count) = route.boarding_candidates(pos, ready, objective);
-            for (wait, period, run, headway_s) in departures[..count].iter().flatten().copied() {
+            for departure in route.departures_after(pos, ready, objective) {
                 let boarding = OnBoard {
-                    run,
-                    period,
+                    run: departure.run,
+                    period: departure.period,
                     board_pos: pos,
-                    cost: cost + wait * WAIT_WEIGHT + transfer,
-                    clock: clock + wait,
-                    headway_s,
+                    cost: cost + departure.wait_s * WAIT_WEIGHT + transfer,
+                    clock: clock + departure.wait_s,
+                    headway_s: departure.headway_s,
                 };
                 let rival = if single_label {
                     riders.as_mut_slice().first_mut()
                 } else {
-                    riders.as_mut_slice().iter_mut().find(|r| r.run == run)
+                    riders
+                        .as_mut_slice()
+                        .iter_mut()
+                        .find(|r| r.run == boarding.run)
                 };
                 match rival {
                     Some(rival) => {

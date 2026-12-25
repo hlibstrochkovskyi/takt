@@ -1,4 +1,4 @@
-use super::config::{SimConfig, NUM_ROUTING_PERIODS};
+use super::config::{SimConfig, PERIOD_START_HOUR};
 use core_types::MetersXY;
 use serde::{Deserialize, Serialize};
 
@@ -14,8 +14,7 @@ pub enum TravelMode {
 /// Routing period of a second of the day: night until 6:00, morning peak until 10:00, midday
 /// until 15:00, afternoon peak until 19:00, evening until 22:00 and late evening.
 pub fn routing_period(sec: u32) -> usize {
-    const START_HOUR: [u32; NUM_ROUTING_PERIODS] = [0, 6, 10, 15, 19, 22];
-    START_HOUR
+    PERIOD_START_HOUR
         .iter()
         .rposition(|h| sec / 3600 >= *h)
         .unwrap_or(0)
