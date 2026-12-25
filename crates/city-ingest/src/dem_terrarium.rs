@@ -316,6 +316,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terrarium_colours_and_tile_numbers() {
+        assert_eq!(decode_terrarium_rgb(128, 0, 0), 0.0);
+        assert_eq!(decode_terrarium_rgb(129, 0, 128), 256.5);
+        let (x, y) = lon_lat_to_tile_f64(0.0, 0.0, 1);
+        assert!((x - 1.0).abs() < 1e-6 && (y - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn despike_removes_terrarium_ringing_craters_and_preserves_slopes() {
         let (w, h) = (32, 32);
         // Smooth linear mountain slope rising 10m per pixel (~25% grade at 40m pixels -> real hills)
