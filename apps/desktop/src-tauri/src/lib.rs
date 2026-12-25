@@ -51,7 +51,6 @@ pub fn run() {
             policy::load_rl_policy,
             policy::clear_rl_policy,
             policy::get_rl_policy_status,
-            brushes::list_demand_brushes,
             brushes::add_demand_brush,
             brushes::clear_demand_brushes,
             select_link::select_link_analysis,

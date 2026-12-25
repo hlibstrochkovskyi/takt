@@ -2,7 +2,7 @@
 
 use super::{in_background, text};
 use crate::state::{read, write, AppState, ReferenceDay, SimSnapshot};
-use core_types::{CityWorld, LonLat, MetersXY, StageTiming};
+use core_types::{CityWorld, MetersXY, StageTiming};
 use demand_gen::{generate_demand, DemandBrush, DemandConfig, DemandModel, DemandPatterns};
 use serde::{Deserialize, Serialize};
 use sim_engine::{
@@ -16,26 +16,21 @@ use transit_model::{validate_transit_network, TransitNetwork, ValidationReport};
 pub const MAX_SIM_ITERATIONS: u32 = 20;
 const MAX_VISUAL_TRIPS: usize = 150_000;
 
-/// Zone around the city centre, or another point, that cars pay to enter.
+/// Zone around the city centre that cars pay to enter.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(default)]
 pub struct CordonRequest {
     pub cordon_enabled: bool,
-    pub cordon_lon: Option<f64>,
-    pub cordon_lat: Option<f64>,
     pub cordon_radius_m: f32,
     pub cordon_toll_usd: f32,
 }
 
 impl CordonRequest {
-    pub fn apply(&self, world: &CityWorld, config: &mut SimConfig) {
+    pub fn apply(&self, config: &mut SimConfig) {
         if !self.cordon_enabled || self.cordon_toll_usd <= 0.0 || self.cordon_radius_m < 100.0 {
             return;
         }
-        let center = self.cordon_lon.zip(self.cordon_lat);
-        config.cordon_center = Some(center.map_or(MetersXY::new(0.0, 0.0), |(lon, lat)| {
-            world.meta.proj.to_local(LonLat::new(lon, lat))
-        }));
+        config.cordon_center = Some(MetersXY::new(0.0, 0.0));
         config.cordon_radius_m = self.cordon_radius_m.clamp(200.0, 10_000.0);
         config.cordon_toll_usd = self.cordon_toll_usd.min(40.0);
     }
@@ -55,7 +50,7 @@ pub struct RunSimRequest {
 }
 
 impl RunSimRequest {
-    pub(super) fn sim_config(&self, world: &CityWorld) -> SimConfig {
+    pub(super) fn sim_config(&self) -> SimConfig {
         let mut config = SimConfig {
             equilibrium_iters: self.equilibrium_iters.clamp(1, MAX_SIM_ITERATIONS),
             point_queues: self.point_queues,
@@ -64,7 +59,7 @@ impl RunSimRequest {
             transit_fare_usd: self.transit_fare_usd.max(0.0),
             ..Default::default()
         };
-        self.cordon.apply(world, &mut config);
+        self.cordon.apply(&mut config);
         config
     }
 }
@@ -121,7 +116,7 @@ pub async fn run_simulation(
     let world = state.world()?;
     let network = state.network();
     let cancel = state.sim_cancel.start();
-    let config = req.sim_config(&world);
+    let config = req.sim_config();
     let brushes = state.brushes();
     let demand_config = demand_config(
         req.population,
@@ -234,7 +229,7 @@ fn fleet_per_line(world: &CityWorld, network: &TransitNetwork) -> Vec<(u16, u32,
 
 #[tauri::command]
 pub async fn get_edge_loads_bin(
-    run_id: Option<u64>,
+    run_id: u64,
     state: State<'_, AppState>,
 ) -> Result<Response, String> {
     let run = finished_run(&state, run_id)?;
@@ -243,20 +238,15 @@ pub async fn get_edge_loads_bin(
 
 #[tauri::command]
 pub async fn get_trajectories_bin(
-    run_id: Option<u64>,
+    run_id: u64,
     state: State<'_, AppState>,
 ) -> Result<Response, String> {
     let run = finished_run(&state, run_id)?;
     in_background(move || Response::new(encode_trajectories_binary(&run.world, &run.sim))).await
 }
 
-/// The latest simulation, which must be `run_id` if that is given.
-fn finished_run(state: &AppState, run_id: Option<u64>) -> Result<Arc<SimSnapshot>, String> {
-    let run = state
-        .latest_sim()
-        .ok_or("no simulation results available")?;
-    if run_id.is_some_and(|expected| expected != run.run_id) {
-        return Err("a newer simulation has replaced this one".into());
-    }
-    Ok(run)
+/// The results of a simulation, which are only kept until the next one.
+fn finished_run(state: &AppState, run_id: u64) -> Result<Arc<SimSnapshot>, String> {
+    let run = state.latest_sim().filter(|run| run.run_id == run_id);
+    run.ok_or_else(|| "The results of this simulation are no longer available.".into())
 }

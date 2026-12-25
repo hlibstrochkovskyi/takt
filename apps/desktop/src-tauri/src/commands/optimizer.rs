@@ -46,7 +46,7 @@ pub struct RunOptimizerRequest {
 }
 
 impl RunOptimizerRequest {
-    pub(super) fn sim_config(&self, world: &CityWorld) -> SimConfig {
+    pub(super) fn sim_config(&self) -> SimConfig {
         let mut config = SimConfig {
             equilibrium_iters: self.equilibrium_iters.clamp(1, MAX_SIM_ITERATIONS),
             point_queues: self.point_queues,
@@ -55,7 +55,7 @@ impl RunOptimizerRequest {
             transit_fare_usd: self.econ.fare_usd(),
             ..Default::default()
         };
-        self.cordon.apply(world, &mut config);
+        self.cordon.apply(&mut config);
         config
     }
 
@@ -264,7 +264,7 @@ pub async fn run_optimizer_cmd(
         req.seed,
         brushes,
     );
-    let sim_config = req.sim_config(&world);
+    let sim_config = req.sim_config();
     let policy = read(&state.policy).clone().filter(|_| req.use_rl_policy);
     let policy_name = policy.as_ref().map(|policy| policy.name.clone());
     let progress = Arc::new(move |progress: OptimizerProgress| {
@@ -337,9 +337,6 @@ fn check_up_to_date(proposals: &Proposals, state: &AppState) -> Result<Revisions
     if proposals.alternatives.is_empty() || proposals.revisions.city != now.city {
         return Err("There are no proposals for this city.".into());
     }
-    if proposals.run_id != state.latest_opt_run() {
-        return Err("A newer optimization was started.".into());
-    }
     if proposals.revisions.network != now.network && proposals.applied_as != Some(now.network) {
         return Err("The network was edited after the optimization.".into());
     }
@@ -360,7 +357,7 @@ async fn publish(
     })
     .await?;
     let mut proposals = write(&state.proposals);
-    if state.revisions() != revisions || state.latest_opt_run() != run_id {
+    if state.revisions() != revisions || proposals.run_id != run_id {
         return Err("The city, demand or network changed in the meantime.".into());
     }
     proposals.applied_as = Some(state.replace_network(revisions, network)?);

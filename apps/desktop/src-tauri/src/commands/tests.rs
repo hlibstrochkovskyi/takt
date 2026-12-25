@@ -20,10 +20,8 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
 /// The same fields as in `src/ipc/client.ts`.
 #[test]
 fn requests_of_the_window_are_understood() {
-    let world = build_grid_city(4, 300.0);
     let cordon = json!({
-        "cordon_enabled": true, "cordon_lon": null, "cordon_lat": null,
-        "cordon_radius_m": 900, "cordon_toll_usd": 8,
+        "cordon_enabled": true, "cordon_radius_m": 900, "cordon_toll_usd": 8,
     });
     let mut simulation = json!({
         "population": 20_000, "external_commuter_share": 0.14, "equilibrium_iters": 5,
@@ -54,8 +52,8 @@ fn requests_of_the_window_are_understood() {
     let search: RunOptimizerRequest = serde_json::from_value(search).unwrap();
 
     // The optimizer can only use the simulated day if both requests mean the same settings.
-    let simulated = simulation.sim_config(&world);
-    let searched = search.sim_config(&world);
+    let simulated = simulation.sim_config();
+    let searched = search.sim_config();
     assert_eq!(simulated.cordon_center, Some(MetersXY::new(0.0, 0.0)));
     assert_eq!(
         (simulated.cordon_radius_m, simulated.cordon_toll_usd),
@@ -207,6 +205,6 @@ fn a_cancelled_search_stops() {
         cancel: Arc::new(AtomicBool::new(true)),
         progress: Arc::new(|_| {}),
     };
-    let error = job.run().err().expect("the run should be cancelled");
+    let error = job.run().expect_err("the run should be cancelled");
     assert!(error.contains("cancelled"), "{error}");
 }

@@ -1,6 +1,6 @@
 //! New housing and workplaces that the user places on the map.
 
-use crate::state::{read, write, AppState, DemandBrushEntry};
+use crate::state::{write, AppState, DemandBrushEntry};
 use core_types::{AccessMask, CityWorld, LonLat, MetersXY, NodeId};
 use demand_gen::DemandBrush;
 use serde::Deserialize;
@@ -19,11 +19,6 @@ pub struct AddDemandBrushRequest {
     /// "residents", "jobs" or "mixed".
     pub kind: String,
     pub intensity: f32,
-}
-
-#[tauri::command]
-pub fn list_demand_brushes(state: State<'_, AppState>) -> Vec<DemandBrushEntry> {
-    read(&state.demand_brushes).clone()
 }
 
 #[tauri::command]
