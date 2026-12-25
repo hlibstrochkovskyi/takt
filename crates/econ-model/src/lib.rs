@@ -25,6 +25,21 @@ pub enum BudgetMode {
     },
 }
 
+impl BudgetMode {
+    /// Without a limit if both are missing, `None` if one of them makes no sense.
+    pub fn from_limits(capex_m: Option<f64>, annual_opex_m: Option<f64>) -> Option<Self> {
+        if capex_m.is_none() && annual_opex_m.is_none() {
+            return Some(Self::InfiniteSandbox);
+        }
+        let limit = |value: Option<f64>| value.unwrap_or(f64::INFINITY);
+        let (max_capex_m, max_annual_opex_m) = (limit(capex_m), limit(annual_opex_m));
+        (max_capex_m >= 0.0 && max_annual_opex_m >= 0.0).then_some(Self::RealisticBudget {
+            max_capex_m,
+            max_annual_opex_m,
+        })
+    }
+}
+
 impl Default for BudgetMode {
     fn default() -> Self {
         Self::InfiniteSandbox

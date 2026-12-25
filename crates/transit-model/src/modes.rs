@@ -45,7 +45,22 @@ pub struct ModeSpec {
     pub base_access_s: f32,
 }
 
+impl std::str::FromStr for TransitMode {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, String> {
+        let name = name.trim().to_ascii_lowercase();
+        let mode = Self::ALL
+            .into_iter()
+            .find(|mode| format!("{mode:?}").to_ascii_lowercase() == name);
+        mode.ok_or_else(|| format!("unknown mode '{name}', expected bus, brt, tram or metro"))
+    }
+}
+
 impl TransitMode {
+    /// From the cheapest to the most powerful.
+    pub const ALL: [Self; 4] = [Self::Bus, Self::Brt, Self::Tram, Self::Metro];
+
     pub const fn spec(self) -> ModeSpec {
         match self {
             Self::Bus => ModeSpec {
