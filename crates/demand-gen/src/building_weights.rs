@@ -24,7 +24,7 @@ const MAX_SNAP_M: f32 = 350.0;
 const POI_FLOOR_AREA_M2: f64 = 500.0;
 
 /// Change of the demand in a district.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DemandBrush {
     pub center: MetersXY,
     pub radius_m: f32,

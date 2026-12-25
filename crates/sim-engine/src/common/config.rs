@@ -9,7 +9,7 @@ pub const NUM_ROUTING_PERIODS: usize = 6;
 pub const PERIOD_HOURS: [f32; NUM_ROUTING_PERIODS] = [6.0, 4.0, 5.0, 4.0, 3.0, 2.0];
 
 /// Settings of a simulation. Fields missing in a stored configuration get their default.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SimConfig {
     /// Days that are simulated until travellers know what to expect.

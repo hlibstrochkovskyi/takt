@@ -102,3 +102,31 @@ pub struct SimOutput {
     pub xray: SimXRayIndex,
     pub timings: Vec<StageTiming>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::SimMetrics;
+
+    #[test]
+    fn only_trips_completed_in_both_runs_are_compared() {
+        let run = SimXRayIndex {
+            completed: vec![true, false, true],
+            trip_duration_s: vec![120.0, 12.0, 500.0],
+            ..Default::default()
+        };
+        let base = [Some(180.0), Some(30.0), None];
+        assert_eq!(run.paired_times(&base, 2), (2, Some(-1.0), Some(-1.0)));
+        assert_eq!(run.paired_times(&[None; 3], 2), (0, None, None));
+    }
+
+    #[test]
+    fn people_left_behind_pay_no_fare() {
+        let metrics = SimMetrics {
+            transit_trips: 10,
+            denied_boardings: 2,
+            ..Default::default()
+        };
+        assert_eq!(metrics.fare_journeys(), 8);
+    }
+}

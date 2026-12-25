@@ -20,7 +20,7 @@ use core_types::{CityWorld, StageTiming};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DemandConfig {
     /// Residents of the city.
     pub population: u32,

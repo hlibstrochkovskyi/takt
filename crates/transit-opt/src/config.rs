@@ -110,7 +110,7 @@ pub struct PreviewLine {
     pub path_xy: Vec<[f32; 2]>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OptimizerProgress {
     pub iteration: u32,
     pub total_iterations: u32,
