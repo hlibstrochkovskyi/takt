@@ -58,7 +58,7 @@ pub struct CountComparison {
 
 impl CountComparison {
     pub fn error_pct(&self) -> Option<f64> {
-        (self.observed > 0.0).then(|| 100.0 * (self.modeled / self.observed - 1.0))
+        (self.observed > 0.0).then_some(100.0 * (self.modeled / self.observed - 1.0))
     }
 }
 

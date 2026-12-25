@@ -109,7 +109,7 @@ impl BinAccum {
 
     #[inline]
     pub fn mean(&self) -> Option<f32> {
-        (self.count > 0).then(|| self.tt_sum / self.count as f32)
+        (self.count > 0).then_some(self.tt_sum / self.count as f32)
     }
 }
 

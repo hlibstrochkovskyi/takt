@@ -71,7 +71,7 @@ impl JunctionTopology {
                     let b = graph.node_xy[v];
                     let (dx, dy) = (b.x - a.x, b.y - a.y);
                     let len = (dx * dx + dy * dy).sqrt();
-                    (len > 1e-2).then(|| (e, dx / len, dy / len))
+                    (len > 1e-2).then_some((e, dx / len, dy / len))
                 })
                 .collect();
             let size = |e: usize| {
