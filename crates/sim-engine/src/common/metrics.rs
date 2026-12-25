@@ -57,8 +57,17 @@ pub struct SimMetrics {
     pub hourly_departures: Vec<u32>,
     /// Mean realized car speed in km/h per hour `0..24`.
     pub hourly_avg_speed_kmh: Vec<f32>,
-    /// Relative travel-time change across equilibrium iterations (convergence trace).
+    /// Vehicle-weighted difference between simulated and expected link times per iteration.
     pub iteration_deltas: Vec<f32>,
+    /// Extra travel time of drivers compared with the fastest route, relative to the latter.
+    /// Zero in a user equilibrium.
+    #[serde(default)]
+    pub relative_gap: f32,
+    #[serde(default)]
+    pub iteration_gaps: Vec<f32>,
+    /// Car trips that leave at another time than preferred to avoid congestion.
+    #[serde(default)]
+    pub shifted_departures: u32,
 }
 
 impl SimMetrics {

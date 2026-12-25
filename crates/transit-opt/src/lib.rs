@@ -1041,7 +1041,17 @@ mod tests {
             res.evaluated_candidates
         );
 
-        // Verify dedicated-lane overlay slows mixed-traffic bus cycle time when sharing a corridor
+        // A line with its own lane slows down buses in mixed traffic, if there are enough cars.
+        let demand = generate_demand(
+            &city,
+            &DemandConfig {
+                population: 120_000,
+                agent_scale: 4,
+                seed: 33,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let ctx = sim_engine::FastEvalContext::build(&city, &demand, SimConfig::default(), None);
         let mut bus_only = TransitNetwork::default();
         let a = city.graph.node_xy[0];

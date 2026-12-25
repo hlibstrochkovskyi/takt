@@ -149,6 +149,29 @@ pub fn bpr_travel_time_s(free_flow_s: f32, volume_vph: f32, capacity_vph: f32) -
     free_flow_s * (1.0 + 0.15 * vc2 * vc2)
 }
 
+/// Mean link travel time of a period in which `load` is the peak-hour volume relative to
+/// capacity. Below capacity this is the BPR curve. Above it a queue builds up for about an hour,
+/// which delays the vehicles of the period by a quarter of the excess hour on average.
+#[inline]
+pub fn volume_delay_s(free_flow_s: f32, load: f32) -> f32 {
+    let undersaturated = load.clamp(0.0, 1.0).powi(4);
+    free_flow_s * (1.0 + BPR_ALPHA * undersaturated) + MEAN_OVERLOAD_DELAY_S * (load - 1.0).max(0.0)
+}
+
+const BPR_ALPHA: f32 = 0.15;
+const MEAN_OVERLOAD_DELAY_S: f32 = 900.0;
+
+/// Inverse of `volume_delay_s`: the load that explains an observed travel time.
+#[inline]
+pub fn implied_load(free_flow_s: f32, time_s: f32) -> f32 {
+    let at_capacity = free_flow_s * (1.0 + BPR_ALPHA);
+    if time_s > at_capacity {
+        1.0 + (time_s - at_capacity) / MEAN_OVERLOAD_DELAY_S
+    } else {
+        ((time_s / free_flow_s - 1.0).max(0.0) / BPR_ALPHA).powf(0.25)
+    }
+}
+
 /// Computes generalized cost in equivalent minutes for Car travel (in-vehicle + parking + monetary cost).
 #[inline]
 pub fn car_generalized_cost_min(in_vehicle_s: f32, cfg: &SimConfig) -> f32 {
@@ -266,32 +289,6 @@ pub fn transit_generalized_cost_vot_min(generalized_s: f32, vot_mult: f32, cfg: 
 #[inline]
 pub fn transit_generalized_cost_min(generalized_s: f32, cfg: &SimConfig) -> f32 {
     transit_generalized_cost_vot_min(generalized_s, 1.0, cfg)
-}
-
-/// Binary/Multinomial Logit probability of choosing Walk over Car given generalized costs in minutes.
-#[inline]
-pub fn mnl_walk_probability(car_cost_min: f32, walk_cost_min: f32, theta: f32) -> f32 {
-    let diff = (theta * (walk_cost_min - car_cost_min)).clamp(-30.0, 30.0);
-    1.0 / (1.0 + diff.exp())
-}
-
-/// 3-mode Multinomial Logit choice (`Car`, `Walk`, `Transit`), delegating to `mnl_choose_4mode`.
-#[inline]
-pub fn mnl_choose_3mode(
-    car_cost_min: Option<f32>,
-    walk_cost_min: Option<f32>,
-    transit_cost_min: Option<f32>,
-    theta: f32,
-    u: f32,
-) -> Option<TravelMode> {
-    mnl_choose_4mode(
-        car_cost_min,
-        walk_cost_min,
-        transit_cost_min,
-        None,
-        theta,
-        u,
-    )
 }
 
 /// Computes the Active nest `{Walk, Bike}` inclusive value (expected minimum generalized cost)

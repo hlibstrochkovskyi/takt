@@ -1,9 +1,5 @@
 pub mod cch;
-pub mod period_router;
-pub mod walk_ch;
+mod edge_times;
 
 pub use cch::{CarCch, CchMetric, CchScratch};
-pub use period_router::{
-    bike_edge_time_s, walk_edge_time_s, AltLandmarkTables, CarAltRouter, SearchScratch, WalkRouter,
-};
-pub use walk_ch::{WalkCh, WalkChScratch};
+pub use edge_times::{bike_edge_time_s, walk_edge_time_s};

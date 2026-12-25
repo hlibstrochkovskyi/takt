@@ -4,6 +4,8 @@ pub const SECONDS_PER_DAY: u32 = 86_400;
 pub const NUM_TIME_BINS: usize = 96; // 15-minute bins over 24h
 pub const BIN_SECONDS: u32 = 900;
 pub const NUM_ROUTING_PERIODS: usize = 6;
+/// Length of each routing period in hours, see `routing_period`.
+pub const PERIOD_HOURS: [f32; NUM_ROUTING_PERIODS] = [6.0, 4.0, 5.0, 4.0, 3.0, 2.0];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimConfig {
