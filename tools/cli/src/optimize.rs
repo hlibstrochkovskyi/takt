@@ -88,9 +88,10 @@ pub fn run(store: &CityStore, args: OptimizeArgs) -> Result {
         result.duration_ms / 1000.0,
         result.feasible_candidates
     );
-    if args.verify_iters > 0 {
+    if without_transit.is_some() {
         let show = |done, all| eprintln!("Simulated {done} of {all}");
-        simulate_alternatives(&problem, &config.econ, &mut result, None, show)?;
+        let reference = without_transit.as_ref();
+        simulate_alternatives(&problem, &config.econ, &mut result, reference, None, show)?;
     }
     for alternative in &result.alternatives {
         print_alternative(&world, alternative, result.baseline_avg_time_min);

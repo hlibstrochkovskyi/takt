@@ -7,16 +7,18 @@ use rayon::prelude::*;
 use sim_engine::{
     run_meso_simulation_with_transit_and_cache, SimConfig, SimError, SimOutput, SimRouterCache,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use transit_model::TransitNetwork;
 
-/// Simulates a day with each alternative and one without transit and stores the differences,
-/// so that the estimates of the search can be checked. `done` is called after every simulation
-/// with the number of finished and of all simulations.
+/// Simulates a day with each alternative and compares it with the day without transit, so that
+/// the estimates of the search can be checked. `without_transit` must come from the same demand
+/// and settings as `problem`; it is simulated here if missing. `done` is called after every
+/// simulation with the number of finished and of all simulations.
 pub fn simulate_alternatives(
     problem: &Problem,
     econ: &EconConfig,
     result: &mut OptimizationResult,
+    without_transit: Option<&SimOutput>,
     cancel: Option<&AtomicBool>,
     done: impl Fn(usize, usize) + Sync,
 ) -> Result<(), OptError> {
@@ -29,8 +31,8 @@ pub fn simulate_alternatives(
         ..problem.sim_config.clone()
     };
     let cache = SimRouterCache::build_for_config(problem.world, &config);
-    let total = result.alternatives.len() + 1;
-    let finished = std::sync::atomic::AtomicUsize::new(0);
+    let total = result.alternatives.len() + usize::from(without_transit.is_none());
+    let finished = AtomicUsize::new(0);
     let simulate = |network: Option<&TransitNetwork>| {
         let output = run_meso_simulation_with_transit_and_cache(
             problem.world,
@@ -47,14 +49,21 @@ pub fn simulate_alternatives(
             other => OptError::Simulation(other.to_string()),
         })
     };
-    let without_transit = simulate(None)?;
+    let simulated_here;
+    let without_transit = match without_transit {
+        Some(output) => output,
+        None => {
+            simulated_here = simulate(None)?;
+            &simulated_here
+        }
+    };
     let times = without_transit.xray.completed_times();
     result
         .alternatives
         .par_iter_mut()
         .try_for_each(|alternative| {
             let output = simulate(Some(&alternative.network))?;
-            let reference = (&without_transit, &times[..]);
+            let reference = (without_transit, &times[..]);
             alternative.simulated = Some(compare(problem, econ, alternative, &output, reference));
             Ok(())
         })

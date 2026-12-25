@@ -6,7 +6,7 @@ use core_types::synthetic::build_grid_city;
 use core_types::{CityWorld, LineId, MetersXY};
 use demand_gen::{generate_demand, DemandConfig, DemandModel};
 use econ_model::{BudgetMode, EconConfig, EconomicsSummary};
-use sim_engine::{FastEvalMetrics, SimConfig};
+use sim_engine::{run_meso_simulation, FastEvalMetrics, SimConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use transit_model::{LockState, TransitMode, TransitNetwork, ValidationReport};
 
@@ -203,8 +203,30 @@ fn full_simulations_confirm_the_search() {
         assert_eq!(total, simulations);
         finished.fetch_add(1, Ordering::Relaxed);
     };
-    simulate_alternatives(&problem, &config.econ, &mut result, None, done).unwrap();
+    simulate_alternatives(&problem, &config.econ, &mut result, None, None, done).unwrap();
     assert_eq!(finished.into_inner(), simulations);
+
+    let without_transit = run_meso_simulation(&world, &demand, &sim_config, None, None).unwrap();
+    let mut again = result.clone();
+    let done = |_, total| assert_eq!(total, simulations - 1);
+    simulate_alternatives(
+        &problem,
+        &config.econ,
+        &mut again,
+        Some(&without_transit),
+        None,
+        done,
+    )
+    .unwrap();
+    let vkt_changes = |result: &OptimizationResult| -> Vec<f64> {
+        let simulated = result
+            .alternatives
+            .iter()
+            .map(|a| a.simulated.as_ref().unwrap());
+        simulated.map(|s| s.car_vkt_change_km).collect()
+    };
+    assert_eq!(vkt_changes(&again), vkt_changes(&result));
+
     for alternative in &result.alternatives {
         let simulated = alternative.simulated.as_ref().unwrap();
         let estimate = alternative.fast_metrics.transit_share_pct;
