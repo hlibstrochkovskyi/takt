@@ -8,8 +8,7 @@ pub mod validator;
 pub use error::TransitError;
 pub use gtfs_import::import_gtfs_zip;
 pub use metro_profile::{
-    segment_intersection_2d, solve_metro_vertical_profile,
-    solve_metro_vertical_profile_with_crossings, MetroVerticalProfile, ProfileSample,
+    segment_intersection_2d, solve_metro_vertical_profile, MetroVerticalProfile, ProfileSample,
     StationProfilePoint, TunnelRegime,
 };
 pub use modes::{
@@ -37,7 +36,7 @@ mod tests {
             MetersXY::new(0.0, 0.0),
             MetersXY::new(500.0, 0.0),
         ];
-        let prof = solve_metro_vertical_profile(&hill, &pts, None);
+        let prof = solve_metro_vertical_profile(&hill, &pts, None, &[]);
         assert!(
             prof.max_grade_pct <= 4.05,
             "metro grade must stay <=4.0%, got {}",
@@ -54,7 +53,7 @@ mod tests {
 
         let river = build_river_city();
         let rpts = vec![MetersXY::new(-400.0, 0.0), MetersXY::new(400.0, 0.0)];
-        let rprof = solve_metro_vertical_profile(&river, &rpts, None);
+        let rprof = solve_metro_vertical_profile(&river, &rpts, None, &[]);
         assert!(rprof.water_crossing_length_m >= 120.0);
         // Must satisfy >= 22m riverbed clearance under water
         let under_water_min_depth = rprof

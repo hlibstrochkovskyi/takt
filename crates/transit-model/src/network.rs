@@ -1,6 +1,6 @@
 use crate::error::TransitError;
 use crate::metro_profile::{
-    segment_intersection_2d, solve_metro_vertical_profile_with_crossings, MetroVerticalProfile,
+    segment_intersection_2d, solve_metro_vertical_profile, MetroVerticalProfile,
 };
 use crate::modes::{
     kinematic_segment_time_s, station_vertical_access_s, TransitMode, ESCALATOR_VERTICAL_SPEED_MPS,
@@ -1634,12 +1634,8 @@ impl TransitNetwork {
             cum_d += seg_len;
         }
 
-        let prof = solve_metro_vertical_profile_with_crossings(
-            world,
-            waypoints,
-            Some(&min_depths),
-            &crossing_ceilings,
-        );
+        let prof =
+            solve_metro_vertical_profile(world, waypoints, Some(&min_depths), &crossing_ceilings);
         for sp in &prof.stations {
             if sp.station_idx < station_depths.len() {
                 station_depths[sp.station_idx] = sp.depth_m;
