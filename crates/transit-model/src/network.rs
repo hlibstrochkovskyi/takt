@@ -5,11 +5,16 @@ use crate::metro_profile::{
 use crate::modes::{
     kinematic_segment_time_s, station_vertical_access_s, TransitMode, ESCALATOR_VERTICAL_SPEED_MPS,
 };
+use core_types::junction::uniform_signal_delay_s;
 use core_types::{AccessMask, CityWorld, DepotId, EdgeId, LineId, MetersXY, NodeId, StopId};
 use rstar::{PointDistance, RTree, RTreeObject, AABB};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
+
+/// Green time a vehicle with signal priority gains, as a share of the cycle. Roughly halves the
+/// red-phase wait, the upper end of what cities measure.
+const TSP_GREEN_EXTENSION: f32 = 0.15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -224,8 +229,12 @@ impl TransitLine {
                     continue;
                 }
                 let speed = g.edge_max_speed_mps[e].min(spec.cruise_speed_mps).max(0.5);
-                let green =
-                    (g.edge_green_ratio[e] + if self.tsp_enabled { 0.35 } else { 0. }).min(1.);
+                let signal_s = match g.signal_delay_s(edge) {
+                    wait if wait > 0. && self.tsp_enabled => {
+                        uniform_signal_delay_s(g.edge_green_ratio[e] + TSP_GREEN_EXTENSION)
+                    }
+                    wait => wait,
+                };
                 let delay = if self.dedicated_lane && g.edge_lanes[e] >= 2 {
                     0.
                 } else if self.dedicated_lane
@@ -238,7 +247,7 @@ impl TransitLine {
                 } else {
                     (road_time(e) - g.free_flow_time_s(edge)).max(0.)
                 };
-                running += g.edge_length_m[e] / speed + (1. - green) * 14. + delay;
+                running += g.edge_length_m[e] / speed + signal_s + delay;
                 if next < ids.len()
                     && stops
                         .get(ids[next].as_usize())
