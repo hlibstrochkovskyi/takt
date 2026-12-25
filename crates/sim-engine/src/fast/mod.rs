@@ -2,9 +2,10 @@
 //!
 //! Uses the behavioural model of the full simulation (same travellers, tours, costs, crowding
 //! rules) with three simplifications: mode shares are probabilities instead of draws, transit
-//! access is computed per zone, and road times react to demand through a volume-delay function
-//! on fixed routes instead of a queue simulation.
+//! access is computed per zone, and drivers choose among a few routes per trip whose times follow
+//! from a volume-delay function instead of a queue simulation.
 
+mod car_choice;
 mod roads;
 mod sample;
 #[cfg(test)]
@@ -15,17 +16,17 @@ use crate::common::{
     NUM_ROUTING_PERIODS,
 };
 use crate::crowding::{ride, TimetableLoads, TransitFeedback, TransitLoads};
-use crate::meso::car_routing::CarRouter;
 use crate::meso::mode_choice::{tour_costs, transit_leg_cost_min, LegOptions};
 use crate::meso::road_queues::DEFAULT_CAR_OCCUPANCY;
 use crate::meso::tours::Schedule;
 use crate::meso::{estimate_road_times, SimRouterCache};
 use crate::raptor::{RaptorNetwork, TransitJourney, VehicleAccess};
+use car_choice::{CarRoutes, Drives};
 use core_types::CityWorld;
 use demand_gen::DemandModel;
 use rayon::prelude::*;
-use roads::{capacity_pressure, respond, EdgeVolumes};
-use sample::{zone_places, Baseline, Sample};
+use roads::{open_shares, OpenShares, Roads, Traffic};
+use sample::{zone_places, Sample};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -64,6 +65,12 @@ pub struct FastEvalMetrics {
     /// Mean composite (logsum) cost per trip in minutes, lower is better.
     #[serde(default)]
     pub avg_logsum_cost_min: f32,
+    /// Composite cost that a tenth of all trips exceeds.
+    #[serde(default)]
+    pub p90_logsum_cost_min: f32,
+    /// Composite cost of all trips, valued at each traveller's value of time.
+    #[serde(skip)]
+    pub daily_cost_usd: f64,
     /// Consumer surplus per trip against no transit, in minutes (Williams 1977).
     #[serde(default)]
     pub welfare_gain_min: f32,
@@ -90,12 +97,8 @@ pub struct FastEvalMetrics {
 /// Everything about a city and its demand that does not depend on the candidate network.
 pub struct FastEvalContext {
     pub sim_config: SimConfig,
-    free_flow_s: Vec<f32>,
-    pub baseline_period_tt: Vec<Vec<f32>>,
-    pub baseline_car_vkt_km: f64,
-    pub baseline_avg_time_min: f32,
-    pub surrogate_baseline_avg_time_min: f32,
-    pub total_trips: f64,
+    roads: Roads,
+    total_trips: f64,
     num_zones: usize,
     full: Sample,
     search: Sample,
@@ -104,9 +107,9 @@ pub struct FastEvalContext {
 /// Result of the last round of an evaluation.
 struct Evaluation {
     metrics: FastEvalMetrics,
-    daily_cost_usd: f64,
-    /// Expected share of travellers who drive each leg.
+    /// Expected number of travellers who drive each leg.
     drivers: Vec<f32>,
+    traffic: Traffic,
 }
 
 /// Expected choices of all travellers of a sample.
@@ -156,7 +159,7 @@ impl FastEvalContext {
         ));
         proceed()?;
         let scale = demand.trips.agent_scale.max(1);
-        let baseline_period_tt = measured_period_tt
+        let baseline_tt = measured_period_tt
             .filter(|tt| {
                 tt.len() == NUM_ROUTING_PERIODS && tt.iter().all(|t| t.len() == graph.num_edges())
             })
@@ -166,34 +169,38 @@ impl FastEvalContext {
             });
         proceed()?;
         let places = zone_places(world, demand);
-        let router = CarRouter::new(graph, &cache, &baseline_period_tt);
-        let sample = |max_legs| Sample::new(&schedule, demand, &places, &router, max_legs);
+        let roads = Roads::new(graph, cache.free_flow_s.clone(), baseline_tt);
+        let sample = |max_legs| {
+            let find =
+                |requests: &[_]| CarRoutes::find(graph, &cache, &roads.baseline_tt, requests);
+            Sample::new(&schedule, demand, &places, &roads, find, max_legs)
+        };
+        let (full, search) = (sample(FULL_LEGS), sample(SEARCH_LEGS));
         let mut context = Self {
-            full: sample(FULL_LEGS),
-            search: sample(SEARCH_LEGS),
             num_zones: places.len(),
             total_trips: demand.trips.len() as f64 * scale as f64,
-            free_flow_s: cache.free_flow_s.clone(),
             sim_config,
-            baseline_period_tt,
-            baseline_car_vkt_km: 0.0,
-            baseline_avg_time_min: 0.0,
-            surrogate_baseline_avg_time_min: 0.0,
+            roads,
+            full,
+            search,
         };
         proceed()?;
-        let reference = |sample: &Sample| {
-            let without_transit = context.run(world, &TransitNetwork::default(), sample);
-            let volumes = sample.edge_volumes(&without_transit.drivers, graph.num_edges());
-            (volumes, Baseline::of(&without_transit))
-        };
-        let full = reference(&context.full);
-        let search = reference(&context.search);
-        (context.full.baseline_volumes, context.full.baseline) = full;
-        (context.search.baseline_volumes, context.search.baseline) = search;
-        context.baseline_car_vkt_km = context.full.baseline.car_vkt_km;
-        context.baseline_avg_time_min = context.full.baseline.avg_time_min;
-        context.surrogate_baseline_avg_time_min = context.search.baseline.avg_time_min;
+        let without_transit = |sample| context.run(world, &TransitNetwork::default(), sample);
+        let full = without_transit(&context.full);
+        let search = without_transit(&context.search);
+        context.full.set_baseline(full, &context.roads);
+        context.search.set_baseline(search, &context.roads);
         Some(context)
+    }
+
+    /// The city without transit on the sample of `evaluate`.
+    pub fn baseline(&self) -> &FastEvalMetrics {
+        &self.full.baseline
+    }
+
+    /// The city without transit on the sample of `evaluate_surrogate`.
+    pub fn surrogate_baseline(&self) -> &FastEvalMetrics {
+        &self.search.baseline
     }
 
     /// Evaluates a network on the large sample.
@@ -231,88 +238,93 @@ impl FastEvalContext {
         transit: &TransitNetwork,
     ) -> (FastEvalMetrics, Vec<Vec<f32>>) {
         let result = self.run(world, transit, &self.full);
-        let edges = world.graph.num_edges();
-        let volumes = self.full.edge_volumes(&result.drivers, edges);
-        (result.metrics, volumes)
+        (
+            result.metrics,
+            self.full
+                .routes
+                .volumes(&result.drivers, &result.traffic.shares),
+        )
     }
 
     /// Daily person trips per edge if everybody drove, as a map of travel desires.
-    pub fn baseline_car_edge_flows(&self, num_edges: usize) -> Vec<f32> {
-        let everybody = vec![1.0; self.full.routes.len()];
-        let by_period = self.full.edge_volumes(&everybody, num_edges);
-        (0..num_edges)
+    pub fn car_desire_flows(&self) -> Vec<f32> {
+        let sample = &self.full;
+        let everybody = vec![sample.weight; sample.schedule.legs.len()];
+        let by_period = sample
+            .routes
+            .volumes(&everybody, &sample.undisturbed.shares);
+        (0..by_period[0].len())
             .map(|e| by_period.iter().map(|volume| volume[e]).sum())
             .collect()
     }
 
-    /// Road times with the lanes and road space the network takes from cars.
+    /// Road times once drivers have adapted to the lanes and road space the network takes from
+    /// them, as `[period][edge]`.
     pub fn period_tt_for_network(
         &self,
         world: &CityWorld,
         transit: &TransitNetwork,
     ) -> Cow<'_, [Vec<f32>]> {
-        match capacity_pressure(world, transit) {
-            Some(pressure) => Cow::Owned(self.road_times(Some(&pressure), None)),
-            None => Cow::Borrowed(&self.baseline_period_tt),
+        match open_shares(world, transit) {
+            Some(open) => Cow::Owned(self.narrowed_roads(Some(&open), &self.search).times),
+            None => Cow::Borrowed(&self.roads.baseline_tt),
         }
     }
 
-    fn road_times(
-        &self,
-        pressure: Option<&[[f32; NUM_ROUTING_PERIODS]]>,
-        demand: Option<(&EdgeVolumes, &EdgeVolumes)>,
-    ) -> Vec<Vec<f32>> {
-        respond(
-            &self.free_flow_s,
-            &self.baseline_period_tt,
-            pressure,
-            demand,
-        )
+    fn narrowed_roads(&self, open: Option<&OpenShares>, sample: &Sample) -> Traffic {
+        let mut traffic = sample.undisturbed.clone();
+        if open.is_some() {
+            let (drivers, loads) = (&sample.baseline_drivers, &sample.baseline_loads);
+            self.roads
+                .settle(&mut traffic, &sample.routes, drivers, loads, open);
+        }
+        traffic
     }
 
     /// Alternates transit routing, mode choice, vehicle loads and road response until bus
     /// speeds and crowding settle.
     fn run(&self, world: &CityWorld, net: &TransitNetwork, sample: &Sample) -> Evaluation {
         let started = std::time::Instant::now();
-        let pressure = capacity_pressure(world, net);
-        let mut road_tt = match &pressure {
-            Some(pressure) => Cow::Owned(self.road_times(Some(pressure), None)),
-            None => Cow::Borrowed(self.baseline_period_tt.as_slice()),
-        };
-        let mut transit = Transit::connect(world, net, sample, &road_tt);
+        let open = open_shares(world, net);
+        let mut traffic = self.narrowed_roads(open.as_ref(), sample);
+        let mut transit = Transit::connect(world, net, sample, &traffic.times);
         let mut round = 1;
         loop {
-            let car_s = sample.car_times(&road_tt);
-            let choices = self.choose(sample, &car_s, transit.as_ref());
-            let drivers = choices.drivers(&sample.schedule);
+            let drives = sample.routes.drives(&traffic.shares, &traffic.times);
+            let choices = self.choose(sample, &drives.time_s, transit.as_ref());
+            let drivers = choices.drivers(sample);
             let loads = transit
                 .as_ref()
                 .map(|t| TransitLoads::new(&t.network, t.rides(self, sample, &choices)));
-            let finish = |loads: Option<&TransitLoads>| {
-                let mut result = self.summarize(sample, net, &car_s, &choices, &transit, loads);
-                result.metrics.eval_ms = started.elapsed().as_secs_f64() * 1000.0;
-                result
+            let next = match (&transit, &loads) {
+                (Some(current), Some(loads)) if round < MAX_ROUNDS => {
+                    let mut next = traffic.clone();
+                    let before = &sample.baseline_loads;
+                    self.roads
+                        .settle(&mut next, &sample.routes, &drivers, before, open.as_ref());
+                    let mut feedback = current.feedback.clone();
+                    let crowding = feedback.update(loads, 1.0 / round as f32);
+                    let slower = bus_time_change(net, &traffic.times, &next.times);
+                    let reroute = crowding.max(slower) > TOLERANCE;
+                    (reroute || round == 1).then_some((next, reroute.then_some(feedback)))
+                }
+                _ => None,
             };
-            let (Some(current), Some(loaded)) = (&transit, &loads) else {
-                return finish(None);
+            let Some((next, feedback)) = next else {
+                let mut metrics =
+                    self.summarize(sample, net, &drives, &choices, &transit, loads.as_ref());
+                metrics.eval_ms = started.elapsed().as_secs_f64() * 1000.0;
+                return Evaluation {
+                    metrics,
+                    drivers,
+                    traffic,
+                };
             };
-            if round == MAX_ROUNDS {
-                return finish(loads.as_ref());
+            drop(loads);
+            traffic = next;
+            if feedback.is_some() {
+                transit = Some(Transit::route(world, net, sample, &traffic.times, feedback));
             }
-            let volumes = sample.edge_volumes(&drivers, world.graph.num_edges());
-            let demand = (&sample.baseline_volumes, &volumes);
-            let next_tt = self.road_times(pressure.as_deref(), Some(demand));
-            let mut feedback = current.feedback.clone();
-            let crowding_change = feedback.update(loaded, 1.0 / round as f32);
-            let reroute = crowding_change.max(bus_time_change(net, &road_tt, &next_tt)) > TOLERANCE;
-            if !reroute && round > 1 {
-                return finish(loads.as_ref());
-            }
-            if reroute {
-                drop(loads);
-                transit = Some(Transit::route(world, net, sample, &next_tt, Some(feedback)));
-            }
-            road_tt = Cow::Owned(next_tt);
             round += 1;
         }
     }
@@ -356,11 +368,11 @@ impl FastEvalContext {
         &self,
         sample: &Sample,
         net: &TransitNetwork,
-        car_s: &[Option<f32>],
+        drives: &Drives,
         choices: &Choices,
         transit: &Option<Transit>,
         loads: Option<&TransitLoads>,
-    ) -> Evaluation {
+    ) -> FastEvalMetrics {
         // Chunks of fixed size keep floating-point sums independent of the thread count.
         const CHUNK: usize = 2048;
         let schedule = &sample.schedule;
@@ -377,12 +389,13 @@ impl FastEvalContext {
                     let cost_min = persons * choices.logsum_min[t] as f64;
                     totals.cost_min += cost_min;
                     totals.cost_usd += cost_min * usd_per_min * agent.vot_mult() as f64;
+                    totals.costs.add(choices.logsum_min[t] * 60.0, persons);
                     totals.persons += persons;
                     for i in tour.range() {
                         let journey = transit.as_ref().and_then(|t| t.journeys[i].as_ref());
                         let journey = journey.filter(|j| self.rides_leg(schedule, i, j));
                         let shares = choices.shares[t].map(|s| s as f64 * sample.weight as f64);
-                        self.add_leg(&mut totals, sample, i, car_s[i], shares, journey);
+                        self.add_leg(&mut totals, sample, i, drives, shares, journey);
                     }
                 }
                 totals
@@ -400,35 +413,32 @@ impl FastEvalContext {
         let transit_riders = riders.round() as u32;
         let logsum = (totals.cost_min / totals.persons.max(1.0)) as f32;
         let vkt_km = totals.car_person_m / 1000.0 / DEFAULT_CAR_OCCUPANCY as f64;
-        let baseline = (!sample.baseline_volumes.is_empty()).then_some(&sample.baseline);
-        Evaluation {
-            metrics: FastEvalMetrics {
-                total_trips: self.total_trips,
-                transit_riders,
-                served_transit_riders: transit_riders.saturating_sub(ridership.denied),
-                daily_boardings: ridership.lines.iter().map(|l| l.daily_boardings).sum(),
-                car_share_pct: share(TravelMode::Car),
-                walk_share_pct: share(TravelMode::Walk),
-                bike_share_pct: share(TravelMode::Bike),
-                transit_share_pct: share(TravelMode::Transit),
-                avg_travel_time_min: (totals.time_s / travelled / 60.0) as f32,
-                p90_travel_time_min: totals.percentile_min(0.90),
-                avg_logsum_cost_min: logsum,
-                welfare_gain_min: baseline.map_or(0.0, |b| b.logsum_cost_min - logsum),
-                daily_welfare_gain_usd: baseline
-                    .map_or(0.0, |b| b.daily_cost_usd - totals.cost_usd),
-                avg_transit_transfers: (totals.transfers / riders.max(1.0)) as f32,
-                peak_crowding_ratio: ridership.peak_load,
-                denied_boardings: ridership.denied,
-                car_vkt_km: vkt_km,
-                car_vkt_saved_km: baseline.map_or(0.0, |b| b.car_vkt_km - vkt_km),
-                eval_ms: 0.0,
-                line_ridership: ridership.lines,
-                line_seg_peak_pax: loads.map(|l| l.peak_segments(net)).unwrap_or_default(),
-                top_unmet_od: Vec::new(),
-            },
+        let baseline = (!sample.baseline_drivers.is_empty()).then_some(&sample.baseline);
+        FastEvalMetrics {
+            total_trips: self.total_trips,
+            transit_riders,
+            served_transit_riders: transit_riders.saturating_sub(ridership.denied),
+            daily_boardings: ridership.lines.iter().map(|l| l.daily_boardings).sum(),
+            car_share_pct: share(TravelMode::Car),
+            walk_share_pct: share(TravelMode::Walk),
+            bike_share_pct: share(TravelMode::Bike),
+            transit_share_pct: share(TravelMode::Transit),
+            avg_travel_time_min: (totals.time_s / travelled / 60.0) as f32,
+            p90_travel_time_min: totals.times.percentile_min(0.90),
+            avg_logsum_cost_min: logsum,
+            p90_logsum_cost_min: totals.costs.percentile_min(0.90),
             daily_cost_usd: totals.cost_usd,
-            drivers: choices.drivers(schedule),
+            welfare_gain_min: baseline.map_or(0.0, |b| b.avg_logsum_cost_min - logsum),
+            daily_welfare_gain_usd: baseline.map_or(0.0, |b| b.daily_cost_usd - totals.cost_usd),
+            avg_transit_transfers: (totals.transfers / riders.max(1.0)) as f32,
+            peak_crowding_ratio: ridership.peak_load,
+            denied_boardings: ridership.denied,
+            car_vkt_km: vkt_km,
+            car_vkt_saved_km: baseline.map_or(0.0, |b| b.car_vkt_km - vkt_km),
+            eval_ms: 0.0,
+            line_ridership: ridership.lines,
+            line_seg_peak_pax: loads.map(|l| l.peak_segments(net)).unwrap_or_default(),
+            top_unmet_od: Vec::new(),
         }
     }
 
@@ -437,15 +447,15 @@ impl FastEvalContext {
         totals: &mut Totals,
         sample: &Sample,
         i: usize,
-        car_s: Option<f32>,
+        drives: &Drives,
         persons: [f64; 4],
         journey: Option<&TransitJourney>,
     ) {
         let leg = &sample.schedule.legs[i];
         let [car, walk, transit, bike] = persons;
-        if let (Some(seconds), Some(route)) = (car_s, &sample.routes[i]) {
+        if let Some(seconds) = drives.time_s[i] {
             totals.trip(TravelMode::Car, car, seconds + leg.parking_s);
-            totals.car_person_m += car * route.length_m as f64;
+            totals.car_person_m += car * drives.length_m[i] as f64;
         }
         if let Some(seconds) = leg.bike_s {
             let door = seconds + self.sim_config.bike_overhead_s;
@@ -470,12 +480,12 @@ impl FastEvalContext {
         let mut by_zone = vec![0.0f32; self.num_zones];
         let mut pairs: BTreeMap<(u16, u16), f32> = BTreeMap::new();
         for (i, &[origin, dest]) in sample.zones.iter().enumerate() {
-            let Some(route) = &sample.routes[i] else {
+            let Some(length_m) = sample.routes.length_m(i) else {
                 continue;
             };
             // Very long trips would otherwise dominate, although one line rarely serves them.
-            let km = (route.length_m / 1000.0).clamp(0.4, 8.0);
-            let traffic = drivers[i] * sample.weight * km;
+            let km = (length_m / 1000.0).clamp(0.4, 8.0);
+            let traffic = drivers[i] * km;
             by_zone[origin as usize] += 0.5 * traffic;
             by_zone[dest as usize] += 0.5 * traffic;
             if origin != dest {
@@ -490,22 +500,14 @@ impl FastEvalContext {
     }
 }
 
-impl Baseline {
-    fn of(evaluation: &Evaluation) -> Self {
-        Self {
-            car_vkt_km: evaluation.metrics.car_vkt_km,
-            avg_time_min: evaluation.metrics.avg_travel_time_min,
-            logsum_cost_min: evaluation.metrics.avg_logsum_cost_min,
-            daily_cost_usd: evaluation.daily_cost_usd,
-        }
-    }
-}
-
 impl Choices {
-    /// Share of travellers who drive each leg.
-    fn drivers(&self, schedule: &Schedule) -> Vec<f32> {
+    /// Expected number of travellers who drive each leg.
+    fn drivers(&self, sample: &Sample) -> Vec<f32> {
         let share = |tour: u32| self.shares[tour as usize][TravelMode::Car as usize];
-        schedule.legs.iter().map(|leg| share(leg.tour)).collect()
+        let legs = &sample.schedule.legs;
+        legs.iter()
+            .map(|leg| share(leg.tour) * sample.weight)
+            .collect()
     }
 }
 
@@ -601,6 +603,7 @@ impl Transit {
 }
 
 /// Sums over expected trips.
+#[derive(Default)]
 struct Totals {
     /// Trips by `TravelMode`.
     trips: [f64; 4],
@@ -610,41 +613,20 @@ struct Totals {
     persons: f64,
     cost_min: f64,
     cost_usd: f64,
-    /// Trips by door-to-door time in steps of `BIN_S`.
-    histogram: Vec<f64>,
-}
-
-impl Default for Totals {
-    fn default() -> Self {
-        Self {
-            trips: [0.0; 4],
-            time_s: 0.0,
-            car_person_m: 0.0,
-            transfers: 0.0,
-            persons: 0.0,
-            cost_min: 0.0,
-            cost_usd: 0.0,
-            histogram: vec![0.0; Self::BINS],
-        }
-    }
+    /// Trips by door-to-door time and by composite cost.
+    times: Histogram,
+    costs: Histogram,
 }
 
 impl Totals {
-    const BIN_S: f32 = 10.0;
-    const BINS: usize = 1440;
-
     fn trip(&mut self, mode: TravelMode, persons: f64, seconds: f32) {
         self.trips[mode as usize] += persons;
         self.time_s += persons * seconds as f64;
-        let bin = (seconds / Self::BIN_S) as usize;
-        self.histogram[bin.min(Self::BINS - 1)] += persons;
+        self.times.add(seconds, persons);
     }
 
     fn add(&mut self, other: &Self) {
         for (total, value) in self.trips.iter_mut().zip(other.trips) {
-            *total += value;
-        }
-        for (total, value) in self.histogram.iter_mut().zip(&other.histogram) {
             *total += value;
         }
         self.time_s += other.time_s;
@@ -653,16 +635,43 @@ impl Totals {
         self.persons += other.persons;
         self.cost_min += other.cost_min;
         self.cost_usd += other.cost_usd;
+        self.times.merge(&other.times);
+        self.costs.merge(&other.costs);
+    }
+}
+
+/// Trips by duration in steps of `STEP_S` up to four hours.
+struct Histogram(Vec<f64>);
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self(vec![0.0; Self::BINS])
+    }
+}
+
+impl Histogram {
+    const STEP_S: f32 = 10.0;
+    const BINS: usize = 1440;
+
+    fn add(&mut self, seconds: f32, trips: f64) {
+        let bin = (seconds / Self::STEP_S) as usize;
+        self.0[bin.min(Self::BINS - 1)] += trips;
     }
 
-    /// Travel time below which the given share of trips lies, interpolated within its bin.
+    fn merge(&mut self, other: &Self) {
+        for (total, value) in self.0.iter_mut().zip(&other.0) {
+            *total += value;
+        }
+    }
+
+    /// Duration below which the given share of trips lies, interpolated within its bin.
     fn percentile_min(&self, share: f64) -> f32 {
-        let target = self.histogram.iter().sum::<f64>() * share;
+        let target = self.0.iter().sum::<f64>() * share;
         let mut below = 0.0;
-        for (bin, &trips) in self.histogram.iter().enumerate() {
+        for (bin, &trips) in self.0.iter().enumerate() {
             if trips > 0.0 && below + trips >= target {
                 let within = ((target - below) / trips) as f32;
-                return (bin as f32 + within) * Self::BIN_S / 60.0;
+                return (bin as f32 + within) * Self::STEP_S / 60.0;
             }
             below += trips;
         }

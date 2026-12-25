@@ -7,7 +7,7 @@ mod route;
 mod tests;
 
 pub use journey::{TransitJourney, TransitLeg, TransitRide};
-pub use query::{RaptorScratch, StopReach};
+pub use query::{RaptorScratch, StopReach, WAIT_COST_PER_HEADWAY};
 pub use route::RaptorRoute;
 
 use crate::common::NUM_ROUTING_PERIODS;

@@ -1,106 +1,218 @@
+use super::car_choice::{CarRoutes, RouteShares};
 use crate::common::{
     dedicated_lane_edges, implied_load, mixed_traffic_pcu, volume_delay_s, NUM_ROUTING_PERIODS,
+    PERIOD_HOURS,
 };
-use core_types::{CityWorld, EdgeId};
+use crate::meso::road_queues::DEFAULT_CAR_OCCUPANCY;
+use core_types::junction::{is_signal_controlled, saturation_vph, JunctionTopology};
+use core_types::{CityWorld, EdgeId, RoadGraph};
 use rayon::prelude::*;
 use transit_model::TransitNetwork;
 
 /// Person trips by car, `[period][edge]`.
 pub(super) type EdgeVolumes = Vec<Vec<f32>>;
+/// Volume in the busiest hour relative to capacity, `[period][edge]`.
+pub(super) type EdgeLoads = Vec<Vec<f32>>;
+/// Share of its capacity that a link keeps for cars per period.
+pub(super) type OpenShares = Vec<[f32; NUM_ROUTING_PERIODS]>;
 
-/// Part of a local change in demand or capacity that remains on the link. Drivers who switch to
-/// or from parallel streets absorb the rest. Applied as an exponent to relative changes.
-const LOCAL_SHARE: f32 = 0.5;
+/// Volume in the busiest hour of a period relative to its mean hour.
+const PEAK_HOUR: f32 = 1.4;
+/// The baseline times also contain queues that spill over from other streets. Limits how much
+/// more of a link's own traffic they are attributed to.
+const MAX_PEAKING: f32 = 2.0;
+/// Times that drivers reconsider their routes before the travellers reconsider the mode.
+const STEPS: usize = 2;
 
-/// Relative capacity demand of cars per edge and period when transit takes road space, 1 where
-/// nothing changes. `None` if no line uses a street.
-pub(super) fn capacity_pressure(
-    world: &CityWorld,
-    net: &TransitNetwork,
-) -> Option<Vec<[f32; NUM_ROUTING_PERIODS]>> {
+/// Effect of transit that takes road space, `None` if no line uses a street.
+pub(super) fn open_shares(world: &CityWorld, net: &TransitNetwork) -> Option<OpenShares> {
     let graph = &world.graph;
     if net.lines.iter().all(|l| l.forward_edges.is_empty()) {
         return None;
     }
     let dedicated = dedicated_lane_edges(graph, net);
     let pcu = mixed_traffic_pcu(graph, net);
-    let pressure = (0..graph.num_edges())
+    let shares = (0..graph.num_edges())
         .map(|e| {
             let shared = pcu.get(e).copied().unwrap_or_default();
             if !dedicated[e] && shared == [0.0; NUM_ROUTING_PERIODS] {
                 return [1.0; NUM_ROUTING_PERIODS];
             }
             let lanes = graph.edge_lanes[e].max(1) as f32;
-            let capacity = graph
-                .edge_outflow_capacity_vps(EdgeId::new(e as u32))
-                .max(1e-3);
-            let open = capacity * (lanes - f32::from(u8::from(dedicated[e]))) / lanes;
-            shared.map(|pcu| capacity / (open - pcu).max(0.25 * open))
+            let open = (lanes - f32::from(u8::from(dedicated[e]))) / lanes;
+            let capacity = graph.edge_outflow_capacity_vps(EdgeId::new(e as u32));
+            shared.map(|pcu| (open - pcu / capacity.max(1e-3)).max(0.25 * open))
         })
         .collect();
-    Some(pressure)
+    Some(shares)
 }
 
-/// Link times after demand changed from `before` to `after` and capacity by `pressure`. Loads
-/// are read off the baseline times, so an unchanged link keeps its simulated time.
-pub(super) fn respond(
-    free_flow_s: &[f32],
-    baseline_tt: &[Vec<f32>],
-    pressure: Option<&[[f32; NUM_ROUTING_PERIODS]]>,
-    demand: Option<(&EdgeVolumes, &EdgeVolumes)>,
-) -> Vec<Vec<f32>> {
-    baseline_tt
-        .par_iter()
-        .enumerate()
-        .map(|(p, baseline)| {
-            let city_wide = demand.map_or(1.0, |(before, after)| {
-                let total = |v: &EdgeVolumes| v[p].iter().map(|&v| v as f64).sum::<f64>();
-                (total(after) / total(before).max(1e-6)) as f32
-            });
-            let city_wide = if city_wide > 0.0 { city_wide } else { 1.0 };
-            baseline
-                .iter()
-                .enumerate()
-                .map(|(e, &time_s)| {
-                    let squeeze = pressure.map_or(1.0, |c| c[e][p]);
-                    let volume = match demand {
-                        Some((before, after)) if before[p][e] > 0.0 => after[p][e] / before[p][e],
-                        _ => city_wide,
-                    };
-                    let change =
-                        city_wide * (volume / city_wide * squeeze).max(0.0).powf(LOCAL_SHARE);
-                    if (change - 1.0).abs() < 1e-4 {
+/// Streets with their simulated travel times without transit.
+pub(super) struct Roads {
+    pub baseline_tt: Vec<Vec<f32>>,
+    free_flow_s: Vec<f32>,
+    /// Vehicles per hour along the link and past its end during a continuous green phase.
+    along_vph: Vec<f32>,
+    saturation_vph: Vec<f32>,
+    usual_green: Vec<f32>,
+    topology: JunctionTopology,
+    signals: Vec<usize>,
+}
+
+/// Routes and travel times that fit together.
+#[derive(Clone)]
+pub(super) struct Traffic {
+    pub shares: RouteShares,
+    pub times: Vec<Vec<f32>>,
+    /// Number of averaged route choices.
+    steps: usize,
+}
+
+impl Roads {
+    pub fn new(graph: &RoadGraph, free_flow_s: Vec<f32>, baseline_tt: Vec<Vec<f32>>) -> Self {
+        let topology = JunctionTopology::build(graph);
+        let signalized = |&v: &usize| {
+            topology
+                .incoming(v)
+                .any(|e| is_signal_controlled(graph, EdgeId::new(e as u32)))
+        };
+        let along =
+            |e: usize| graph.edge_road_class[e].lane_capacity_vph() * graph.edge_lanes[e] as f32;
+        Self {
+            baseline_tt,
+            free_flow_s,
+            along_vph: (0..graph.num_edges()).map(along).collect(),
+            saturation_vph: (0..graph.num_edges())
+                .map(|e| saturation_vph(graph, e))
+                .collect(),
+            usual_green: graph.edge_green_ratio.clone(),
+            signals: (0..graph.num_nodes()).filter(signalized).collect(),
+            topology,
+        }
+    }
+
+    /// Traffic without transit.
+    pub fn undisturbed(&self, routes: &CarRoutes) -> Traffic {
+        Traffic {
+            shares: routes.shares(&self.baseline_tt),
+            times: self.baseline_tt.clone(),
+            steps: 1,
+        }
+    }
+
+    /// Loads with signals that are timed for the volumes, as in the full simulation.
+    pub fn loads(&self, volumes: &EdgeVolumes, open: Option<&OpenShares>) -> EdgeLoads {
+        volumes
+            .par_iter()
+            .enumerate()
+            .map(|(p, persons)| {
+                let per_hour = PEAK_HOUR / PERIOD_HOURS[p] / DEFAULT_CAR_OCCUPANCY;
+                let open = |e: usize| open.map_or(1.0, |shares| shares[e][p]);
+                let mut green = self.usual_green.clone();
+                for &v in &self.signals {
+                    let demand =
+                        |e: usize| persons[e] * per_hour / (self.saturation_vph[e] * open(e));
+                    if let Some(split) = self.topology.green_split(v, demand) {
+                        for e in self.topology.incoming(v) {
+                            green[e] = split[self.topology.edge_axis[e] as usize];
+                        }
+                    }
+                }
+                let capacity =
+                    |e: usize| self.along_vph[e].min(self.saturation_vph[e] * green[e]) * open(e);
+                (0..persons.len())
+                    .map(|e| persons[e] * per_hour / capacity(e).max(1.0))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Link times after the loads changed from `before` to `after`. An unchanged link keeps its
+    /// simulated time.
+    fn times(&self, before: &EdgeLoads, after: &EdgeLoads) -> Vec<Vec<f32>> {
+        self.baseline_tt
+            .par_iter()
+            .enumerate()
+            .map(|(p, baseline)| {
+                let time = |(e, &time_s): (usize, &f32)| {
+                    let free = self.free_flow_s[e];
+                    let (before, after) = (before[p][e], after[p][e]);
+                    if (after - before).abs() < 1e-4 {
                         return time_s;
                     }
-                    let free = free_flow_s[e];
-                    volume_delay_s(free, implied_load(free, time_s) * change)
-                })
-                .collect()
-        })
-        .collect()
+                    let implied = implied_load(free, time_s);
+                    let peaking = (implied / before.max(1e-3)).clamp(1.0, MAX_PEAKING);
+                    let old = implied.max(before);
+                    let new = (old + (after - before) * peaking).max(0.0);
+                    let change = volume_delay_s(free, new) - volume_delay_s(free, old);
+                    (time_s + change).max(free)
+                };
+                baseline.iter().enumerate().map(time).collect()
+            })
+            .collect()
+    }
+
+    /// Lets drivers reconsider their routes until travel times and volumes nearly fit together.
+    /// `drivers` is the number of travellers who drive each leg.
+    pub fn settle(
+        &self,
+        traffic: &mut Traffic,
+        routes: &CarRoutes,
+        drivers: &[f32],
+        before: &EdgeLoads,
+        open: Option<&OpenShares>,
+    ) {
+        for _ in 0..STEPS {
+            let volumes = routes.volumes(drivers, &traffic.shares);
+            traffic.times = self.times(before, &self.loads(&volumes, open));
+            traffic.steps += 1;
+            let latest = routes.shares(&traffic.times);
+            traffic.shares.approach(&latest, 1.0 / traffic.steps as f32);
+        }
+        let volumes = routes.volumes(drivers, &traffic.shares);
+        traffic.times = self.times(before, &self.loads(&volumes, open));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_types::synthetic::build_grid_city;
 
     #[test]
     fn unchanged_links_keep_their_time_and_relief_never_beats_free_flow() {
-        let free = vec![10.0f32; 4];
-        let baseline = vec![vec![10.0, 11.0, 200.0, 11.0]];
-        let before = vec![vec![100.0; 4]];
-        let same = respond(&free, &baseline, None, Some((&before, &before)));
-        assert_eq!(same, baseline);
+        let graph = &build_grid_city(4, 300.0).graph;
+        let m = graph.num_edges();
+        let free = vec![10.0f32; m];
+        let mut simulated = vec![vec![10.0f32; m]; NUM_ROUTING_PERIODS];
+        simulated[1][1] = 11.0;
+        simulated[1][2] = 200.0;
+        let roads = Roads::new(graph, free, simulated);
+        let before = vec![vec![0.8f32; m]; NUM_ROUTING_PERIODS];
+        assert_eq!(roads.times(&before, &before), roads.baseline_tt);
 
-        let after = vec![vec![100.0, 50.0, 80.0, 0.0]];
-        let relieved = &respond(&free, &baseline, None, Some((&before, &after)))[0];
+        let mut after = before.clone();
+        after[1][1] = 0.4;
+        after[1][2] = 0.7;
+        after[1][3] = 0.0;
+        let relieved = &roads.times(&before, &after)[1];
         assert!(relieved[1] < 11.0 && relieved[2] < 200.0);
         assert!(relieved.iter().all(|&t| t >= 10.0));
+        after[1][2] = 1.6;
+        assert!(roads.times(&before, &after)[1][2] > 200.0);
+    }
 
-        let mut squeeze = vec![[1.0; NUM_ROUTING_PERIODS]; 4];
-        squeeze[2] = [2.0; NUM_ROUTING_PERIODS];
-        let narrowed = &respond(&free, &baseline, Some(&squeeze), None)[0];
-        assert_eq!(narrowed[1], 11.0);
-        assert!(narrowed[2] > 200.0);
+    #[test]
+    fn a_street_that_loses_a_lane_gets_more_green() {
+        let city = build_grid_city(6, 300.0);
+        let roads = Roads::new(&city.graph, vec![10.0; city.graph.num_edges()], Vec::new());
+        let v = roads.signals[roads.signals.len() / 2];
+        let e = roads.topology.incoming(v).next().unwrap();
+        let volumes = vec![vec![3000.0f32; city.graph.num_edges()]; NUM_ROUTING_PERIODS];
+        let mut open = vec![[1.0; NUM_ROUTING_PERIODS]; city.graph.num_edges()];
+        open[e] = [0.5; NUM_ROUTING_PERIODS];
+        let before = roads.loads(&volumes, None)[1][e];
+        let after = roads.loads(&volumes, Some(&open))[1][e];
+        assert!(after > before && after < 2.0 * before, "{before} {after}");
     }
 }

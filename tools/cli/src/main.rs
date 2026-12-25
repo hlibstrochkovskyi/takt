@@ -382,7 +382,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     sim_engine::SimConfig::default(),
                     None,
                 );
-                let flows = fast_ctx.baseline_car_edge_flows(world.graph.num_edges());
+                let flows = fast_ctx.car_desire_flows();
                 let (corrs, hubs) = transit_opt::corridors::discover_candidate_corridors_with_flows(
                     &world,
                     &dem,

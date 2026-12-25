@@ -92,7 +92,7 @@ fn estimated_road_times_are_bounded_by_free_flow() {
     let ctx = FastEvalContext::build(&city, &demand(&city, 500), SimConfig::default(), None);
     for (e, free_s) in free_flow(&city).into_iter().enumerate() {
         if city.graph.edge_access[e].contains(AccessMask::CAR) {
-            for period in &ctx.baseline_period_tt {
+            for period in &ctx.roads.baseline_tt {
                 assert!((0.99 * free_s..1.6 * free_s).contains(&period[e]));
             }
         }

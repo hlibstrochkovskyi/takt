@@ -8,6 +8,8 @@ pub(super) const MAX_RIDES: usize = 3;
 /// Expected wait for a frequency-based line as a share of its headway, and how it is perceived.
 pub(super) const WAIT_SHARE: f32 = 0.5;
 pub(super) const WAIT_WEIGHT: f32 = 1.5;
+/// Perceived waiting time of one line as a share of its headway.
+pub const WAIT_COST_PER_HEADWAY: f32 = WAIT_SHARE * WAIT_WEIGHT;
 const WALK_WEIGHT: f32 = 1.30;
 const TRANSFER_PENALTY_S: f32 = 180.0;
 

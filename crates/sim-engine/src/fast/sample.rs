@@ -1,12 +1,13 @@
-use super::roads::EdgeVolumes;
-use crate::common::{routing_period, NUM_ROUTING_PERIODS};
-use crate::meso::car_routing::{CarRequest, CarRoute, CarRouter};
+use super::car_choice::CarRoutes;
+use super::roads::{EdgeLoads, Roads, Traffic};
+use super::{Evaluation, FastEvalMetrics};
+use crate::common::routing_period;
+use crate::meso::car_routing::CarRequest;
 use crate::meso::tours::Schedule;
 use crate::meso::transit_choice::{Place, TransitChoice};
 use crate::raptor::VehicleAccess;
 use core_types::{CityWorld, MetersXY};
 use demand_gen::DemandModel;
-use rayon::prelude::*;
 use std::sync::Arc;
 
 /// Largest distance of a zone's addresses from its centre that enters transit access times.
@@ -56,27 +57,19 @@ pub(super) fn zone_places(world: &CityWorld, demand: &DemandModel) -> Arc<[Place
     places.into()
 }
 
-/// Reference values of a sample without any transit.
-#[derive(Default)]
-pub(super) struct Baseline {
-    pub car_vkt_km: f64,
-    pub avg_time_min: f32,
-    pub logsum_cost_min: f32,
-    pub daily_cost_usd: f64,
-}
-
 /// Travellers whose complete days are evaluated, each representing `weight` persons.
 pub(super) struct Sample {
     pub schedule: Arc<Schedule>,
     pub weight: f32,
-    /// Fastest car route of each leg at the baseline travel times.
-    pub routes: Vec<Option<CarRoute>>,
-    pub periods: Vec<u8>,
+    pub routes: CarRoutes,
     pub zones: Arc<[[u32; 2]]>,
     /// Transit searches by the vehicles that may be combined with transit.
     searches: [TransitChoice; 4],
-    pub baseline_volumes: EdgeVolumes,
-    pub baseline: Baseline,
+    /// Without transit: traffic, number of drivers per leg, link loads and all key figures.
+    pub undisturbed: Traffic,
+    pub baseline_drivers: Vec<f32>,
+    pub baseline_loads: EdgeLoads,
+    pub baseline: FastEvalMetrics,
 }
 
 impl Sample {
@@ -85,28 +78,26 @@ impl Sample {
         full: &Schedule,
         demand: &DemandModel,
         places: &Arc<[Place]>,
-        router: &CarRouter,
+        roads: &Roads,
+        find_routes: impl FnOnce(&[CarRequest]) -> CarRoutes,
         max_legs: usize,
     ) -> Self {
         let stride = full.legs.len().div_ceil(max_legs).max(1);
         let schedule = full.sample(stride);
         let trips = &demand.trips;
         let represented = trips.len() as f32 * trips.agent_scale.max(1) as f32;
-        let periods: Vec<u8> = schedule
+        let requests: Vec<CarRequest> = schedule
             .legs
             .iter()
-            .map(|leg| routing_period(leg.departure_s) as u8)
+            .map(|leg| {
+                (
+                    routing_period(leg.departure_s) as u8,
+                    leg.origin.0,
+                    leg.dest.0,
+                )
+            })
             .collect();
-        let request = |i: usize| -> CarRequest {
-            (
-                periods[i],
-                schedule.legs[i].origin.0,
-                schedule.legs[i].dest.0,
-            )
-        };
-        let all = 0..schedule.legs.len();
-        let found = router.routes(all.clone().map(request));
-        let routes = all.map(|i| found.get(request(i)).cloned()).collect();
+        let routes = find_routes(&requests);
         let zones: Arc<[[u32; 2]]> = schedule
             .legs
             .iter()
@@ -129,49 +120,27 @@ impl Sample {
         Self {
             weight: represented / schedule.legs.len().max(1) as f32,
             schedule,
+            undisturbed: roads.undisturbed(&routes),
             routes,
-            periods,
             zones,
             searches,
-            baseline_volumes: Vec::new(),
-            baseline: Baseline::default(),
+            baseline_drivers: Vec::new(),
+            baseline_loads: Vec::new(),
+            baseline: FastEvalMetrics::default(),
         }
+    }
+
+    /// Keeps the evaluation without transit as the reference for all others.
+    pub fn set_baseline(&mut self, without_transit: Evaluation, roads: &Roads) {
+        let volumes = self
+            .routes
+            .volumes(&without_transit.drivers, &self.undisturbed.shares);
+        self.baseline_loads = roads.loads(&volumes, None);
+        self.baseline_drivers = without_transit.drivers;
+        self.baseline = without_transit.metrics;
     }
 
     pub fn transit_choice(&self, allowed: VehicleAccess) -> &TransitChoice {
         &self.searches[usize::from(allowed.bike) | usize::from(allowed.car) << 1]
-    }
-
-    /// Driving time of each leg on its fixed route.
-    pub fn car_times(&self, period_tt: &[Vec<f32>]) -> Vec<Option<f32>> {
-        /// Shortest drive worth getting into the car for, also for trips within one block.
-        const MIN_DRIVE_S: f32 = 30.0;
-        self.routes
-            .par_iter()
-            .zip(&self.periods)
-            .map(|(route, &p)| {
-                let route = route.as_ref()?;
-                Some(route.time_s(&period_tt[p as usize]).max(MIN_DRIVE_S))
-            })
-            .collect()
-    }
-
-    /// Person trips per period and edge, given the share of travellers who drive each leg.
-    pub fn edge_volumes(&self, drivers: &[f32], num_edges: usize) -> EdgeVolumes {
-        (0..NUM_ROUTING_PERIODS as u8)
-            .into_par_iter()
-            .map(|p| {
-                let mut volume = vec![0.0f32; num_edges];
-                for i in (0..drivers.len()).filter(|&i| self.periods[i] == p) {
-                    let Some(route) = &self.routes[i] else {
-                        continue;
-                    };
-                    for e in route.edges.iter() {
-                        volume[e.as_usize()] += drivers[i] * self.weight;
-                    }
-                }
-                volume
-            })
-            .collect()
     }
 }

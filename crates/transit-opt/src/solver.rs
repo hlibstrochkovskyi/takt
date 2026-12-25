@@ -421,9 +421,9 @@ fn eval_network_mode(
         &validation,
         config.weights,
         if surrogate_only {
-            fast_ctx.surrogate_baseline_avg_time_min
+            fast_ctx.surrogate_baseline().avg_travel_time_min
         } else {
-            fast_ctx.baseline_avg_time_min
+            fast_ctx.baseline().avg_travel_time_min
         },
     ) - overlap_penalty
         - ghost_pen;
@@ -747,7 +747,7 @@ pub fn optimize_transit_network_with_policy(
     );
 
     // Project baseline OD demand onto urban arterial edges (< 2ms!) to discover real polycentric hubs & spines!
-    let edge_flows = fast_ctx.baseline_car_edge_flows(world.graph.num_edges());
+    let edge_flows = fast_ctx.car_desire_flows();
     let max_new = config.max_new_lines.min(60);
     let num_corridors = (max_new * 3).clamp(64, 128);
     let (mut corridors, hubs) =
@@ -1246,7 +1246,7 @@ pub fn optimize_transit_network_with_policy(
                        ev: &EvaluatedCandidate,
                        rc: &CorridorRouteCache|
      -> f64 {
-        let base = fast_ctx.surrogate_baseline_avg_time_min.max(5.0) as f64;
+        let base = fast_ctx.surrogate_baseline().avg_travel_time_min.max(5.0) as f64;
         let feas_pen = if ev.validation.error_count > 0 {
             500.0 + (ev.validation.error_count as f64) * 150.0
         } else {
@@ -2446,8 +2446,8 @@ pub fn optimize_transit_network_with_policy(
         evaluated_candidates: evaluated_count,
         feasible_candidates,
         duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        baseline_avg_time_min: fast_ctx.baseline_avg_time_min,
-        baseline_car_vkt_km: fast_ctx.baseline_car_vkt_km,
+        baseline_avg_time_min: fast_ctx.baseline().avg_travel_time_min,
+        baseline_car_vkt_km: fast_ctx.baseline().car_vkt_km,
         alternatives,
     })
 }

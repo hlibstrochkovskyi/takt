@@ -464,7 +464,7 @@ impl<'a> TransitDesignEnv<'a> {
     /// Encodes the stationary normalized 48-dim observation vector for neural policies.
     pub fn encode_observation(&self) -> Vec<f32> {
         let mut obs = vec![0.0f32; RL_OBS_DIM];
-        let base_t = self.fast_ctx.baseline_avg_time_min.max(5.0);
+        let base_t = self.fast_ctx.baseline().avg_travel_time_min.max(5.0);
         let m = &self.cur_eval.fast_metrics;
         let e = &self.cur_eval.economics;
 
