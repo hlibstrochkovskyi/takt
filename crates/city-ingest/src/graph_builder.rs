@@ -1,11 +1,68 @@
+//! Turns OSM ways into the road graph.
+
 use crate::error::IngestError;
 use crate::osm_raw::{split_contiguous_runs, OsmRawData, OsmRoadWay};
 use core_types::connectivity::compute_car_sccs;
 use core_types::{
-    build_csr_graph, AccessMask, BBox, DemGrid, EdgeFlags, EdgeGeometry, GatewayId, GatewayPortal,
-    LocalProj, MetersXY, NodeFlags, NodeId, RawDirectedEdge, RoadClass, RoadGraph,
+    build_csr_graph, AccessMask, BBox, DemGrid, EdgeFlags, EdgeGeometry, EdgeId, GatewayId,
+    GatewayPortal, LocalProj, MetersXY, NodeFlags, NodeId, RawDirectedEdge, RoadClass, RoadGraph,
+    TurnRestriction,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+/// Contiguous part of a way inside the area.
+struct Street<'a> {
+    way: &'a OsmRoadWay,
+    run: u32,
+    nodes: Vec<i64>,
+    class: RoadClass,
+    access: AccessMask,
+    oneway: OnewayDir,
+}
+
+/// Directed edge between two OSM nodes. `edge` gets its graph nodes at the end.
+struct Link {
+    from: i64,
+    to: i64,
+    edge: RawDirectedEdge,
+}
+
+struct Builder<'a> {
+    raw: &'a OsmRawData,
+    proj: &'a LocalProj,
+    dem: &'a DemGrid,
+    user_bbox: &'a BBox,
+}
+
+/// Builds the graph and the gateways where major roads cross `user_bbox`.
+pub fn build_road_graph(
+    raw: &OsmRawData,
+    proj: &LocalProj,
+    dem: &DemGrid,
+    user_bbox: &BBox,
+    buffered_bbox: &BBox,
+) -> Result<(RoadGraph, EdgeGeometry, Vec<GatewayPortal>), IngestError> {
+    let builder = Builder {
+        raw,
+        proj,
+        dem,
+        user_bbox,
+    };
+    let streets = streets(raw, buffered_bbox);
+    if streets.is_empty() {
+        return Err(IngestError::Empty(
+            "no valid road or walkway ways found inside selected bounding box".into(),
+        ));
+    }
+    let junctions = builder.junctions(&streets);
+    let links = builder.links(&streets, &junctions);
+    if links.is_empty() {
+        return Err(IngestError::Empty(
+            "no directed road edges constructed".into(),
+        ));
+    }
+    builder.assemble(links)
+}
 
 fn classify_highway(hw: &str) -> Option<(RoadClass, AccessMask, bool)> {
     // Returns (RoadClass, AccessMask, default_oneway)
@@ -84,6 +141,443 @@ fn parse_oneway(way: &OsmRoadWay, default_oneway: bool) -> OnewayDir {
     }
 }
 
+/// Lanes along and against the direction of the way.
+fn lanes(way: &OsmRoadWay, class: RoadClass, access: AccessMask, oneway: OnewayDir) -> (u8, u8) {
+    let minimum = u8::from(access.contains(AccessMask::CAR));
+    let default = class.default_lanes_per_dir();
+    let single = |tagged: Option<u8>| tagged.or(way.lanes).unwrap_or(default).max(minimum);
+    match oneway {
+        OnewayDir::Forward => (single(way.lanes_forward), 0),
+        OnewayDir::Reverse => (0, single(way.lanes_backward)),
+        OnewayDir::Both => {
+            // Two-way streets without a tag have one lane per direction.
+            let total = way.lanes.unwrap_or(2 * default.min(1));
+            let total = total.saturating_sub(way.lanes_both_ways.unwrap_or(0));
+            let forward = match (way.lanes_forward, way.lanes_backward) {
+                (Some(forward), _) => forward,
+                (None, Some(backward)) => total.saturating_sub(backward),
+                (None, None) => total / 2,
+            };
+            let backward = way.lanes_backward.unwrap_or(total.saturating_sub(forward));
+            (forward.max(minimum), backward.max(minimum))
+        }
+    }
+}
+
+fn way_flags(way: &OsmRoadWay, oneway: OnewayDir) -> EdgeFlags {
+    let mut flags = EdgeFlags::empty();
+    flags.set(EdgeFlags::BRIDGE, way.is_bridge);
+    flags.set(EdgeFlags::TUNNEL, way.is_tunnel);
+    flags.set(EdgeFlags::ONEWAY, oneway != OnewayDir::Both);
+    flags.set(
+        EdgeFlags::ROUNDABOUT,
+        way.junction.as_deref() == Some("roundabout"),
+    );
+    flags.set(EdgeFlags::BUS_LANE, way.has_bus_lane);
+    flags.set(EdgeFlags::TRAM_TRACK, way.has_tram_track);
+    flags
+}
+
+/// Usable parts of all ways, clipped to the area, in the order of their OSM ids.
+fn streets<'a>(raw: &'a OsmRawData, buffered_bbox: &BBox) -> Vec<Street<'a>> {
+    let inside = |id: i64| {
+        raw.nodes
+            .get(&id)
+            .is_some_and(|&ll| buffered_bbox.contains(ll))
+    };
+    let mut streets = Vec::with_capacity(raw.road_ways.len());
+    for way in &raw.road_ways {
+        if way.area_yes || way.is_private {
+            continue;
+        }
+        let Some((class, mut access, default_oneway)) = classify_highway(&way.highway) else {
+            continue;
+        };
+        if way.no_cars {
+            access.remove(AccessMask::CAR);
+            if !way.bus_allowed {
+                access.remove(AccessMask::BUS);
+            }
+        }
+        if way.has_tram_track {
+            access.insert(AccessMask::TRAM);
+        }
+        if access.is_empty() {
+            continue;
+        }
+        let oneway = if access == AccessMask::WALK {
+            OnewayDir::Both
+        } else {
+            parse_oneway(way, default_oneway)
+        };
+        let runs = split_contiguous_runs(&way.node_ids, inside);
+        streets.extend(runs.into_iter().zip(0..).map(|(nodes, run)| Street {
+            way,
+            run,
+            nodes,
+            class,
+            access,
+            oneway,
+        }));
+    }
+    streets.sort_by_key(|s| (s.way.osm_id, s.run));
+    streets
+}
+
+/// Ranges of a street between junctions. Loops are cut in half, as an edge cannot start and end
+/// at the same node.
+fn segments(nodes: &[i64], junctions: &BTreeSet<i64>) -> Vec<(usize, usize)> {
+    let last = nodes.len() - 1;
+    let mut cuts = vec![0];
+    cuts.extend((1..last).filter(|&i| junctions.contains(&nodes[i])));
+    cuts.push(last);
+    let mut segments = Vec::with_capacity(cuts.len());
+    for cut in cuts.windows(2) {
+        let (a, b) = (cut[0], cut[1]);
+        if nodes[a] != nodes[b] {
+            segments.push((a, b));
+        } else if b >= a + 2 {
+            let middle = a + (b - a) / 2;
+            segments.extend([(a, middle), (middle, b)]);
+        }
+    }
+    segments.retain(|&(a, b)| nodes[a] != nodes[b]);
+    segments
+}
+
+impl Builder<'_> {
+    fn in_city(&self, node: i64) -> bool {
+        self.user_bbox.contains(self.raw.nodes[&node])
+    }
+
+    /// Nodes at which streets are split into edges: shared nodes, ends, signals, the middle of
+    /// loops and the crossing points of major roads with the city border.
+    fn junctions(&self, streets: &[Street]) -> BTreeSet<i64> {
+        let mut junctions = self.raw.signal_nodes.clone();
+        let mut seen = BTreeSet::new();
+        for street in streets {
+            let nodes = &street.nodes;
+            junctions.extend(nodes.first());
+            junctions.extend(nodes.last());
+            junctions.extend(nodes.iter().filter(|&&node| !seen.insert(node)));
+            if street.class.is_major() {
+                for pair in nodes.windows(2) {
+                    let (a, b) = (self.in_city(pair[0]), self.in_city(pair[1]));
+                    if a != b {
+                        junctions.insert(if a { pair[0] } else { pair[1] });
+                    }
+                }
+            }
+            if nodes.len() >= 4 && nodes.first() == nodes.last() {
+                junctions.insert(nodes[nodes.len() / 2]);
+            }
+        }
+        junctions
+    }
+
+    fn links(&self, streets: &[Street], junctions: &BTreeSet<i64>) -> Vec<Link> {
+        let mut links = Vec::with_capacity(streets.len() * 2);
+        for street in streets {
+            for (range, segment) in segments(&street.nodes, junctions).into_iter().zip(0..) {
+                self.push_links(&mut links, street, range, segment);
+            }
+        }
+        links
+    }
+
+    /// Adds both directions of one segment. Pedestrians, and buses where tagged, may go against
+    /// a one-way street.
+    fn push_links(
+        &self,
+        links: &mut Vec<Link>,
+        street: &Street,
+        range: (usize, usize),
+        segment: u32,
+    ) {
+        let way = street.way;
+        let nodes = &street.nodes[range.0..=range.1];
+        let xy: Vec<MetersXY> = nodes
+            .iter()
+            .map(|node| self.proj.to_local(self.raw.nodes[node]))
+            .collect();
+        let mut elevation: Vec<f32> = xy.iter().map(|&p| self.dem.sample(p)).collect();
+        if way.is_bridge || way.is_tunnel {
+            interpolate_bridge_or_tunnel_elevs(&xy, &mut elevation);
+        }
+
+        let (forward, backward) = lanes(way, street.class, street.access, street.oneway);
+        let both = street.oneway == OnewayDir::Both;
+        let speed_kmh = way
+            .maxspeed_kmh
+            .unwrap_or_else(|| street.class.default_speed_kmh());
+        let pair_id = both.then_some(links.len() as u64 + 1);
+        let mut push = |reversed: bool, lanes: u8, contraflow: Option<AccessMask>| {
+            let (mut points_xy, mut points_elev_m) = (xy.clone(), elevation.clone());
+            let mut ends = (nodes[0], nodes[nodes.len() - 1]);
+            if reversed {
+                points_xy.reverse();
+                points_elev_m.reverse();
+                ends = (ends.1, ends.0);
+            }
+            let tagged_width = way.width_m.map(|w| if both { 0.5 * w } else { w }.max(1.5));
+            let mut edge = RawDirectedEdge {
+                source: NodeId::new(0),
+                target: NodeId::new(0),
+                points_xy,
+                points_elev_m,
+                lanes,
+                max_speed_mps: speed_kmh / 3.6,
+                road_class: street.class,
+                access: street.access,
+                osm_layer: way.layer,
+                flags: way_flags(way, street.oneway),
+                width_m: tagged_width.unwrap_or_else(|| street.class.default_width_m(lanes)),
+                name: way.name.clone(),
+                pair_id,
+                sort_key: (
+                    way.osm_id,
+                    (street.run << 12) | (segment & 0x0FFF),
+                    u8::from(reversed) + 2 * u8::from(contraflow.is_some()),
+                ),
+            };
+            if let Some(access) = contraflow {
+                edge.access = access;
+                edge.width_m = 2.0;
+                if !access.contains(AccessMask::BUS) {
+                    edge.road_class = RoadClass::Footway;
+                    edge.max_speed_mps = 5.0 / 3.6;
+                }
+            }
+            links.push(Link {
+                from: ends.0,
+                to: ends.1,
+                edge,
+            });
+        };
+        if both {
+            push(false, forward, None);
+            push(true, backward, None);
+            return;
+        }
+        let reversed = street.oneway == OnewayDir::Reverse;
+        push(reversed, forward.max(backward), None);
+        let mut against = street.access & AccessMask::WALK;
+        against.set(AccessMask::BUS, way.oneway_bus_no);
+        if !against.is_empty() {
+            push(!reversed, u8::from(way.oneway_bus_no), Some(against));
+        }
+    }
+
+    /// Numbers the nodes in the order of their OSM ids and drops what is cut off.
+    fn assemble(
+        &self,
+        mut links: Vec<Link>,
+    ) -> Result<(RoadGraph, EdgeGeometry, Vec<GatewayPortal>), IngestError> {
+        self.close_car_traps(&mut links);
+        let kept = connected_nodes(&links);
+        links.retain(|l| kept.contains(&l.from));
+
+        let ids: BTreeMap<i64, NodeId> = kept
+            .iter()
+            .zip(0..)
+            .map(|(&osm, i)| (osm, NodeId::new(i)))
+            .collect();
+        let node_xy: Vec<MetersXY> = kept
+            .iter()
+            .map(|node| self.proj.to_local(self.raw.nodes[node]))
+            .collect();
+        let elevation = node_xy.iter().map(|&p| self.dem.sample(p)).collect();
+        let mut flags: Vec<NodeFlags> = kept
+            .iter()
+            .map(|node| {
+                let mut flags = NodeFlags::empty();
+                flags.set(NodeFlags::SIGNALIZED, self.raw.signal_nodes.contains(node));
+                flags
+            })
+            .collect();
+        let gateways = self.gateways(&links, &ids, &node_xy);
+        for gateway in &gateways {
+            flags[gateway.node.as_usize()].insert(NodeFlags::GATEWAY);
+        }
+
+        let mut edges: Vec<RawDirectedEdge> = links
+            .into_iter()
+            .map(|link| RawDirectedEdge {
+                source: ids[&link.from],
+                target: ids[&link.to],
+                ..link.edge
+            })
+            .collect();
+        // The order of the finished graph, so that the index is the edge id.
+        edges.sort_by(RawDirectedEdge::graph_order);
+        let way_of_edge: Vec<i64> = edges.iter().map(|e| e.sort_key.0).collect();
+        let (mut graph, geometry) = build_csr_graph(node_xy, elevation, flags, edges)?;
+        graph.turn_restrictions = self.turn_restrictions(&graph, &way_of_edge, &ids);
+        graph.validate_invariants(&geometry)?;
+        Ok((graph, geometry, gateways))
+    }
+
+    /// Closes streets to cars that cannot be left or reached again. Roads that leave the city are
+    /// exempt, as they continue outside.
+    fn close_car_traps(&self, links: &mut Vec<Link>) {
+        let nodes: BTreeSet<i64> = links.iter().flat_map(|l| [l.from, l.to]).collect();
+        let index: HashMap<i64, usize> = nodes.iter().zip(0..).map(|(&n, i)| (n, i)).collect();
+        let mut next = vec![Vec::new(); nodes.len()];
+        for link in links
+            .iter()
+            .filter(|l| l.edge.access.contains(AccessMask::CAR))
+        {
+            next[index[&link.from]].push(index[&link.to]);
+        }
+        let (component, sizes) = compute_car_sccs(nodes.len(), &next);
+        let largest = sizes.iter().copied().max().unwrap_or(0);
+        if largest < 20 {
+            return;
+        }
+        let minimum = (largest / 20).clamp(10, 40);
+        let trapped =
+            |node: i64| self.in_city(node) && sizes[component[index[&node]] as usize] < minimum;
+        for link in links.iter_mut() {
+            let city_street = self.in_city(link.from) && self.in_city(link.to);
+            if city_street && (trapped(link.from) || trapped(link.to)) {
+                link.edge.access.remove(AccessMask::CAR);
+            }
+        }
+        links.retain(|l| !l.edge.access.is_empty());
+    }
+
+    /// Where major roads cross the border of the city, with the directions they allow.
+    fn gateways(
+        &self,
+        links: &[Link],
+        ids: &BTreeMap<i64, NodeId>,
+        node_xy: &[MetersXY],
+    ) -> Vec<GatewayPortal> {
+        let mut found: BTreeMap<NodeId, (RoadClass, bool, bool)> = BTreeMap::new();
+        for link in links {
+            let class = link.edge.road_class;
+            let (from_in, to_in) = (self.in_city(link.from), self.in_city(link.to));
+            if from_in == to_in || !class.is_major() || !link.edge.access.contains(AccessMask::CAR)
+            {
+                continue;
+            }
+            let node = ids[if from_in { &link.from } else { &link.to }];
+            let gateway = found.entry(node).or_insert((class, false, false));
+            gateway.0 = gateway.0.min(class);
+            gateway.1 |= to_in;
+            gateway.2 |= from_in;
+        }
+        found
+            .into_iter()
+            .zip(0..)
+            .map(|((node, (road_class, is_inbound, is_outbound)), id)| {
+                let weight = match road_class {
+                    RoadClass::Motorway => 4.0,
+                    RoadClass::Trunk => 3.0,
+                    RoadClass::Primary => 2.0,
+                    RoadClass::Secondary => 1.2,
+                    _ => 0.8,
+                };
+                GatewayPortal {
+                    id: GatewayId::new(id),
+                    node,
+                    xy: node_xy[node.as_usize()],
+                    road_class,
+                    inflow_weight: if is_inbound { weight } else { 0.0 },
+                    is_inbound,
+                    is_outbound,
+                }
+            })
+            .collect()
+    }
+
+    /// Translates the OSM relations into forbidden pairs of edges.
+    fn turn_restrictions(
+        &self,
+        graph: &RoadGraph,
+        way_of_edge: &[i64],
+        ids: &BTreeMap<i64, NodeId>,
+    ) -> Vec<TurnRestriction> {
+        let is_car = |e: usize| graph.edge_access[e].contains(AccessMask::CAR);
+        let mut arrivals: HashMap<(NodeId, i64), Vec<usize>> = HashMap::new();
+        for e in (0..graph.num_edges()).filter(|&e| is_car(e)) {
+            let key = (graph.edge_targets[e], way_of_edge[e]);
+            arrivals.entry(key).or_default().push(e);
+        }
+        let mut forbidden = BTreeSet::new();
+        for rule in &self.raw.turn_restrictions {
+            let Some(&via) = ids.get(&rule.via_node) else {
+                continue;
+            };
+            let exits: Vec<usize> = graph
+                .outgoing_edge_range(via)
+                .filter(|&e| is_car(e))
+                .collect();
+            let targets: Vec<usize> = exits
+                .iter()
+                .copied()
+                .filter(|&e| way_of_edge[e] == rule.to_way)
+                .collect();
+            for &from in arrivals.get(&(via, rule.from_way)).into_iter().flatten() {
+                let turns_back = |e: usize| graph.edge_targets[e] == graph.edge_sources[from];
+                let banned: Vec<usize> = if rule.only {
+                    let mut banned = exits.clone();
+                    banned.retain(|e| !targets.contains(e));
+                    banned
+                } else if rule.from_way == rule.to_way {
+                    exits.iter().copied().filter(|&e| turns_back(e)).collect()
+                } else if targets.len() == 1 {
+                    targets.clone()
+                } else {
+                    // The way continues on both sides, so the relation does not say which.
+                    continue;
+                };
+                // A contradictory rule must not turn the street into a dead end.
+                let is_banned =
+                    |e: &usize| banned.contains(e) || forbidden.contains(&turn(from, *e));
+                if exits.iter().any(|e| !is_banned(e) && !turns_back(*e)) {
+                    forbidden.extend(banned.iter().map(|&to| turn(from, to)));
+                }
+            }
+        }
+        forbidden.into_iter().collect()
+    }
+}
+
+fn turn(from: usize, to: usize) -> TurnRestriction {
+    TurnRestriction {
+        from_edge: EdgeId::new(from as u32),
+        to_edge: EdgeId::new(to as u32),
+    }
+}
+
+/// Nodes without the islands that are too small to matter, e.g. driveways cut off at the border.
+fn connected_nodes(links: &[Link]) -> BTreeSet<i64> {
+    let mut neighbours: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for link in links {
+        neighbours.entry(link.from).or_default().push(link.to);
+        neighbours.entry(link.to).or_default().push(link.from);
+    }
+    let mut seen = BTreeSet::new();
+    let mut islands: Vec<Vec<i64>> = Vec::new();
+    for &start in neighbours.keys() {
+        if !seen.insert(start) {
+            continue;
+        }
+        let mut island = Vec::new();
+        let mut queue = VecDeque::from([start]);
+        while let Some(node) = queue.pop_front() {
+            island.push(node);
+            queue.extend(neighbours[&node].iter().filter(|&&n| seen.insert(n)));
+        }
+        islands.push(island);
+    }
+    let largest = islands.iter().map(Vec::len).max().unwrap_or(0);
+    let minimum = (largest / 20).clamp(15, 60).min(largest);
+    islands.retain(|island| island.len() >= minimum);
+    islands.into_iter().flatten().collect()
+}
+
 /// Linearly interpolates interior vertex elevations by cumulative arc length between
 /// endpoints so bridges over rivers and tunnels under hills do not inherit terrain dips/peaks.
 fn interpolate_bridge_or_tunnel_elevs(pts: &[MetersXY], elevs: &mut [f32]) {
@@ -111,614 +605,203 @@ fn interpolate_bridge_or_tunnel_elevs(pts: &[MetersXY], elevs: &mut [f32]) {
     }
 }
 
-/// Builds a validated, canonical, deterministic Hot/Cold CSR `RoadGraph`, `EdgeGeometry`,
-/// and directional boundary `GatewayPortal` list from `OsmRawData`.
-pub fn build_road_graph(
-    raw: &OsmRawData,
-    proj: &LocalProj,
-    dem: &DemGrid,
-    user_bbox: &BBox,
-    buffered_bbox: &BBox,
-) -> Result<(RoadGraph, EdgeGeometry, Vec<GatewayPortal>), IngestError> {
-    struct ParsedWay<'a> {
-        way: &'a OsmRoadWay,
-        run_ord: u32,
-        nodes: Vec<i64>,
-        road_class: RoadClass,
-        access: AccessMask,
-        oneway: OnewayDir,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::osm_raw::OsmTurnRestriction;
+
+    /// Streets on a flat or given terrain, with nodes in metres around the city centre.
+    struct Town {
+        raw: OsmRawData,
+        proj: LocalProj,
+        bbox: BBox,
+        dem: DemGrid,
     }
 
-    let mut parsed_ways: Vec<ParsedWay<'_>> = Vec::with_capacity(raw.road_ways.len());
-    for way in &raw.road_ways {
-        if way.area_yes {
-            continue;
-        }
-        if way.is_private {
-            continue;
-        }
-        let Some((road_class, mut access, default_oneway)) = classify_highway(&way.highway) else {
-            continue;
-        };
-        if way.no_cars {
-            access.remove(AccessMask::CAR);
-            if !way.bus_allowed {
-                access.remove(AccessMask::BUS);
+    impl Town {
+        fn new(nodes: &[(i64, f32, f32)]) -> Self {
+            let bbox = BBox::new(14.40, 50.07, 14.42, 50.09).unwrap();
+            let proj = LocalProj::from_origin(bbox.center());
+            let mut raw = OsmRawData::default();
+            for &(id, x, y) in nodes {
+                raw.nodes.insert(id, proj.to_lon_lat(MetersXY::new(x, y)));
+            }
+            Self {
+                raw,
+                proj,
+                bbox,
+                dem: DemGrid::flat(-3000.0, -3000.0, 6000.0, 6000.0, 200.0),
             }
         }
-        if way.has_tram_track {
-            access.insert(AccessMask::TRAM);
-        }
-        if access.is_empty() {
-            continue;
-        }
 
-        // Split way into contiguous runs strictly inside buffered_bbox so Overpass & PBF behave
-        // identically and no missing/out-of-bounds gap ever invents a shortcut edge!
-        let runs = split_contiguous_runs(&way.node_ids, |id| {
-            raw.nodes
-                .get(&id)
-                .map(|&ll| buffered_bbox.contains(ll))
-                .unwrap_or(false)
-        });
-
-        let oneway = if access == AccessMask::WALK {
-            OnewayDir::Both
-        } else {
-            parse_oneway(way, default_oneway)
-        };
-
-        for (sub_idx, run) in runs.into_iter().enumerate() {
-            let run_ord = sub_idx as u32;
-            parsed_ways.push(ParsedWay {
-                way,
-                run_ord,
-                nodes: run,
-                road_class,
-                access,
-                oneway,
+        fn street(&mut self, osm_id: i64, highway: &str, nodes: &[i64]) -> &mut OsmRoadWay {
+            self.raw.road_ways.push(OsmRoadWay {
+                osm_id,
+                node_ids: nodes.to_vec(),
+                highway: highway.into(),
+                name: Some(osm_id.to_string()),
+                ..Default::default()
             });
+            self.raw.road_ways.last_mut().unwrap()
+        }
+
+        fn build(&self) -> (RoadGraph, EdgeGeometry, Vec<GatewayPortal>) {
+            let buffered = self.bbox.expand_meters(600.0);
+            build_road_graph(&self.raw, &self.proj, &self.dem, &self.bbox, &buffered).unwrap()
         }
     }
 
-    if parsed_ways.is_empty() {
-        return Err(IngestError::Empty(
-            "no valid road or walkway ways found inside selected bounding box".into(),
-        ));
+    fn edges_of(graph: &RoadGraph, geometry: &EdgeGeometry, name: &str) -> Vec<usize> {
+        (0..graph.num_edges())
+            .filter(|&e| geometry.edge_name(EdgeId::new(e as u32)) == Some(name))
+            .collect()
     }
 
-    // Canonicalize way order by (osm_id, run_ord) for input-order independence
-    parsed_ways.sort_by(|a, b| {
-        a.way
-            .osm_id
-            .cmp(&b.way.osm_id)
-            .then_with(|| a.run_ord.cmp(&b.run_ord))
-    });
+    /// Way 1 runs from west to east through node 2, way 2 leads north from there.
+    fn crossing() -> Town {
+        let mut town = Town::new(&[
+            (1, -200.0, 0.0),
+            (2, 0.0, 0.0),
+            (3, 200.0, 0.0),
+            (4, 0.0, 200.0),
+        ]);
+        town.street(1, "secondary", &[1, 2]);
+        town.street(2, "secondary", &[2, 4]);
+        town.street(3, "secondary", &[2, 3]);
+        town
+    }
 
-    // Step 1: Identify true intersection / split nodes
-    let mut node_ref_count: BTreeMap<i64, u32> = BTreeMap::new();
-    let mut split_nodes: BTreeSet<i64> = BTreeSet::new();
-    for pw in &parsed_ways {
-        if let Some(&first) = pw.nodes.first() {
-            split_nodes.insert(first);
-        }
-        if let Some(&last) = pw.nodes.last() {
-            split_nodes.insert(last);
-        }
-        for &nid in &pw.nodes {
-            *node_ref_count.entry(nid).or_insert(0) += 1;
-        }
-        // Preserve boundary-crossing nodes on major roads so GatewayPortals sit near user_bbox edge
-        if pw.road_class.is_major() {
-            for w in pw.nodes.windows(2) {
-                let a_in = user_bbox.contains(raw.nodes[&w[0]]);
-                let b_in = user_bbox.contains(raw.nodes[&w[1]]);
-                if a_in != b_in {
-                    split_nodes.insert(if a_in { w[0] } else { w[1] });
-                }
-            }
-        }
-        // Preserve closed loops (A -> B -> C -> A) by splitting deterministically at their midpoint
-        if pw.nodes.len() >= 4 && pw.nodes.first() == pw.nodes.last() {
-            split_nodes.insert(pw.nodes[pw.nodes.len() / 2]);
+    fn turns(town: &Town) -> Vec<(String, String)> {
+        let (graph, geometry, _) = town.build();
+        let name = |e: EdgeId| geometry.edge_name(e).unwrap().to_string();
+        graph
+            .turn_restrictions
+            .iter()
+            .map(|t| (name(t.from_edge), name(t.to_edge)))
+            .collect()
+    }
+
+    fn rule(from_way: i64, to_way: i64, only: bool) -> OsmTurnRestriction {
+        OsmTurnRestriction {
+            from_way,
+            via_node: 2,
+            to_way,
+            only,
         }
     }
 
-    let is_split_node = |nid: i64| -> bool {
-        split_nodes.contains(&nid)
-            || raw.signal_nodes.contains(&nid)
-            || node_ref_count.get(&nid).copied().unwrap_or(0) >= 2
-    };
-
-    // Step 2: Split ways at split nodes (contracting interior degree-2 shape points)
-    struct ProtoEdge {
-        src_osm: i64,
-        dst_osm: i64,
-        pts_xy: Vec<MetersXY>,
-        pts_elev: Vec<f32>,
-        lanes: u8,
-        speed_mps: f32,
-        road_class: RoadClass,
-        access: AccessMask,
-        osm_layer: i8,
-        flags: EdgeFlags,
-        width_m: f32,
-        name: Option<String>,
-        pair_id: Option<u64>,
-        sort_key: (i64, u32, u8),
+    #[test]
+    fn bends_are_merged_and_major_roads_get_gateways() {
+        let mut town = Town::new(&[
+            (1, -1050.0, 0.0), // outside the city, inside the buffer
+            (2, -350.0, 0.0),
+            (3, 0.0, 100.0),
+            (4, 350.0, 0.0),
+            (5, 350.0, 500.0),
+        ]);
+        town.street(100, "primary", &[1, 2, 3, 4]).lanes = Some(4);
+        town.street(101, "secondary", &[4, 5]).lanes = Some(2);
+        let (graph, _, gateways) = town.build();
+        assert_eq!((graph.num_nodes(), graph.num_edges()), (4, 6));
+        assert_eq!(gateways.len(), 1);
+        assert!(gateways[0].is_inbound && gateways[0].is_outbound);
     }
 
-    let mut proto_edges: Vec<ProtoEdge> = Vec::with_capacity(parsed_ways.len() * 2);
-    let mut next_pair_id = 1u64;
-
-    for pw in &parsed_ways {
-        let default_per_dir = pw.road_class.default_lanes_per_dir();
-        let (fwd_lanes, bwd_lanes) = match pw.oneway {
-            OnewayDir::Both => {
-                let total = pw.way.lanes.unwrap_or(default_per_dir.saturating_mul(2));
-                let fl = pw.way.lanes_forward.unwrap_or_else(|| {
-                    (total / 2).max(if pw.access.contains(AccessMask::CAR) {
-                        1
-                    } else {
-                        0
-                    })
-                });
-                let bl = pw.way.lanes_backward.unwrap_or_else(|| {
-                    (total.saturating_sub(fl)).max(if pw.access.contains(AccessMask::CAR) {
-                        1
-                    } else {
-                        0
-                    })
-                });
-                (fl, bl)
-            }
-            OnewayDir::Forward => {
-                let fl = pw
-                    .way
-                    .lanes_forward
-                    .or(pw.way.lanes)
-                    .unwrap_or(default_per_dir)
-                    .max(if pw.access.contains(AccessMask::CAR) {
-                        1
-                    } else {
-                        0
-                    });
-                (fl, 0)
-            }
-            OnewayDir::Reverse => {
-                let bl = pw
-                    .way
-                    .lanes_backward
-                    .or(pw.way.lanes)
-                    .unwrap_or(default_per_dir)
-                    .max(if pw.access.contains(AccessMask::CAR) {
-                        1
-                    } else {
-                        0
-                    });
-                (0, bl)
+    #[test]
+    fn bridges_are_level_between_their_ends() {
+        let mut town = Town::new(&[(1, -200.0, 0.0), (2, 0.0, 0.0), (3, 200.0, 0.0)]);
+        let column = |c: u32| {
+            if (c as f32 * 25.0 - 250.0).abs() < 120.0 {
+                160.0
+            } else {
+                200.0
             }
         };
-
-        let speed_mps = pw
-            .way
-            .maxspeed_kmh
-            .unwrap_or_else(|| pw.road_class.default_speed_kmh())
-            / 3.6;
-
-        let mut base_flags = EdgeFlags::empty();
-        if pw.way.is_bridge {
-            base_flags.insert(EdgeFlags::BRIDGE);
-        }
-        if pw.way.is_tunnel {
-            base_flags.insert(EdgeFlags::TUNNEL);
-        }
-        if pw.oneway != OnewayDir::Both {
-            base_flags.insert(EdgeFlags::ONEWAY);
-        }
-        if pw.way.junction.as_deref() == Some("roundabout") {
-            base_flags.insert(EdgeFlags::ROUNDABOUT);
-        }
-        if pw.way.has_bus_lane {
-            base_flags.insert(EdgeFlags::BUS_LANE);
-        }
-        if pw.way.has_tram_track {
-            base_flags.insert(EdgeFlags::TRAM_TRACK);
-        }
-
-        // Collect split indices along this run (splitting any closed sub-loop deterministically)
-        let mut split_indices = vec![0usize];
-        for i in 1..(pw.nodes.len() - 1) {
-            if is_split_node(pw.nodes[i]) {
-                split_indices.push(i);
-            }
-        }
-        split_indices.push(pw.nodes.len() - 1);
-
-        let mut expanded_segments: Vec<(usize, usize)> = Vec::new();
-        for w in split_indices.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            if pw.nodes[a] == pw.nodes[b] && b >= a + 2 {
-                let mid = a + (b - a) / 2;
-                expanded_segments.push((a, mid));
-                expanded_segments.push((mid, b));
-            } else if pw.nodes[a] != pw.nodes[b] {
-                expanded_segments.push((a, b));
-            }
-        }
-
-        for (seg_idx, (seg_start, seg_end)) in expanded_segments.into_iter().enumerate() {
-            let src_osm = pw.nodes[seg_start];
-            let dst_osm = pw.nodes[seg_end];
-            if src_osm == dst_osm {
-                continue;
-            }
-            let mut pts_xy = Vec::with_capacity(seg_end - seg_start + 1);
-            let mut pts_elev = Vec::with_capacity(seg_end - seg_start + 1);
-            for &nid in &pw.nodes[seg_start..=seg_end] {
-                let xy = proj.to_local(raw.nodes[&nid]);
-                let z = dem.sample(xy);
-                pts_xy.push(xy);
-                pts_elev.push(z);
-            }
-            // Fix H1: Linearly interpolate elevations on bridges/tunnels between abutments
-            if pw.way.is_bridge || pw.way.is_tunnel {
-                interpolate_bridge_or_tunnel_elevs(&pts_xy, &mut pts_elev);
-            }
-
-            let seg_ord = (pw.run_ord << 12) | (seg_idx as u32 & 0x0FFF);
-            let width_fwd = match pw.way.width_m {
-                Some(w) if pw.oneway == OnewayDir::Both => (w * 0.5).max(1.5),
-                Some(w) => w.max(1.5),
-                None => pw.road_class.default_width_m(fwd_lanes),
-            };
-            let width_bwd = match pw.way.width_m {
-                Some(w) if pw.oneway == OnewayDir::Both => (w * 0.5).max(1.5),
-                Some(w) => w.max(1.5),
-                None => pw.road_class.default_width_m(bwd_lanes),
-            };
-
-            let mut rev_xy = pts_xy.clone();
-            rev_xy.reverse();
-            let mut rev_elev = pts_elev.clone();
-            rev_elev.reverse();
-
-            match pw.oneway {
-                OnewayDir::Both => {
-                    let pid = next_pair_id;
-                    next_pair_id += 1;
-                    proto_edges.push(ProtoEdge {
-                        src_osm,
-                        dst_osm,
-                        pts_xy,
-                        pts_elev,
-                        lanes: fwd_lanes,
-                        speed_mps,
-                        road_class: pw.road_class,
-                        access: pw.access,
-                        osm_layer: pw.way.layer,
-                        flags: base_flags,
-                        width_m: width_fwd,
-                        name: pw.way.name.clone(),
-                        pair_id: Some(pid),
-                        sort_key: (pw.way.osm_id, seg_ord, 0),
-                    });
-                    proto_edges.push(ProtoEdge {
-                        src_osm: dst_osm,
-                        dst_osm: src_osm,
-                        pts_xy: rev_xy,
-                        pts_elev: rev_elev,
-                        lanes: bwd_lanes,
-                        speed_mps,
-                        road_class: pw.road_class,
-                        access: pw.access,
-                        osm_layer: pw.way.layer,
-                        flags: base_flags,
-                        width_m: width_bwd,
-                        name: pw.way.name.clone(),
-                        pair_id: Some(pid),
-                        sort_key: (pw.way.osm_id, seg_ord, 1),
-                    });
-                }
-                OnewayDir::Forward => {
-                    proto_edges.push(ProtoEdge {
-                        src_osm,
-                        dst_osm,
-                        pts_xy,
-                        pts_elev,
-                        lanes: fwd_lanes,
-                        speed_mps,
-                        road_class: pw.road_class,
-                        access: pw.access,
-                        osm_layer: pw.way.layer,
-                        flags: base_flags,
-                        width_m: width_fwd,
-                        name: pw.way.name.clone(),
-                        pair_id: None,
-                        sort_key: (pw.way.osm_id, seg_ord, 0),
-                    });
-                    // Fix H2: Preserve reverse pedestrian walk (and contraflow bus if tagged)
-                    let mut rev_access = AccessMask::empty();
-                    if pw.access.contains(AccessMask::WALK) {
-                        rev_access.insert(AccessMask::WALK);
-                    }
-                    if pw.way.oneway_bus_no {
-                        rev_access.insert(AccessMask::BUS);
-                    }
-                    if !rev_access.is_empty() {
-                        proto_edges.push(ProtoEdge {
-                            src_osm: dst_osm,
-                            dst_osm: src_osm,
-                            pts_xy: rev_xy,
-                            pts_elev: rev_elev,
-                            lanes: if pw.way.oneway_bus_no { 1 } else { 0 },
-                            speed_mps: if pw.way.oneway_bus_no {
-                                speed_mps
-                            } else {
-                                5.0 / 3.6
-                            },
-                            road_class: if pw.way.oneway_bus_no {
-                                pw.road_class
-                            } else {
-                                RoadClass::Footway
-                            },
-                            access: rev_access,
-                            osm_layer: pw.way.layer,
-                            flags: base_flags,
-                            width_m: 2.0,
-                            name: pw.way.name.clone(),
-                            pair_id: None,
-                            sort_key: (pw.way.osm_id, seg_ord, 2),
-                        });
-                    }
-                }
-                OnewayDir::Reverse => {
-                    proto_edges.push(ProtoEdge {
-                        src_osm: dst_osm,
-                        dst_osm: src_osm,
-                        pts_xy: rev_xy,
-                        pts_elev: rev_elev,
-                        lanes: bwd_lanes,
-                        speed_mps,
-                        road_class: pw.road_class,
-                        access: pw.access,
-                        osm_layer: pw.way.layer,
-                        flags: base_flags,
-                        width_m: width_bwd,
-                        name: pw.way.name.clone(),
-                        pair_id: None,
-                        sort_key: (pw.way.osm_id, seg_ord, 1),
-                    });
-                    let mut fwd_access = AccessMask::empty();
-                    if pw.access.contains(AccessMask::WALK) {
-                        fwd_access.insert(AccessMask::WALK);
-                    }
-                    if pw.way.oneway_bus_no {
-                        fwd_access.insert(AccessMask::BUS);
-                    }
-                    if !fwd_access.is_empty() {
-                        proto_edges.push(ProtoEdge {
-                            src_osm,
-                            dst_osm,
-                            pts_xy,
-                            pts_elev,
-                            lanes: if pw.way.oneway_bus_no { 1 } else { 0 },
-                            speed_mps: if pw.way.oneway_bus_no {
-                                speed_mps
-                            } else {
-                                5.0 / 3.6
-                            },
-                            road_class: if pw.way.oneway_bus_no {
-                                pw.road_class
-                            } else {
-                                RoadClass::Footway
-                            },
-                            access: fwd_access,
-                            osm_layer: pw.way.layer,
-                            flags: base_flags,
-                            width_m: 2.0,
-                            name: pw.way.name.clone(),
-                            pair_id: None,
-                            sort_key: (pw.way.osm_id, seg_ord, 3),
-                        });
-                    }
-                }
-            }
-        }
+        let valley = (0..5).flat_map(|_| (0..21).map(column)).collect();
+        town.dem = DemGrid::new(-250.0, -50.0, 25.0, 21, 5, valley).unwrap();
+        town.street(10, "primary", &[1, 2, 3]).is_bridge = true;
+        let (graph, _, _) = town.build();
+        assert_eq!(graph.num_edges(), 2);
+        assert!(graph.edge_max_grade_pct.iter().all(|&grade| grade < 0.5));
     }
 
-    if proto_edges.is_empty() {
-        return Err(IngestError::Empty(
-            "no directed road edges constructed".into(),
-        ));
-    }
-
-    // Step 3: Canonical node ordering by OSM node ID
-    let mut used_osm_nodes: BTreeSet<i64> = BTreeSet::new();
-    for pe in &proto_edges {
-        used_osm_nodes.insert(pe.src_osm);
-        used_osm_nodes.insert(pe.dst_osm);
-    }
-    let tmp_to_osm: Vec<i64> = used_osm_nodes.into_iter().collect();
-    let mut osm_to_tmp: BTreeMap<i64, usize> = BTreeMap::new();
-    for (idx, &osm_id) in tmp_to_osm.iter().enumerate() {
-        osm_to_tmp.insert(osm_id, idx);
-    }
-    let tmp_n = tmp_to_osm.len();
-
-    // Undirected connectivity pruning (removes isolated driveway islands while keeping major peninsulas)
-    let mut undir_adj: Vec<Vec<usize>> = vec![Vec::new(); tmp_n];
-    let mut car_dir_adj: Vec<Vec<usize>> = vec![Vec::new(); tmp_n];
-    for pe in &proto_edges {
-        let u = osm_to_tmp[&pe.src_osm];
-        let v = osm_to_tmp[&pe.dst_osm];
-        undir_adj[u].push(v);
-        undir_adj[v].push(u);
-        if pe.access.contains(AccessMask::CAR) {
-            car_dir_adj[u].push(v);
-        }
-    }
-
-    let mut comp_id = vec![u32::MAX; tmp_n];
-    let mut comp_sizes: Vec<usize> = Vec::new();
-    let mut queue = VecDeque::new();
-    for start in 0..tmp_n {
-        if comp_id[start] != u32::MAX {
-            continue;
-        }
-        let cid = comp_sizes.len() as u32;
-        comp_id[start] = cid;
-        queue.push_back(start);
-        let mut size = 0usize;
-        while let Some(u) = queue.pop_front() {
-            size += 1;
-            for &v in &undir_adj[u] {
-                if comp_id[v] == u32::MAX {
-                    comp_id[v] = cid;
-                    queue.push_back(v);
-                }
-            }
-        }
-        comp_sizes.push(size);
-    }
-
-    let max_comp = comp_sizes.iter().copied().max().unwrap_or(0);
-    let min_keep_size = (max_comp / 20).clamp(15, 60).min(max_comp);
-    let keep_node: Vec<bool> = (0..tmp_n)
-        .map(|i| comp_sizes[comp_id[i] as usize] >= min_keep_size)
-        .collect();
-
-    // Car Strongly Connected Component check (prevents one-way traps from stranding cars)
-    let (car_scc_id, car_scc_sizes) = compute_car_sccs(tmp_n, &car_dir_adj);
-    let max_car_scc = car_scc_sizes.iter().copied().max().unwrap_or(0);
-    let min_car_scc_keep = (max_car_scc / 20).clamp(10, 40).min(max_car_scc);
-
-    // Compact surviving nodes in canonical OSM-ID order
-    let mut tmp_to_final: Vec<Option<NodeId>> = vec![None; tmp_n];
-    let mut node_xy: Vec<MetersXY> = Vec::new();
-    let mut node_elev_m: Vec<f32> = Vec::new();
-    let mut node_flags: Vec<NodeFlags> = Vec::new();
-    let mut final_to_osm: Vec<i64> = Vec::new();
-
-    for (tmp_idx, &keep) in keep_node.iter().enumerate() {
-        if !keep {
-            continue;
-        }
-        let osm_id = tmp_to_osm[tmp_idx];
-        let ll = raw.nodes[&osm_id];
-        let xy = proj.to_local(ll);
-        let elev = dem.sample(xy);
-        let mut flags = NodeFlags::empty();
-        if raw.signal_nodes.contains(&osm_id) {
-            flags.insert(NodeFlags::SIGNALIZED);
-        }
-        let final_id = NodeId::new(node_xy.len() as u32);
-        tmp_to_final[tmp_idx] = Some(final_id);
-        node_xy.push(xy);
-        node_elev_m.push(elev);
-        node_flags.push(flags);
-        final_to_osm.push(osm_id);
-    }
-
-    // Step 4: Detect directional boundary GatewayPortals & assemble final RawDirectedEdges
-    struct GwAccum {
-        road_class: RoadClass,
-        is_inbound: bool,
-        is_outbound: bool,
-    }
-    let mut gateway_candidates: BTreeMap<NodeId, GwAccum> = BTreeMap::new();
-    let mut raw_edges: Vec<RawDirectedEdge> = Vec::with_capacity(proto_edges.len());
-
-    for mut pe in proto_edges {
-        let u_tmp = osm_to_tmp[&pe.src_osm];
-        let v_tmp = osm_to_tmp[&pe.dst_osm];
-        let Some(u) = tmp_to_final[u_tmp] else {
-            continue;
+    #[test]
+    fn one_way_loops_are_kept_and_open_to_pedestrians_both_ways() {
+        let mut town = Town::new(&[
+            (1, -200.0, 0.0),
+            (3, 200.0, 0.0),
+            (4, 250.0, 40.0),
+            (5, 250.0, -40.0),
+        ]);
+        town.street(10, "primary", &[1, 3]);
+        town.street(11, "residential", &[3, 4, 5, 3]).oneway = Some("yes".into());
+        let (graph, geometry, _) = town.build();
+        let edges = edges_of(&graph, &geometry, "11");
+        let with = |access: fn(AccessMask) -> bool| {
+            edges
+                .iter()
+                .filter(|&&e| access(graph.edge_access[e]))
+                .count()
         };
-        let Some(v) = tmp_to_final[v_tmp] else {
-            continue;
-        };
-
-        // Strip CAR access on tiny one-way traps outside substantial car SCCs (keep non-border traps clean)
-        if pe.access.contains(AccessMask::CAR) && max_car_scc >= 20 {
-            let u_scc_ok = car_scc_sizes[car_scc_id[u_tmp] as usize] >= min_car_scc_keep;
-            let v_scc_ok = car_scc_sizes[car_scc_id[v_tmp] as usize] >= min_car_scc_keep;
-            let u_in = user_bbox.contains(raw.nodes[&final_to_osm[u.as_usize()]]);
-            let v_in = user_bbox.contains(raw.nodes[&final_to_osm[v.as_usize()]]);
-            // Keep boundary-crossing motorway ramps (gateways) intact; prune interior dead-end traps
-            if u_in && v_in && (!u_scc_ok || !v_scc_ok) {
-                pe.access.remove(AccessMask::CAR);
-                if pe.access.is_empty() {
-                    continue;
-                }
-            }
-        }
-
-        if pe.road_class.is_major() && pe.access.contains(AccessMask::CAR) {
-            let u_in = user_bbox.contains(raw.nodes[&final_to_osm[u.as_usize()]]);
-            let v_in = user_bbox.contains(raw.nodes[&final_to_osm[v.as_usize()]]);
-            if u_in != v_in {
-                // Edge u -> v: if !u_in && v_in it's INBOUND to user_bbox; if u_in && !v_in it's OUTBOUND
-                let gw_node = if u_in { u } else { v };
-                let inbound = !u_in && v_in;
-                let outbound = u_in && !v_in;
-                gateway_candidates
-                    .entry(gw_node)
-                    .and_modify(|acc| {
-                        if pe.road_class < acc.road_class {
-                            acc.road_class = pe.road_class;
-                        }
-                        acc.is_inbound |= inbound;
-                        acc.is_outbound |= outbound;
-                    })
-                    .or_insert(GwAccum {
-                        road_class: pe.road_class,
-                        is_inbound: inbound,
-                        is_outbound: outbound,
-                    });
-            }
-        }
-
-        raw_edges.push(RawDirectedEdge {
-            source: u,
-            target: v,
-            points_xy: pe.pts_xy,
-            points_elev_m: pe.pts_elev,
-            lanes: pe.lanes,
-            max_speed_mps: pe.speed_mps,
-            road_class: pe.road_class,
-            access: pe.access,
-            osm_layer: pe.osm_layer,
-            flags: pe.flags,
-            width_m: pe.width_m,
-            name: pe.name,
-            pair_id: pe.pair_id,
-            sort_key: pe.sort_key,
-        });
+        assert_eq!(with(|a| a.contains(AccessMask::CAR)), 2);
+        assert_eq!(with(|a| a == AccessMask::WALK), 2);
     }
 
-    let mut gateways = Vec::with_capacity(gateway_candidates.len());
-    for (node, acc) in gateway_candidates {
-        node_flags[node.as_usize()].insert(NodeFlags::GATEWAY);
-        let base_weight = match acc.road_class {
-            RoadClass::Motorway => 4.0,
-            RoadClass::Trunk => 3.0,
-            RoadClass::Primary => 2.0,
-            RoadClass::Secondary => 1.2,
-            _ => 0.8,
+    #[test]
+    fn lanes_follow_the_tags_and_default_to_one_per_direction() {
+        let lanes_of = |edit: fn(&mut OsmRoadWay)| {
+            let mut way = OsmRoadWay::default();
+            edit(&mut way);
+            lanes(
+                &way,
+                RoadClass::Primary,
+                AccessMask::CAR,
+                parse_oneway(&way, false),
+            )
         };
-        let inflow_weight = if acc.is_inbound { base_weight } else { 0.0 };
-        gateways.push(GatewayPortal {
-            id: GatewayId::new(gateways.len() as u32),
-            node,
-            xy: node_xy[node.as_usize()],
-            road_class: acc.road_class,
-            inflow_weight,
-            is_inbound: acc.is_inbound,
-            is_outbound: acc.is_outbound,
-        });
+        assert_eq!(lanes_of(|_| ()), (1, 1));
+        assert_eq!(lanes_of(|w| w.lanes = Some(4)), (2, 2));
+        assert_eq!(lanes_of(|w| w.lanes = Some(1)), (1, 1));
+        assert_eq!(
+            lanes_of(|w| (w.lanes, w.lanes_backward) = (Some(3), Some(1))),
+            (2, 1)
+        );
+        assert_eq!(
+            lanes_of(|w| (w.lanes, w.lanes_both_ways) = (Some(3), Some(1))),
+            (1, 1)
+        );
+        assert_eq!(
+            lanes_of(|w| (w.lanes, w.oneway) = (Some(3), Some("yes".into()))),
+            (3, 0)
+        );
     }
 
-    let (graph, geometry) = build_csr_graph(node_xy, node_elev_m, node_flags, raw_edges)?;
-    Ok((graph, geometry, gateways))
+    #[test]
+    fn turn_restrictions_apply_to_the_right_edges() {
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let mut town = crossing();
+        town.raw.turn_restrictions = vec![rule(1, 2, false)];
+        assert_eq!(turns(&town), [pair("1", "2")]);
+
+        town.raw.turn_restrictions = vec![rule(1, 3, true)];
+        let mut only = turns(&town);
+        only.sort();
+        assert_eq!(only, [pair("1", "1"), pair("1", "2")]);
+    }
+
+    #[test]
+    fn contradictory_turn_restrictions_leave_a_way_out() {
+        let mut town = crossing();
+        town.raw.turn_restrictions = vec![rule(1, 2, false), rule(1, 3, false)];
+        assert_eq!(turns(&town).len(), 1);
+    }
+
+    #[test]
+    fn a_street_that_continues_on_both_sides_makes_a_rule_ambiguous() {
+        let mut town = crossing();
+        town.raw.road_ways.retain(|way| way.osm_id != 3);
+        town.raw.road_ways[1].node_ids = vec![3, 2, 4];
+        town.raw.turn_restrictions = vec![rule(1, 2, false)];
+        assert!(turns(&town).is_empty());
+    }
 }

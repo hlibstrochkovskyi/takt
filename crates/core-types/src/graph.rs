@@ -499,6 +499,14 @@ pub struct RawDirectedEdge {
     pub sort_key: (i64, u32, u8),
 }
 
+impl RawDirectedEdge {
+    /// Order of the edges in a finished graph.
+    pub fn graph_order(&self, other: &Self) -> std::cmp::Ordering {
+        let key = |e: &Self| (e.source, e.target, e.road_class, e.sort_key, e.pair_id);
+        key(self).cmp(&key(other))
+    }
+}
+
 /// Direction-independent smoothed maximum absolute segment grade in percent.
 /// Computes the max grade over >=35m chords scanning both forward and backward so
 /// opposite directions of the same physical street always agree and 30m Terrarium DEM
@@ -553,15 +561,7 @@ pub fn build_csr_graph(
         ));
     }
 
-    // Deterministic sort by (source, target, road_class, canonical sort_key, pair_id)
-    raw_edges.sort_by(|a, b| {
-        a.source
-            .cmp(&b.source)
-            .then_with(|| a.target.cmp(&b.target))
-            .then_with(|| a.road_class.cmp(&b.road_class))
-            .then_with(|| a.sort_key.cmp(&b.sort_key))
-            .then_with(|| a.pair_id.cmp(&b.pair_id))
-    });
+    raw_edges.sort_by(RawDirectedEdge::graph_order);
 
     let num_edges = raw_edges.len();
     let mut node_offsets = vec![0u32; num_nodes + 1];
