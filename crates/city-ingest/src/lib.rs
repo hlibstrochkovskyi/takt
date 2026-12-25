@@ -5,11 +5,12 @@ pub mod graph_builder;
 pub mod osm_overpass;
 pub mod osm_pbf;
 pub mod osm_raw;
+pub mod osm_transit;
 pub mod progress;
 pub mod water;
 
 pub use error::IngestError;
-pub use osm_overpass::{fetch_osm_transit_routes, OsmTransitRouteDraft};
+pub use osm_transit::{fetch_osm_transit_routes, OsmTransitRouteDraft};
 pub use progress::{CancelFlag, IngestProgress, IngestStage, ProgressSink};
 
 use crate::buildings::extract_buildings_and_pois;
@@ -374,17 +375,18 @@ mod tests {
 
         raw.road_ways.push(OsmRoadWay {
             osm_id: 100,
-            run_idx: 0,
             node_ids: vec![1, 2, 3, 4],
             highway: "primary".into(),
             oneway: None,
             junction: None,
-            access: None,
-            motor_vehicle: None,
+            is_private: false,
+            no_cars: false,
+            bus_allowed: false,
             area_yes: false,
             lanes: Some(4),
             lanes_forward: None,
             lanes_backward: None,
+            lanes_both_ways: None,
             maxspeed_kmh: Some(50.0),
             width_m: None,
             layer: 0,
@@ -397,17 +399,18 @@ mod tests {
         });
         raw.road_ways.push(OsmRoadWay {
             osm_id: 101,
-            run_idx: 0,
             node_ids: vec![4, 5],
             highway: "secondary".into(),
             oneway: None,
             junction: None,
-            access: None,
-            motor_vehicle: None,
+            is_private: false,
+            no_cars: false,
+            bus_allowed: false,
             area_yes: false,
             lanes: Some(2),
             lanes_forward: None,
             lanes_backward: None,
+            lanes_both_ways: None,
             maxspeed_kmh: Some(40.0),
             width_m: None,
             layer: 0,
@@ -428,10 +431,12 @@ mod tests {
             node_ids: vec![10, 11, 12, 13],
             precomputed_footprint: None,
             building: "yes".into(),
+            has_address: false,
             amenity: None,
             office: None,
             shop: None,
             name: None,
+            poi: None,
             levels: None,
             height_m: None,
         });
@@ -485,17 +490,18 @@ mod tests {
 
         raw.road_ways.push(OsmRoadWay {
             osm_id: 10,
-            run_idx: 0,
             node_ids: vec![1, 2, 3],
             highway: "primary".into(),
             oneway: None,
             junction: None,
-            access: None,
-            motor_vehicle: None,
+            is_private: false,
+            no_cars: false,
+            bus_allowed: false,
             area_yes: false,
             lanes: Some(2),
             lanes_forward: None,
             lanes_backward: None,
+            lanes_both_ways: None,
             maxspeed_kmh: Some(50.0),
             width_m: None,
             layer: 1,
@@ -508,17 +514,18 @@ mod tests {
         });
         raw.road_ways.push(OsmRoadWay {
             osm_id: 11,
-            run_idx: 0,
             node_ids: vec![3, 4, 5, 3],
             highway: "residential".into(),
             oneway: Some("yes".into()),
             junction: None,
-            access: None,
-            motor_vehicle: None,
+            is_private: false,
+            no_cars: false,
+            bus_allowed: false,
             area_yes: false,
             lanes: Some(1),
             lanes_forward: None,
             lanes_backward: None,
+            lanes_both_ways: None,
             maxspeed_kmh: Some(30.0),
             width_m: None,
             layer: 0,

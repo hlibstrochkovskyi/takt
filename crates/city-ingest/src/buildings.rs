@@ -1,4 +1,4 @@
-use crate::osm_raw::{classify_poi_tags, OsmBuildingWay, OsmRawData};
+use crate::osm_raw::{OsmBuildingWay, OsmRawData};
 use core_types::geo::{point_in_polygon, polygon_area_and_centroid};
 use core_types::{
     BuildingId, BuildingRecord, BuildingUse, InferenceTier, LocalProj, MetersXY, PoiId, PoiRecord,
@@ -161,14 +161,7 @@ pub fn extract_buildings_and_pois(
         if area < 15.0 {
             continue;
         }
-        if let Some((kind, weight)) = classify_poi_tags(
-            b.amenity.as_deref(),
-            b.shop.as_deref(),
-            b.office.as_deref(),
-            None,
-            None,
-            None,
-        ) {
+        if let Some((kind, weight)) = b.poi {
             poi_points.push(PoiPoint {
                 xy: [centroid.x, centroid.y],
                 weight,

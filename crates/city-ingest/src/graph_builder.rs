@@ -134,15 +134,15 @@ pub fn build_road_graph(
         if way.area_yes {
             continue;
         }
-        if matches!(way.access.as_deref(), Some("no") | Some("private")) {
+        if way.is_private {
             continue;
         }
         let Some((road_class, mut access, default_oneway)) = classify_highway(&way.highway) else {
             continue;
         };
-        if matches!(way.motor_vehicle.as_deref(), Some("no") | Some("private")) {
+        if way.no_cars {
             access.remove(AccessMask::CAR);
-            if !way.has_bus_lane {
+            if !way.bus_allowed {
                 access.remove(AccessMask::BUS);
             }
         }
@@ -169,7 +169,7 @@ pub fn build_road_graph(
         };
 
         for (sub_idx, run) in runs.into_iter().enumerate() {
-            let run_ord = ((way.run_idx as u32) << 16) | (sub_idx as u32);
+            let run_ord = sub_idx as u32;
             parsed_ways.push(ParsedWay {
                 way,
                 run_ord,
