@@ -26,7 +26,7 @@ import { formatUsdM } from "../utils/format";
 import { CityCatalog, CitySwitcher } from "./CitySwitcher";
 import { PlaceSearch } from "./PlaceSearch";
 import { CrossSectionPanel } from "./CrossSectionPanel";
-import { OptimizerDock } from "./OptimizerDock";
+import { OptimizerPanel } from "./optimizer/OptimizerPanel";
 import { TimelineDock } from "./TimelineDock";
 import {
   ConfirmButton,
@@ -1411,7 +1411,7 @@ export function HudOverlay() {
 
             <div className="flex flex-1 flex-col gap-3 overflow-y-auto p-3">
               {optimizerOpen ? (
-                <OptimizerDock embedded />
+                <OptimizerPanel />
               ) : (
                 <>
                   {/* Empty state before first simulation */}
