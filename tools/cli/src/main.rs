@@ -772,21 +772,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             println!(
                 "Observations: {} matched ({} rejected)  |  Median GEH: {:.2}  |  Mean GEH: {:.2}  |  Max GEH: {:.2}",
-                rep.count_obs, rep.rejected_obs, rep.median_geh, rep.mean_geh, rep.max_geh
+                rep.items.len(), rep.rejected, rep.median_geh, rep.mean_geh, rep.max_geh
             );
             println!(
                 "GEH < 5.0:    {:.1}%  |  GEH < 10.0: {:.1}%  |  DfT 85% Pass: {}",
                 rep.pct_geh_under_5,
                 rep.pct_geh_under_10,
-                if rep.passes_dft_85pct_under_5 {
-                    "PASS"
-                } else {
-                    "FAIL"
-                }
+                if rep.passes() { "PASS" } else { "FAIL" }
             );
             println!(
                 "RMSE:         {:.1} vph  |  R²: {:.3}  |  MAPE: {:.1}%",
-                rep.rmse, rep.r_squared, rep.mape_pct
+                rep.rmse, rep.r_squared, rep.mean_abs_error_pct
             );
             if tune {
                 println!(
@@ -802,12 +798,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "  - {:<24} edge={:<7} mod={:>7.1} vph  obs={:>7.1} vph  err={:>+6.1}%  GEH={:.2}",
                     it.label,
-                    it.snapped_edge
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "-".into()),
+                    it.edge,
                     it.modeled,
                     it.observed,
-                    it.error_pct,
+                    it.error_pct().unwrap_or(f64::NAN),
                     it.geh
                 );
             }

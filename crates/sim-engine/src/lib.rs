@@ -14,10 +14,9 @@ pub use binary_export::{
     TRIPS_BIN_MAGIC, TRIPS_BIN_VERSION,
 };
 pub use calibration::{
-    calibrate_sim_parameters, evaluate_ridership_calibration, evaluate_traffic_calibration,
-    geh_statistic, parse_traffic_counts_csv, period_duration_hours, period_trips_to_vph,
-    snap_lonlat_to_car_edge, CalibrationItemResult, CalibrationReport, ParameterCalibrationResult,
-    RidershipObs, TrafficCountObs, PERIOD_DURATION_HOURS,
+    calibrate_sim_parameters, compare_with_counts, geh_statistic, parse_traffic_counts_csv,
+    period_trips_to_vph, CalibrationReport, CountComparison, CountSite, ParameterCalibrationResult,
+    TrafficCount,
 };
 pub use common::{
     routing_period, LineRidershipSummary, SimConfig, SimMetrics, TravelMode, BIN_SECONDS,

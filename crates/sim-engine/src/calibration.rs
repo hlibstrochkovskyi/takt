@@ -1,96 +1,72 @@
-//! Engineering Calibration & Validation Module (FHWA / UK DfT TAG M3.1).
-//!
-//! Provides standard traffic-engineering validation metrics against real-world loop-detector
-//! traffic counts and transit ridership observations:
-//! - **GEH statistic**: $\text{GEH}(M, C) = \sqrt{\frac{2(M - C)^2}{M + C}}$ (pass benchmark:
-//!   `>= 85%` of observations with `GEH < 5.0` and `>= 95%` with `GEH < 10.0`).
-//! - **RMSE**, **$R^2$**, and **MAPE (%)**.
-//! - **Bounded Coordinate-Descent Parameter Auto-Tuner** over behavioral `SimConfig` parameters
-//!   (`car_monetary_equiv_s`, `mnl_theta_per_min`, `bike_discomfort_mult`) minimizing mean GEH!
+//! Comparison of modelled traffic with counts, and fitting of the mode choice to them.
 
-use crate::common::{LineRidershipSummary, SimConfig, NUM_ROUTING_PERIODS};
+use crate::common::{SimConfig, NUM_ROUTING_PERIODS, PERIOD_HOURS};
 use crate::error::SimError;
 use crate::fast::FastEvalContext;
-use core_types::{AccessMask, CityWorld, LonLat};
+use crate::meso::road_queues::DEFAULT_CAR_OCCUPANCY;
+use core_types::{AccessMask, CityWorld, EdgeId, LonLat, MetersXY};
 use demand_gen::DemandModel;
 use serde::{Deserialize, Serialize};
+use std::ops::RangeInclusive;
 use transit_model::TransitNetwork;
 
-/// Duration in hours of each of the 6 directional routing periods (sum = 24.0 h):
-/// `0=Night(6h), 1=AM(4h), 2=Midday(5h), 3=PM(4h), 4=Evening(3h), 5=Late(2h)`.
-pub const PERIOD_DURATION_HOURS: [f64; NUM_ROUTING_PERIODS] = [6.0, 4.0, 5.0, 4.0, 3.0, 2.0];
+/// Counts farther from any street are rejected.
+const MAX_SNAP_M: f32 = 75.0;
 
-/// Returns the duration (hours) of routing period `p` (`0..NUM_ROUTING_PERIODS`).
-#[inline]
-pub fn period_duration_hours(p: usize) -> f64 {
-    PERIOD_DURATION_HOURS.get(p).copied().unwrap_or(4.0)
-}
-
-/// Standard FHWA / UK DfT TAG M3.1 GEH statistic:
-/// $$\text{GEH}(M, C) = \sqrt{\frac{2 (M - C)^2}{M + C}}$$
-/// Returns `0.0` when both `modeled` and `observed` are non-positive or zero.
-#[inline]
+/// Difference of two hourly flows that tolerates larger relative errors on quiet streets:
+/// `sqrt(2 (m - c)² / (m + c))`. British guidance (TAG unit M3.1) asks for less than 5 at 85 % of
+/// the counts.
 pub fn geh_statistic(modeled: f64, observed: f64) -> f64 {
-    let m = if modeled.is_finite() {
-        modeled.max(0.0)
+    let sum = modeled + observed;
+    if sum > 0.0 {
+        (2.0 * (modeled - observed).powi(2) / sum).sqrt()
     } else {
         0.0
-    };
-    let c = if observed.is_finite() {
-        observed.max(0.0)
-    } else {
-        0.0
-    };
-    let denom = m + c;
-    if denom <= 1e-9 {
-        return 0.0;
     }
-    let diff = m - c;
-    (2.0 * diff * diff / denom).sqrt()
 }
 
-/// Real-world directional traffic count observation (loop detector / pneumatic tube / radar).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TrafficCountObs {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CountSite {
+    Edge(u32),
+    /// Belongs to the nearest street. On two-way streets the bearing in degrees clockwise from
+    /// north selects the direction. Without it, either one may be used.
+    Point {
+        lon: f64,
+        lat: f64,
+        bearing_deg: Option<f32>,
+    },
+}
+
+/// Mean flow in one direction during a routing period.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrafficCount {
     pub label: String,
-    pub lon: Option<f64>,
-    pub lat: Option<f64>,
-    pub edge_id: Option<u32>,
-    /// Optional compass bearing (degrees clockwise from North, `0..360`) to disambiguate
-    /// opposite directions of a bidirectional road when snapping by `(lon, lat)`.
-    #[serde(default)]
-    pub bearing_deg: Option<f32>,
-    /// Routing period index `0..6` (e.g., `1` = AM Peak 06:00–10:00, `3` = PM Peak 15:00–19:00).
+    pub site: CountSite,
     pub period: usize,
-    /// Observed directional vehicle flow in vehicles per hour (veh/h).
-    pub observed_vph: f64,
+    pub vehicles_per_hour: f64,
 }
 
-/// Real-world daily transit line ridership observation (APC / turnstile counts).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RidershipObs {
-    pub line_name: String,
-    pub observed_daily_boardings: f64,
-}
-
-/// Per-observation validation diagnostics.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CalibrationItemResult {
+pub struct CountComparison {
     pub label: String,
+    pub edge: u32,
+    pub snap_dist_m: f32,
     pub modeled: f64,
     pub observed: f64,
-    pub error_pct: f64,
     pub geh: f64,
-    pub snapped_edge: Option<u32>,
-    pub snap_dist_m: Option<f32>,
 }
 
-/// Aggregate FHWA / DfT TAG M3.1 calibration scorecard.
+impl CountComparison {
+    pub fn error_pct(&self) -> Option<f64> {
+        (self.observed > 0.0).then(|| 100.0 * (self.modeled / self.observed - 1.0))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CalibrationReport {
-    pub count_obs: usize,
-    /// Number of input observations rejected (out-of-range period/edge_id or beyond max snap distance).
-    pub rejected_obs: usize,
+    pub items: Vec<CountComparison>,
+    /// Counts without a street nearby.
+    pub rejected: usize,
     pub median_geh: f64,
     pub mean_geh: f64,
     pub max_geh: f64,
@@ -98,13 +74,200 @@ pub struct CalibrationReport {
     pub pct_geh_under_10: f64,
     pub rmse: f64,
     pub r_squared: f64,
-    pub mape_pct: f64,
-    /// Standard UK DfT / FHWA pass threshold: `>= 1` matched obs, `0` rejected, and `>= 85%` with `GEH < 5.0`.
-    pub passes_dft_85pct_under_5: bool,
-    pub items: Vec<CalibrationItemResult>,
+    pub mean_abs_error_pct: f64,
 }
 
-/// Output of bounded behavioral parameter auto-calibration.
+impl CalibrationReport {
+    /// `None` without a single comparison.
+    fn new(items: Vec<CountComparison>, rejected: usize) -> Option<Self> {
+        let n = items.len() as f64;
+        let mean =
+            |values: &dyn Fn(&CountComparison) -> f64| items.iter().map(values).sum::<f64>() / n;
+        let mut geh: Vec<f64> = items.iter().map(|item| item.geh).collect();
+        geh.sort_by(f64::total_cmp);
+        let max_geh = *geh.last()?;
+        let median_geh = 0.5 * (geh[(geh.len() - 1) / 2] + geh[geh.len() / 2]);
+        let mean_observed = mean(&|i| i.observed);
+        let variance = mean(&|i| (i.observed - mean_observed).powi(2));
+        let mean_square_error = mean(&|i| (i.modeled - i.observed).powi(2));
+        let errors: Vec<f64> = items
+            .iter()
+            .filter_map(CountComparison::error_pct)
+            .collect();
+        Some(Self {
+            rejected,
+            median_geh,
+            mean_geh: mean(&|i| i.geh),
+            max_geh,
+            pct_geh_under_5: 100.0 * mean(&|i| f64::from(i.geh < 5.0)),
+            pct_geh_under_10: 100.0 * mean(&|i| f64::from(i.geh < 10.0)),
+            rmse: mean_square_error.sqrt(),
+            r_squared: if variance > 0.0 {
+                1.0 - mean_square_error / variance
+            } else {
+                0.0
+            },
+            mean_abs_error_pct: errors.iter().map(|e| e.abs()).sum::<f64>()
+                / errors.len().max(1) as f64,
+            items,
+        })
+    }
+
+    /// The criterion of the British guidance, for which no count may be left out.
+    pub fn passes(&self) -> bool {
+        self.rejected == 0 && self.pct_geh_under_5 >= 85.0
+    }
+}
+
+/// Vehicles per hour and edge from the car trips per routing period.
+pub fn period_trips_to_vph(period_edge_trips: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    period_edge_trips
+        .iter()
+        .zip(PERIOD_HOURS)
+        .map(|(trips, hours)| {
+            trips
+                .iter()
+                .map(|t| t / (hours * DEFAULT_CAR_OCCUPANCY))
+                .collect()
+        })
+        .collect()
+}
+
+fn distance_to_segment(p: MetersXY, a: MetersXY, b: MetersXY) -> f32 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let along = (p.x - a.x) * dx + (p.y - a.y) * dy;
+    let t = (along / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
+    p.distance_to(MetersXY::new(a.x + t * dx, a.y + t * dy))
+}
+
+/// Nearest edge open to cars and its distance. With a bearing, only edges whose nearest stretch
+/// points within 60° of it are considered.
+fn snap_to_street(world: &CityWorld, at: MetersXY, bearing_deg: Option<f32>) -> Option<(u32, f32)> {
+    let heading = bearing_deg.map(|deg| deg.to_radians().sin_cos());
+    let distance = |edge: u32| {
+        let points = world.geometry.edge_points(EdgeId::new(edge));
+        let nearest = points
+            .windows(2)
+            .map(|w| (distance_to_segment(at, w[0], w[1]), w[0], w[1]))
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let (d, a, b) = nearest;
+        let along = heading.is_none_or(|(east, north)| {
+            (b.x - a.x) * east + (b.y - a.y) * north >= 0.5 * a.distance_to(b)
+        });
+        (d <= MAX_SNAP_M && along).then_some((edge, d))
+    };
+    (0..world.graph.num_edges() as u32)
+        .filter(|&e| world.graph.edge_access[e as usize].contains(AccessMask::CAR))
+        .filter_map(distance)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// Compares modelled flows by period and edge with counts. `None` if no count could be used.
+pub fn compare_with_counts(
+    world: &CityWorld,
+    period_edge_vph: &[Vec<f32>],
+    counts: &[TrafficCount],
+) -> Option<CalibrationReport> {
+    let compare = |count: &TrafficCount| {
+        let (edge, snap_dist_m) = match count.site {
+            CountSite::Edge(edge) => (edge, 0.0),
+            CountSite::Point {
+                lon,
+                lat,
+                bearing_deg,
+            } => {
+                let at = world.meta.proj.to_local(LonLat::new(lon, lat));
+                snap_to_street(world, at, bearing_deg)?
+            }
+        };
+        let modeled = *period_edge_vph.get(count.period)?.get(edge as usize)? as f64;
+        let observed = count.vehicles_per_hour;
+        Some(CountComparison {
+            label: count.label.clone(),
+            edge,
+            snap_dist_m,
+            modeled,
+            observed,
+            geh: geh_statistic(modeled, observed),
+        })
+    };
+    let items: Vec<_> = counts.iter().filter_map(compare).collect();
+    let rejected = counts.len() - items.len();
+    CalibrationReport::new(items, rejected)
+}
+
+/// Reads counts from CSV. The columns are `label,edge_id,period,vph`, `label,lon,lat,period,vph` or
+/// `label,lon,lat,bearing,period,vph`. A header, empty lines and lines starting with `#` are
+/// ignored.
+pub fn parse_traffic_counts_csv(csv: &str) -> Result<Vec<TrafficCount>, SimError> {
+    let lines = csv
+        .lines()
+        .zip(1..)
+        .map(|(line, number)| (line.trim(), number))
+        .filter(|(line, _)| !line.is_empty() && !line.starts_with('#'));
+    let mut counts = Vec::new();
+    for (i, (line, number)) in lines.enumerate() {
+        let columns: Vec<&str> = line.split(',').map(str::trim).collect();
+        let is_header = i == 0 && columns.last().is_some_and(|c| c.parse::<f64>().is_err());
+        if is_header {
+            continue;
+        }
+        let count = parse_count(&columns)
+            .map_err(|problem| SimError::InvalidConfig(format!("CSV line {number}: {problem}")))?;
+        counts.push(count);
+    }
+    Ok(counts)
+}
+
+fn parse_count(columns: &[&str]) -> Result<TrafficCount, String> {
+    fn number<T: std::str::FromStr>(name: &str, text: &str) -> Result<T, String> {
+        text.parse().map_err(|_| format!("invalid {name} '{text}'"))
+    }
+    let point = |lon: &str, lat: &str, bearing_deg| {
+        let (lon, lat) = (number::<f64>("lon", lon)?, number::<f64>("lat", lat)?);
+        if (-180.0..=180.0).contains(&lon) && (-90.0..=90.0).contains(&lat) {
+            Ok(CountSite::Point {
+                lon,
+                lat,
+                bearing_deg,
+            })
+        } else {
+            Err(format!("no such place: {lon}, {lat}"))
+        }
+    };
+    let (label, site, period, flow) = match *columns {
+        [label, edge, period, flow] => (
+            label,
+            CountSite::Edge(number("edge_id", edge)?),
+            period,
+            flow,
+        ),
+        [label, lon, lat, period, flow] => (label, point(lon, lat, None)?, period, flow),
+        [label, lon, lat, bearing, period, flow] => {
+            let bearing = if bearing.is_empty() {
+                None
+            } else {
+                Some(number("bearing", bearing)?)
+            };
+            (label, point(lon, lat, bearing)?, period, flow)
+        }
+        _ => return Err(format!("expected 4, 5 or 6 columns, got {}", columns.len())),
+    };
+    let count = TrafficCount {
+        label: label.to_string(),
+        site,
+        period: number("period", period)?,
+        vehicles_per_hour: number("vph", flow)?,
+    };
+    if count.period >= NUM_ROUTING_PERIODS {
+        return Err(format!("period must be below {NUM_ROUTING_PERIODS}"));
+    }
+    if !count.vehicles_per_hour.is_finite() || count.vehicles_per_hour < 0.0 {
+        return Err("vph must not be negative".into());
+    }
+    Ok(count)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParameterCalibrationResult {
     pub initial_report: CalibrationReport,
@@ -113,488 +276,196 @@ pub struct ParameterCalibrationResult {
     pub evaluations: u32,
 }
 
-/// Maximum distance (m) allowed when snapping a WGS84 count sensor coordinate to a road edge.
-pub const MAX_SNAP_DIST_M: f32 = 75.0;
-
-#[inline]
-fn point_to_seg_dist_sq(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let abx = bx - ax;
-    let aby = by - ay;
-    let len2 = abx * abx + aby * aby;
-    if len2 <= 1e-6 {
-        let dx = px - ax;
-        let dy = py - ay;
-        return dx * dx + dy * dy;
-    }
-    let t = (((px - ax) * abx + (py - ay) * aby) / len2).clamp(0.0, 1.0);
-    let dx = px - (ax + t * abx);
-    let dy = py - (ay + t * aby);
-    dx * dx + dy * dy
+/// Parameter that is varied to fit the counts.
+struct Knob {
+    value: fn(&mut SimConfig) -> &mut f32,
+    step: f32,
+    range: RangeInclusive<f32>,
 }
 
-/// Snaps a WGS84 `(lon, lat)` sensor coordinate to the nearest car-accessible directed edge
-/// using exact point-to-segment distance (rejecting edges farther than `MAX_SNAP_DIST_M`).
-pub fn snap_lonlat_to_car_edge(world: &CityWorld, lon: f64, lat: f64) -> Option<(u32, f32)> {
-    snap_lonlat_to_car_edge_with_bearing(world, lon, lat, None)
-}
+const KNOBS: [Knob; 3] = [
+    Knob {
+        value: |c| &mut c.car_monetary_equiv_s,
+        step: 240.0,
+        range: 0.0..=2_400.0,
+    },
+    Knob {
+        value: |c| &mut c.mnl_theta_per_min,
+        step: 0.03,
+        range: 0.03..=0.35,
+    },
+    Knob {
+        value: |c| &mut c.bike_discomfort_mult,
+        step: 0.25,
+        range: 0.8..=2.5,
+    },
+];
+/// The search ends when the steps have shrunk to this share.
+const SMALLEST_STEP: f32 = 0.1;
 
-/// Direction-aware variant filtering candidate edges to within `±60°` of `bearing_deg` (clockwise from North).
-pub fn snap_lonlat_to_car_edge_with_bearing(
-    world: &CityWorld,
-    lon: f64,
-    lat: f64,
-    bearing_deg: Option<f32>,
-) -> Option<(u32, f32)> {
-    let target = world.meta.proj.to_local(LonLat::new(lon, lat));
-    let g = &world.graph;
-    let max_d2 = MAX_SNAP_DIST_M * MAX_SNAP_DIST_M;
-    let want_vec = bearing_deg.map(|deg| {
-        let rad = deg.to_radians();
-        (rad.sin(), rad.cos())
-    });
-    let mut best_e: Option<u32> = None;
-    let mut best_d2 = max_d2;
-    for e in 0..g.num_edges() {
-        if !g.edge_access[e].contains(AccessMask::CAR) {
-            continue;
-        }
-        let u = g.node_xy[g.edge_sources[e].as_usize()];
-        let v = g.node_xy[g.edge_targets[e].as_usize()];
-        if let Some((wx, wy)) = want_vec {
-            let dx = v.x - u.x;
-            let dy = v.y - u.y;
-            let len = (dx * dx + dy * dy).sqrt();
-            if len > 1e-3 && (dx * wx + dy * wy) / len < 0.5 {
-                continue;
-            }
-        }
-        let d2 = point_to_seg_dist_sq(target.x, target.y, u.x, u.y, v.x, v.y);
-        if d2 <= best_d2 {
-            best_d2 = d2;
-            best_e = Some(e as u32);
-        }
-    }
-    best_e.map(|e| (e, best_d2.sqrt()))
-}
-
-/// Converts per-period total car person-trips per edge into directional vehicles/hour (veh/h),
-/// dividing by period duration and car occupancy (`DEFAULT_CAR_OCCUPANCY = 1.35` persons/veh).
-pub fn period_trips_to_vph(period_edge_trips: &[Vec<f32>], car_occupancy: f32) -> Vec<Vec<f32>> {
-    let occ = car_occupancy.max(0.5) as f64;
-    period_edge_trips
-        .iter()
-        .enumerate()
-        .map(|(p, edges)| {
-            let denom = (period_duration_hours(p) * occ) as f32;
-            edges.iter().map(|&t| (t / denom).max(0.0)).collect()
-        })
-        .collect()
-}
-
-fn summarize_calibration_items(
-    items: Vec<CalibrationItemResult>,
-    rejected_obs: usize,
-) -> CalibrationReport {
-    let n = items.len();
-    if n == 0 {
-        return CalibrationReport {
-            count_obs: 0,
-            rejected_obs,
-            median_geh: f64::INFINITY,
-            mean_geh: f64::INFINITY,
-            max_geh: f64::INFINITY,
-            pct_geh_under_5: 0.0,
-            pct_geh_under_10: 0.0,
-            rmse: f64::INFINITY,
-            r_squared: 0.0,
-            mape_pct: f64::INFINITY,
-            passes_dft_85pct_under_5: false,
-            items,
-        };
-    }
-
-    let mut gehs: Vec<f64> = items.iter().map(|it| it.geh).collect();
-    gehs.sort_by(|a, b| a.total_cmp(b));
-    let median_geh = if n % 2 == 1 {
-        gehs[n / 2]
-    } else {
-        0.5 * (gehs[n / 2 - 1] + gehs[n / 2])
-    };
-    let mean_geh = gehs.iter().sum::<f64>() / n as f64;
-    let max_geh = *gehs.last().unwrap_or(&0.0);
-    let under_5 = gehs.iter().filter(|&&g| g < 5.0).count();
-    let under_10 = gehs.iter().filter(|&&g| g < 10.0).count();
-    let pct_geh_under_5 = 100.0 * (under_5 as f64) / (n as f64);
-    let pct_geh_under_10 = 100.0 * (under_10 as f64) / (n as f64);
-
-    let obs_mean = items.iter().map(|it| it.observed).sum::<f64>() / n as f64;
-    let mut ss_res = 0.0f64;
-    let mut ss_tot = 0.0f64;
-    let mut ape_sum = 0.0f64;
-    let mut ape_n = 0usize;
-    for it in &items {
-        let err = it.modeled - it.observed;
-        ss_res += err * err;
-        let dv = it.observed - obs_mean;
-        ss_tot += dv * dv;
-        if it.observed > 1e-6 {
-            ape_sum += (err.abs() / it.observed) * 100.0;
-            ape_n += 1;
-        }
-    }
-    let rmse = (ss_res / n as f64).sqrt();
-    let r_squared = if ss_tot > 1e-9 {
-        1.0 - ss_res / ss_tot
-    } else if ss_res <= 1e-9 {
-        1.0
-    } else {
-        0.0
-    };
-    let mape_pct = if ape_n > 0 {
-        ape_sum / ape_n as f64
-    } else {
-        0.0
-    };
-
-    CalibrationReport {
-        count_obs: n,
-        rejected_obs,
-        median_geh,
-        mean_geh,
-        max_geh,
-        pct_geh_under_5,
-        pct_geh_under_10,
-        rmse,
-        r_squared,
-        mape_pct,
-        passes_dft_85pct_under_5: n > 0 && rejected_obs == 0 && pct_geh_under_5 >= 85.0,
-        items,
-    }
-}
-
-/// Evaluates modeled per-period edge flows (veh/h) against real-world traffic count observations.
-pub fn evaluate_traffic_calibration(
-    world: &CityWorld,
-    period_edge_vph: &[Vec<f32>],
-    obs: &[TrafficCountObs],
-) -> CalibrationReport {
-    let mut items = Vec::with_capacity(obs.len());
-    let mut rejected = 0usize;
-    for o in obs {
-        if o.period >= period_edge_vph.len() {
-            rejected += 1;
-            continue;
-        }
-        let (edge_idx, snap_dist) = if let Some(eid) = o.edge_id {
-            if (eid as usize) < period_edge_vph[o.period].len() {
-                (Some(eid), Some(0.0f32))
-            } else {
-                (None, None)
-            }
-        } else if let (Some(lon), Some(lat)) = (o.lon, o.lat) {
-            match snap_lonlat_to_car_edge_with_bearing(world, lon, lat, o.bearing_deg) {
-                Some((eid, dist)) => (Some(eid), Some(dist)),
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
-        let Some(eid) = edge_idx else {
-            rejected += 1;
-            continue;
-        };
-        let modeled = period_edge_vph[o.period]
-            .get(eid as usize)
-            .copied()
-            .unwrap_or(0.0) as f64;
-        let observed = o.observed_vph.max(0.0);
-        let geh = geh_statistic(modeled, observed);
-        let error_pct = if observed > 1e-6 {
-            ((modeled - observed) / observed) * 100.0
-        } else {
-            0.0
-        };
-        items.push(CalibrationItemResult {
-            label: o.label.clone(),
-            modeled,
-            observed,
-            error_pct,
-            geh,
-            snapped_edge: Some(eid),
-            snap_dist_m: snap_dist,
-        });
-    }
-    summarize_calibration_items(items, rejected)
-}
-
-/// Evaluates modeled daily transit ridership against real-world APC / turnstile observations.
-/// GEH is evaluated on equivalent peak-hour flow (`daily / 10.0`) per standard transit validation
-/// practice while RMSE, $R^2$, and MAPE are computed on full daily boardings.
-pub fn evaluate_ridership_calibration(
-    ridership: &[LineRidershipSummary],
-    obs: &[RidershipObs],
-) -> CalibrationReport {
-    let mut items = Vec::with_capacity(obs.len());
-    for o in obs {
-        let needle = o.line_name.trim().to_ascii_lowercase();
-        let modeled = ridership
-            .iter()
-            .find(|r| r.name.trim().to_ascii_lowercase() == needle)
-            .map(|r| r.daily_boardings as f64)
-            .unwrap_or(0.0);
-        let observed = o.observed_daily_boardings.max(0.0);
-        let geh = geh_statistic(modeled / 10.0, observed / 10.0);
-        let error_pct = if observed > 1e-6 {
-            ((modeled - observed) / observed) * 100.0
-        } else {
-            0.0
-        };
-        items.push(CalibrationItemResult {
-            label: o.line_name.clone(),
-            modeled,
-            observed,
-            error_pct,
-            geh,
-            snapped_edge: None,
-            snap_dist_m: None,
-        });
-    }
-    summarize_calibration_items(items, 0)
-}
-
-/// Parses a CSV of traffic counts in either exact format:
-/// - `label,lon,lat,period,vph` (5 columns; snaps WGS84 coordinates to nearest car edge)
-/// - `label,edge_id,period,vph` (4 columns; binds directly to graph `EdgeId`)
-/// Blank lines, `#` comments, and an explicit leading header row (`label,...`) are ignored.
-pub fn parse_traffic_counts_csv(csv: &str) -> Result<Vec<TrafficCountObs>, SimError> {
-    let mut out = Vec::new();
-    let mut seen_first = false;
-    for (line_no, raw) in csv.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let cols: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-        if cols.len() != 4 && cols.len() != 5 {
-            return Err(SimError::InvalidConfig(format!(
-                "CSV line {}: expected 4 (label,edge_id,period,vph) or 5 (label,lon,lat,period,vph) columns, got {}",
-                line_no + 1,
-                cols.len()
-            )));
-        }
-        // Skip only an explicit header row on the first non-empty line (never malformed data!).
-        if !seen_first {
-            seen_first = true;
-            let is_header = cols[0].eq_ignore_ascii_case("label")
-                || cols[0].eq_ignore_ascii_case("name")
-                || cols[1].eq_ignore_ascii_case("lon")
-                || cols[1].eq_ignore_ascii_case("edge_id");
-            if is_header {
-                continue;
-            }
-        }
-        if cols.len() == 5 {
-            let lon: f64 = cols[1].parse().map_err(|_| {
-                SimError::InvalidConfig(format!(
-                    "CSV line {}: invalid lon '{}'",
-                    line_no + 1,
-                    cols[1]
-                ))
-            })?;
-            let lat: f64 = cols[2].parse().map_err(|_| {
-                SimError::InvalidConfig(format!(
-                    "CSV line {}: invalid lat '{}'",
-                    line_no + 1,
-                    cols[2]
-                ))
-            })?;
-            let period: usize = cols[3].parse().map_err(|_| {
-                SimError::InvalidConfig(format!(
-                    "CSV line {}: invalid period '{}'",
-                    line_no + 1,
-                    cols[3]
-                ))
-            })?;
-            let vph: f64 = cols[4].parse().map_err(|_| {
-                SimError::InvalidConfig(format!(
-                    "CSV line {}: invalid vph '{}'",
-                    line_no + 1,
-                    cols[4]
-                ))
-            })?;
-            if !lon.is_finite()
-                || !lat.is_finite()
-                || !(-180.0..=180.0).contains(&lon)
-                || !(-90.0..=90.0).contains(&lat)
-                || period >= NUM_ROUTING_PERIODS
-                || !vph.is_finite()
-                || vph < 0.0
-            {
-                return Err(SimError::InvalidConfig(format!(
-                    "CSV line {}: invalid lon/lat/period/vph",
-                    line_no + 1,
-                )));
-            }
-            out.push(TrafficCountObs {
-                label: cols[0].to_string(),
-                lon: Some(lon),
-                lat: Some(lat),
-                edge_id: None,
-                bearing_deg: None,
-                period,
-                observed_vph: vph,
-            });
-        } else {
-            let eid: u32 = cols[1].parse().map_err(|_| {
-                SimError::InvalidConfig(format!(
-                    "CSV line {}: invalid edge_id '{}'",
-                    line_no + 1,
-                    cols[1]
-                ))
-            })?;
-            let period: usize = cols[2].parse().map_err(|_| {
-                SimError::InvalidConfig(format!(
-                    "CSV line {}: invalid period '{}'",
-                    line_no + 1,
-                    cols[2]
-                ))
-            })?;
-            let vph: f64 = cols[3].parse().map_err(|_| {
-                SimError::InvalidConfig(format!(
-                    "CSV line {}: invalid vph '{}'",
-                    line_no + 1,
-                    cols[3]
-                ))
-            })?;
-            if period >= NUM_ROUTING_PERIODS || !vph.is_finite() || vph < 0.0 {
-                return Err(SimError::InvalidConfig(format!(
-                    "CSV line {}: period must be 0..{} and vph >= 0",
-                    line_no + 1,
-                    NUM_ROUTING_PERIODS
-                )));
-            }
-            out.push(TrafficCountObs {
-                label: cols[0].to_string(),
-                lon: None,
-                lat: None,
-                edge_id: Some(eid),
-                bearing_deg: None,
-                period,
-                observed_vph: vph,
-            });
-        }
-    }
-    Ok(out)
-}
-
-/// Bounded coordinate-descent behavioral calibration over `(car_monetary_equiv_s, mnl_theta_per_min,
-/// bike_discomfort_mult)` minimizing mean GEH against observed traffic counts using `FastEvalContext`.
+/// Varies one parameter at a time and keeps what lowers the mean GEH. `max_rounds` of 0 only
+/// compares.
 pub fn calibrate_sim_parameters(
     world: &CityWorld,
     demand: &DemandModel,
-    tnet: &TransitNetwork,
+    transit: &TransitNetwork,
     initial_config: SimConfig,
     measured_period_tt: Option<&[Vec<f32>]>,
-    counts: &[TrafficCountObs],
+    counts: &[TrafficCount],
     max_rounds: usize,
 ) -> Result<ParameterCalibrationResult, SimError> {
-    let mut best_cfg = initial_config.clone();
-    let eval_cfg = |cfg: &SimConfig| -> Result<CalibrationReport, SimError> {
-        let ctx = FastEvalContext::build(world, demand, cfg.clone(), measured_period_tt);
-        let (_, period_trips) = ctx.evaluate_with_edge_volumes(world, tnet);
-        let period_vph = period_trips_to_vph(
-            &period_trips,
-            crate::meso::road_queues::DEFAULT_CAR_OCCUPANCY,
-        );
-        Ok(evaluate_traffic_calibration(world, &period_vph, counts))
+    let mut evaluations = 0;
+    let mut evaluate = |config: &SimConfig| {
+        evaluations += 1;
+        let context = FastEvalContext::build(world, demand, config.clone(), measured_period_tt);
+        let (_, trips) = context.evaluate_with_edge_volumes(world, transit);
+        compare_with_counts(world, &period_trips_to_vph(&trips), counts).ok_or_else(|| {
+            SimError::InvalidConfig("none of the traffic counts is near a street".into())
+        })
     };
-
-    let initial_report = eval_cfg(&best_cfg)?;
-    if initial_report.count_obs == 0 {
-        return Err(SimError::InvalidConfig(format!(
-            "no valid traffic count observations matched the city graph ({} rejected)",
-            initial_report.rejected_obs
-        )));
-    }
-    let mut best_report = initial_report.clone();
-    let mut evals = 1u32;
-
-    if counts.is_empty() || max_rounds == 0 {
-        return Ok(ParameterCalibrationResult {
-            initial_report,
-            calibrated_report: best_report,
-            calibrated_config: best_cfg,
-            evaluations: evals,
-        });
-    }
-
-    let mut step_car = 120.0f32;
-    let mut step_theta = 0.04f32;
-    let mut step_bike = 0.25f32;
-
-    for _round in 0..max_rounds {
-        let mut improved = false;
-        // 1) Car monetary equivalent (s)
-        for dir in [-1.0f32, 1.0f32] {
-            let mut cand = best_cfg.clone();
-            cand.car_monetary_equiv_s =
-                (cand.car_monetary_equiv_s + dir * step_car).clamp(30.0, 900.0);
-            if (cand.car_monetary_equiv_s - best_cfg.car_monetary_equiv_s).abs() < 1.0 {
-                continue;
-            }
-            let rep = eval_cfg(&cand)?;
-            evals += 1;
-            if rep.mean_geh + 1e-4 < best_report.mean_geh {
-                best_cfg = cand;
-                best_report = rep;
-                improved = true;
+    let initial_report = evaluate(&initial_config)?;
+    let mut best = (initial_config, initial_report.clone());
+    let mut scale = 1.0;
+    for _ in 0..max_rounds {
+        let before = best.1.mean_geh;
+        for knob in &KNOBS {
+            for direction in [-1.0, 1.0] {
+                let mut config = best.0.clone();
+                let value = (knob.value)(&mut config);
+                let new = (*value + direction * scale * knob.step)
+                    .clamp(*knob.range.start(), *knob.range.end());
+                if std::mem::replace(value, new) == new {
+                    continue;
+                }
+                let report = evaluate(&config)?;
+                if report.mean_geh < best.1.mean_geh {
+                    best = (config, report);
+                    break;
+                }
             }
         }
-        // 2) MNL/Nested Logit scale parameter theta (1/min)
-        for dir in [-1.0f32, 1.0f32] {
-            let mut cand = best_cfg.clone();
-            cand.mnl_theta_per_min = (cand.mnl_theta_per_min + dir * step_theta).clamp(0.06, 0.35);
-            if (cand.mnl_theta_per_min - best_cfg.mnl_theta_per_min).abs() < 1e-4 {
-                continue;
-            }
-            let rep = eval_cfg(&cand)?;
-            evals += 1;
-            if rep.mean_geh + 1e-4 < best_report.mean_geh {
-                best_cfg = cand;
-                best_report = rep;
-                improved = true;
-            }
-        }
-        // 3) Bike discomfort multiplier
-        for dir in [-1.0f32, 1.0f32] {
-            let mut cand = best_cfg.clone();
-            cand.bike_discomfort_mult =
-                (cand.bike_discomfort_mult + dir * step_bike).clamp(0.80, 2.20);
-            if (cand.bike_discomfort_mult - best_cfg.bike_discomfort_mult).abs() < 1e-3 {
-                continue;
-            }
-            let rep = eval_cfg(&cand)?;
-            evals += 1;
-            if rep.mean_geh + 1e-4 < best_report.mean_geh {
-                best_cfg = cand;
-                best_report = rep;
-                improved = true;
-            }
-        }
-        if !improved {
-            step_car *= 0.5;
-            step_theta *= 0.5;
-            step_bike *= 0.5;
-            if step_car < 15.0 {
+        if best.1.mean_geh > 0.999 * before {
+            scale *= 0.5;
+            if scale < SMALLEST_STEP {
                 break;
             }
         }
     }
-
+    let (calibrated_config, calibrated_report) = best;
     Ok(ParameterCalibrationResult {
         initial_report,
-        calibrated_report: best_report,
-        calibrated_config: best_cfg,
-        evaluations: evals,
+        calibrated_report,
+        calibrated_config,
+        evaluations,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_types::synthetic::build_grid_city;
+    use demand_gen::{generate_demand, DemandConfig};
+
+    #[test]
+    fn geh_follows_its_definition() {
+        assert!((geh_statistic(1_100.0, 1_000.0) - (20_000.0f64 / 2_100.0).sqrt()).abs() < 1e-9);
+        assert_eq!(geh_statistic(0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn counts_are_read_from_all_three_layouts() {
+        let csv = "# comment\nlabel,edge_id,period,vph\nA,7,1,450\n\nB,8.6,49.9,3,300\nC,8.6,49.9,90,3,310\nD,8.6,49.9,,3,320\n";
+        let counts = parse_traffic_counts_csv(csv).unwrap();
+        let point = |bearing_deg| CountSite::Point {
+            lon: 8.6,
+            lat: 49.9,
+            bearing_deg,
+        };
+        let sites: Vec<_> = counts.iter().map(|c| c.site.clone()).collect();
+        assert_eq!(
+            sites,
+            [
+                CountSite::Edge(7),
+                point(None),
+                point(Some(90.0)),
+                point(None)
+            ]
+        );
+        assert_eq!((counts[0].period, counts[0].vehicles_per_hour), (1, 450.0));
+        for bad in [
+            "A,0,9,100",
+            "A,0,1,-5",
+            "A,200,0,1,5",
+            "A,0,1",
+            "h\nA,0,1,x",
+        ] {
+            assert!(parse_traffic_counts_csv(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_bearing_selects_the_direction() {
+        let city = build_grid_city(4, 300.0);
+        let edge = (0..city.graph.num_edges() as u32)
+            .find(|&e| city.graph.edge_access[e as usize].contains(AccessMask::CAR))
+            .unwrap();
+        let points = city.geometry.edge_points(EdgeId::new(edge));
+        let (a, b) = (points[0], points[points.len() - 1]);
+        let middle = MetersXY::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+        let bearing = (b.x - a.x).atan2(b.y - a.y).to_degrees();
+        assert_eq!(
+            snap_to_street(&city, middle, Some(bearing)).unwrap().0,
+            edge
+        );
+        let (opposite, _) = snap_to_street(&city, middle, Some(bearing + 180.0)).unwrap();
+        assert_eq!(
+            city.graph.edge_sources[opposite as usize],
+            city.graph.edge_targets[edge as usize]
+        );
+        assert!(snap_to_street(&city, MetersXY::new(9e4, 9e4), None).is_none());
+    }
+
+    #[test]
+    fn calibration_recovers_flows_of_a_known_configuration() {
+        let city = build_grid_city(6, 300.0);
+        let demand = generate_demand(
+            &city,
+            &DemandConfig {
+                population: 6_000,
+                agent_scale: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let transit = TransitNetwork::default();
+        let truth = SimConfig::default();
+        let context = FastEvalContext::build(&city, &demand, truth.clone(), None);
+        let (_, trips) = context.evaluate_with_edge_volumes(&city, &transit);
+        let flows = period_trips_to_vph(&trips);
+        let counts: Vec<_> = (0..city.graph.num_edges())
+            .filter(|&e| flows[1][e] > 10.0)
+            .map(|e| TrafficCount {
+                label: String::new(),
+                site: CountSite::Edge(e as u32),
+                period: 1,
+                vehicles_per_hour: flows[1][e] as f64,
+            })
+            .collect();
+        let report = compare_with_counts(&city, &flows, &counts).unwrap();
+        assert!(report.passes() && report.max_geh < 1e-6 && report.r_squared > 0.999);
+
+        let start = SimConfig {
+            car_monetary_equiv_s: truth.car_monetary_equiv_s + 600.0,
+            ..truth
+        };
+        let result =
+            calibrate_sim_parameters(&city, &demand, &transit, start, None, &counts, 6).unwrap();
+        assert!(result.calibrated_report.mean_geh < 0.35 * result.initial_report.mean_geh);
+
+        let nowhere = [TrafficCount {
+            site: CountSite::Edge(u32::MAX),
+            ..counts[0].clone()
+        }];
+        assert!(compare_with_counts(&city, &flows, &nowhere).is_none());
+    }
 }
