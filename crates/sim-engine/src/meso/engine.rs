@@ -85,7 +85,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
     }
     if let Some(net) = transit {
         net.check_consistency(world)
-            .map_err(|e| SimError::InvalidConfig(format!("invalid transit network: {e}")))?;
+            .map_err(|e| SimError::InvalidConfig(e.to_string()))?;
     }
     let monitor = Monitor {
         cancel,

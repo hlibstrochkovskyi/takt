@@ -1,13 +1,12 @@
 use super::optimizer::{Job, JobResult, RunOptimizerRequest};
 use super::simulation::{demand_config, RunSimRequest};
-use crate::binary::encode_roads_binary;
 use core_types::synthetic::build_grid_city;
 use core_types::MetersXY;
 use demand_gen::{generate_demand, DemandBrush};
 use serde_json::json;
 use sim_engine::{
-    encode_edge_loads_binary, encode_trajectories_binary, run_meso_simulation_with_transit,
-    SimConfig,
+    encode_edge_loads_binary, encode_roads_binary, encode_trajectories_binary,
+    run_meso_simulation_with_transit, SimConfig,
 };
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};

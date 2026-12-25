@@ -1,7 +1,6 @@
 //! Loading, importing and deleting cities, and what the map shows of them.
 
 use super::{in_background, text};
-use crate::binary::encode_roads_binary;
 use crate::state::AppState;
 use city_ingest::{
     ingest_from_overpass, ingest_from_pbf, CancelFlag, IngestError, IngestOptions, IngestOutput,
@@ -12,6 +11,7 @@ use core_types::synthetic::build_demo_sandbox_city;
 use core_types::{BBox, CityMeta, CityWorld, LonLat, StageTiming};
 use demand_gen::estimate_realistic_population;
 use serde::{Deserialize, Serialize};
+use sim_engine::encode_roads_binary;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;

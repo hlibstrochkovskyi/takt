@@ -2,7 +2,6 @@ use super::*;
 use crate::common::{SimConfig, SECONDS_PER_DAY};
 use crate::{
     compute_isochrone, encode_edge_loads_binary, encode_trajectories_binary, IsochroneMode,
-    LOADS_BIN_MAGIC, TRIPS_BIN_MAGIC, TRIPS_BIN_VERSION,
 };
 use core_types::synthetic::build_grid_city;
 use core_types::{AgentId, CityWorld, EdgeFlags, EdgeId, MetersXY, NodeId};
@@ -141,15 +140,15 @@ fn a_cordon_toll_reduces_car_use_and_results_export() {
     assert!(tolled.metrics.car_share_pct < free.metrics.car_share_pct - 3.0);
 
     let loads = encode_edge_loads_binary(&city, &tolled);
-    assert_eq!(loads[0..4], LOADS_BIN_MAGIC);
+    assert_eq!(&loads[..4], b"URTL");
     assert_eq!(loads.len() % 4, 0);
 
     assert!(!tolled.sampled_trajectories.is_empty());
     let trips = encode_trajectories_binary(&city, &tolled);
     let word = |at: usize| u32::from_le_bytes(trips[at..at + 4].try_into().unwrap());
-    assert_eq!(trips[0..4], TRIPS_BIN_MAGIC);
+    assert_eq!(&trips[..4], b"URTR");
     assert_eq!(trips.len() % 4, 0);
-    assert_eq!(word(4), TRIPS_BIN_VERSION);
+    assert_eq!(word(4), 2);
     let (count, ids_offset) = (word(8) as usize, word(32) as usize);
     assert!(ids_offset + count * 4 <= trips.len());
 }

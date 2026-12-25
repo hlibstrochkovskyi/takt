@@ -10,8 +10,7 @@ pub mod raptor;
 pub mod routing;
 
 pub use binary_export::{
-    encode_edge_loads_binary, encode_trajectories_binary, LOADS_BIN_MAGIC, LOADS_BIN_VERSION,
-    TRIPS_BIN_MAGIC, TRIPS_BIN_VERSION,
+    encode_edge_loads_binary, encode_roads_binary, encode_trajectories_binary,
 };
 pub use calibration::{
     calibrate_sim_parameters, compare_with_counts, geh_statistic, parse_traffic_counts_csv,
