@@ -1,4 +1,5 @@
-/// Fast, 100% deterministic SplitMix64 PRNG for cross-thread reproducible generation.
+/// SplitMix64 random number generator. Every traveller gets a stream of their own, so results do
+/// not depend on the number of threads.
 #[derive(Debug, Clone, Copy)]
 pub struct SplitMix64 {
     state: u64,
@@ -57,18 +58,61 @@ impl SplitMix64 {
     }
 }
 
-/// Samples an index from a strictly non-decreasing cumulative weight slice (`cdf`) using `u in [0, 1)`.
-/// Skips any leading zero-weight entries by finding the first cumulative sum strictly greater than `target`.
-#[inline]
-pub fn sample_cdf(cdf: &[f64], u: f64) -> usize {
-    if cdf.is_empty() {
-        return 0;
+/// Items that are drawn in proportion to their weight.
+#[derive(Debug, Clone)]
+pub struct Weighted<T> {
+    items: Vec<T>,
+    cumulative: Vec<f64>,
+}
+
+impl<T> Default for Weighted<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            cumulative: Vec::new(),
+        }
     }
-    let total = *cdf.last().unwrap();
-    if total <= 0.0 {
-        return 0;
+}
+
+impl<T: Copy> Weighted<T> {
+    /// Adds an item. Items without weight are ignored.
+    pub fn push(&mut self, item: T, weight: f64) {
+        if weight > 0.0 {
+            self.items.push(item);
+            self.cumulative.push(self.total() + weight);
+        }
     }
-    let target = (u.clamp(0.0, 0.999_999_999)) * total;
-    let idx = cdf.partition_point(|&v| v <= target);
-    idx.min(cdf.len() - 1)
+
+    pub fn total(&self) -> f64 {
+        self.cumulative.last().copied().unwrap_or(0.0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn draw(&self, rng: &mut SplitMix64) -> Option<T> {
+        let target = rng.next_f64() * self.total();
+        let i = self.cumulative.partition_point(|&sum| sum <= target);
+        self.items.get(i).or(self.items.last()).copied()
+    }
+
+    /// The items with their weights.
+    pub fn iter(&self) -> impl Iterator<Item = (T, f64)> + '_ {
+        let before = std::iter::once(0.0).chain(self.cumulative.iter().copied());
+        self.items
+            .iter()
+            .zip(self.cumulative.iter().zip(before))
+            .map(|(&item, (&sum, before))| (item, sum - before))
+    }
+}
+
+impl<T: Copy> FromIterator<(T, f64)> for Weighted<T> {
+    fn from_iter<I: IntoIterator<Item = (T, f64)>>(iter: I) -> Self {
+        let mut weighted = Self::default();
+        for (item, weight) in iter {
+            weighted.push(item, weight);
+        }
+        weighted
+    }
 }

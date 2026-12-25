@@ -1,9 +1,29 @@
+//! Homes, jobs and errands per junction, from buildings and points of interest.
+
 use crate::error::DemandError;
-use core_types::{AccessMask, BuildingUse, CityWorld, MetersXY, NodeId, PoiKind, RoadClass};
-use rstar::{PointDistance, RTree, RTreeObject, AABB};
+use core_types::{
+    AccessMask, BuildingRecord, BuildingUse, CityWorld, MetersXY, NodeId, PoiKind, PoiRecord,
+    RoadClass,
+};
+use rstar::primitives::GeomWithData;
+use rstar::RTree;
 use serde::{Deserialize, Serialize};
 
-/// Optional interactive sandbox brush allowing users to boost or inject population/jobs in a district.
+/// Residential floor area per resident as derived from OSM outlines and storeys. Fitted to the
+/// 2022 census in Darmstadt (500 m grid, R² 0.88). The same value gives 4 % too few residents in
+/// Frankfurt. Other countries can differ more.
+const FLOOR_AREA_PER_RESIDENT_M2: f64 = 80.0;
+/// Residents per junction where the buildings are not mapped.
+const RESIDENTS_PER_JUNCTION: f64 = 5.5;
+/// Buildings are assumed to be mapped if at least this share of the junctions has homes nearby.
+const MAPPED_HOMES_SHARE: f64 = 0.15;
+const MAPPED_JOBS_SHARE: f64 = 0.10;
+/// Largest distance between a building and the street it belongs to.
+const MAX_SNAP_M: f32 = 350.0;
+/// Floor area equivalent to one unit of the weight of a point of interest.
+const POI_FLOOR_AREA_M2: f64 = 500.0;
+
+/// Change of the demand in a district.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct DemandBrush {
     pub center: MetersXY,
@@ -14,435 +34,284 @@ pub struct DemandBrush {
     pub added_jobs: f32,
 }
 
+/// Attraction per node, in m² of floor area.
 #[derive(Debug, Clone)]
 pub struct NodeActivityWeights {
-    /// Routable road nodes participating in car/walk demand generation.
+    /// Nodes in the city that can be reached by car or on foot.
     pub routable_nodes: Vec<NodeId>,
-    /// Parallel to `graph.num_nodes()`: relative residential weight per road node.
     pub home_weight: Vec<f64>,
-    /// Parallel to `graph.num_nodes()`: relative workplace/education weight per road node.
     pub work_weight: Vec<f64>,
-    /// Parallel to `graph.num_nodes()`: relative retail/errand/leisure attraction weight per road node.
     pub errand_weight: Vec<f64>,
-    /// True if a node has at least one outgoing CAR edge.
-    pub is_car_node: Vec<bool>,
 }
 
-struct NodePoint {
-    node: NodeId,
-    xy: [f32; 2],
+/// What a building or a point of interest offers, in m² of floor area.
+#[derive(Debug, Clone, Copy, Default)]
+struct Offer {
+    home: f64,
+    work: f64,
+    errand: f64,
 }
 
-impl RTreeObject for NodePoint {
-    type Envelope = AABB<[f32; 2]>;
-    fn envelope(&self) -> Self::Envelope {
-        AABB::from_point(self.xy)
+impl Offer {
+    fn of_building(b: &BuildingRecord) -> Self {
+        // Floor area that counts at most, so that one exhibition hall does not outweigh a district,
+        // and how much of it serves as home, workplace and destination of errands.
+        let (most, home, work, errand) = match b.use_type {
+            BuildingUse::Residential => (120_000.0, 1.0, 0.0, 0.03),
+            // The census shows few residents in buildings with this guess.
+            BuildingUse::Mixed => (60_000.0, 0.15, 0.45, 0.35),
+            BuildingUse::Office => (75_000.0, 0.0, 1.35, 0.15),
+            BuildingUse::Commercial => (40_000.0, 0.0, 0.85, 0.70),
+            BuildingUse::Retail => (45_000.0, 0.0, 0.55, 1.45),
+            BuildingUse::Industrial => (28_000.0, 0.0, 0.32, 0.0),
+            BuildingUse::Education => (60_000.0, 0.0, 1.15, 0.35),
+            BuildingUse::Healthcare => (60_000.0, 0.0, 0.95, 0.80),
+            BuildingUse::Civic => (50_000.0, 0.0, 0.80, 0.65),
+            BuildingUse::Unknown => (35_000.0, 0.25, 0.25, 0.12),
+            BuildingUse::Outbuilding => return Self::default(),
+        };
+        let floor_area = b.footprint_area_m2 as f64 * b.levels.max(1.0) as f64;
+        let floor_area = floor_area.min(most);
+        Self {
+            home: home * floor_area,
+            work: work * floor_area,
+            errand: errand * floor_area,
+        }
+    }
+
+    fn of_poi(poi: &PoiRecord) -> Self {
+        let (work, errand) = match poi.kind {
+            PoiKind::OfficeCluster | PoiKind::University | PoiKind::School => (1.5, 0.3),
+            PoiKind::TransitHub => (1.8, 1.6),
+            PoiKind::Hospital | PoiKind::Airport => (1.2, 1.0),
+            PoiKind::Mall | PoiKind::Stadium | PoiKind::Park | PoiKind::Other => (0.4, 1.4),
+        };
+        let floor_area = poi.weight as f64 * POI_FLOOR_AREA_M2;
+        Self {
+            home: 0.0,
+            work: work * floor_area,
+            errand: errand * floor_area,
+        }
     }
 }
 
-impl PointDistance for NodePoint {
-    fn distance_2(&self, point: &[f32; 2]) -> f32 {
-        let dx = self.xy[0] - point[0];
-        let dy = self.xy[1] - point[1];
-        dx * dx + dy * dy
-    }
-}
-
-/// Estimates a realistic resident population for the loaded city bbox by blending OSM residential
-/// gross floor area (`footprint_m2 * levels / 38 m²/person`) with road-network density when OSM
-/// building coverage is partial, clamped to sensible urban densities (`1,500 .. 16,000 / km²`).
+/// Residents of the city according to its buildings, in steps of 5,000.
 pub fn estimate_realistic_population(world: &CityWorld) -> u32 {
-    let area_km2 = world.meta.area_km2.max(0.25);
-
-    // 1. Accumulate residential-equivalent gross floor area (GFA) inside the user bbox
-    let mut res_gfa_m2 = 0.0f64;
-    let mut total_footprint_m2 = 0.0f64;
-    for b in &world.buildings {
-        let ll = world.meta.proj.to_lon_lat(b.centroid);
-        if !world.meta.bbox.contains(ll) {
-            continue;
+    let residents = match Junctions::find(world) {
+        Ok(junctions) => {
+            let weights = junctions.offers(world);
+            if junctions.share_with(&weights.home_weight) >= MAPPED_HOMES_SHARE {
+                weights.home_weight.iter().sum::<f64>() / FLOOR_AREA_PER_RESIDENT_M2
+            } else {
+                junctions.routable.len() as f64 * RESIDENTS_PER_JUNCTION
+            }
         }
-        let fp = (b.footprint_area_m2 as f64).clamp(15.0, 25_000.0);
-        total_footprint_m2 += fp;
-        let gfa = (fp * (b.levels.max(1.0) as f64)).min(120_000.0);
-        match b.use_type {
-            BuildingUse::Residential => res_gfa_m2 += gfa,
-            BuildingUse::Mixed => res_gfa_m2 += gfa * 0.45,
-            BuildingUse::Unknown => res_gfa_m2 += gfa * 0.26,
-            _ => {}
-        }
-    }
-
-    // Coverage ratio: typical European urban fabric has 12–35% ground footprint coverage
-    let coverage = (total_footprint_m2 / (area_km2 * 1_000_000.0)).clamp(0.0, 0.6);
-    let gfa_confidence = ((coverage - 0.03) / 0.14).clamp(0.0, 1.0);
-    // ~52 m² gross residential floor area per resident (accounts for walls, circulation,
-    // ground-floor retail, and bbox-based footprint overestimation in cached bundles).
-    let gfa_pop = res_gfa_m2 / 52.0;
-
-    // 2. Road-network density fallback (count ONLY nodes inside the user bbox, excluding ingest buffer)
-    let mut in_bbox_nodes = 0usize;
-    for &xy in &world.graph.node_xy {
-        if world.meta.bbox.contains(world.meta.proj.to_lon_lat(xy)) {
-            in_bbox_nodes += 1;
-        }
-    }
-    let nodes_per_km2 = (in_bbox_nodes as f64) / area_km2;
-    let road_density_per_km2 = (nodes_per_km2 * 5.2).clamp(1_800.0, 7_500.0);
-    let road_pop = road_density_per_km2 * area_km2;
-
-    let blended_density = (gfa_confidence * (gfa_pop / area_km2)
-        + (1.0 - gfa_confidence) * (road_pop / area_km2))
-        .clamp(1_500.0, 9_500.0);
-    let clamped = (blended_density * area_km2).clamp(5_000.0, 2_000_000.0);
-
-    // Round cleanly to nearest 5,000 for crisp UI slider display
-    (((clamped / 5_000.0).round() as u32) * 5_000).clamp(5_000, 2_000_000)
+        Err(_) => 0.0,
+    };
+    (((residents / 5_000.0).round() as u32) * 5_000).clamp(5_000, 2_000_000)
 }
 
-/// Computes per-road-node residential, workplace, and errand weights from OSM buildings, POIs,
-/// and optional user `DemandBrush` overrides, with automatic road-network fallback when buildings are sparse.
-pub fn compute_node_weights(
-    world: &CityWorld,
-    brushes: &[DemandBrush],
-) -> Result<NodeActivityWeights, DemandError> {
-    let base_pop = estimate_realistic_population(world).max(1_000);
-    compute_node_weights_for_population(world, brushes, base_pop)
-}
-
-/// Computes per-road-node activity weights with brush additive increments scaled precisely
-/// to the city's natural weight per resident (`natural_home_sum / base_pop`), applying all
-/// multipliers commutatively before additive increments so brush order never alters OD results.
+/// Weights with the changes of `brushes`. Added residents and jobs are relative to
+/// `base_population`, the population without them.
 pub fn compute_node_weights_for_population(
     world: &CityWorld,
     brushes: &[DemandBrush],
     base_population: u32,
 ) -> Result<NodeActivityWeights, DemandError> {
-    let n = world.graph.num_nodes();
-    if n == 0 {
-        return Err(DemandError::NoRoutableNodes);
+    let junctions = Junctions::find(world)?;
+    let mut weights = junctions.offers(world);
+    junctions.fill_unmapped_areas(world, &mut weights);
+    apply_brushes(world, brushes, base_population, &mut weights);
+    Ok(weights)
+}
+
+/// Junctions within the city.
+struct Junctions {
+    routable: Vec<NodeId>,
+    /// Those that demand is attached to: with car access if there are any, so that every mode is
+    /// possible.
+    targets: Vec<NodeId>,
+}
+
+impl Junctions {
+    fn find(world: &CityWorld) -> Result<Self, DemandError> {
+        let graph = &world.graph;
+        let n = graph.num_nodes();
+        let (mut car_out, mut car_in) = (vec![false; n], vec![false; n]);
+        let mut walk = vec![false; n];
+        for (e, access) in graph.edge_access.iter().enumerate() {
+            let from = graph.edge_sources[e].as_usize();
+            let to = graph.edge_targets[e].as_usize();
+            if access.contains(AccessMask::CAR) {
+                car_out[from] = true;
+                car_in[to] = true;
+            }
+            if access.contains(AccessMask::WALK) {
+                walk[from] = true;
+                walk[to] = true;
+            }
+        }
+        let has_car = |node: &NodeId| car_out[node.as_usize()] && car_in[node.as_usize()];
+        let routable: Vec<NodeId> = (0..n as u32)
+            .map(NodeId::new)
+            .filter(|node| has_car(node) || walk[node.as_usize()])
+            .filter(|node| in_city(world, graph.node_xy[node.as_usize()]))
+            .collect();
+        if routable.is_empty() {
+            return Err(DemandError::NoRoutableNodes);
+        }
+        let mut targets: Vec<NodeId> = routable.iter().copied().filter(has_car).collect();
+        if targets.is_empty() {
+            targets.clone_from(&routable);
+        }
+        Ok(Self { routable, targets })
     }
 
-    // Identify car-routable and walk-routable nodes (prefer snapping demand to nodes that have
-    // both outgoing and incoming connectivity inside the user's bbox!)
-    let mut has_car_out = vec![false; n];
-    let mut has_car_in = vec![false; n];
-    let mut has_walk = vec![false; n];
-    let mut node_best_class = vec![RoadClass::Track; n];
-
-    for e in 0..world.graph.num_edges() {
-        let u = world.graph.edge_sources[e].as_usize();
-        let v = world.graph.edge_targets[e].as_usize();
-        let acc = world.graph.edge_access[e];
-        let rc = world.graph.edge_road_class[e];
-        if acc.contains(AccessMask::CAR) {
-            has_car_out[u] = true;
-            has_car_in[v] = true;
-        }
-        if acc.contains(AccessMask::WALK) {
-            has_walk[u] = true;
-            has_walk[v] = true;
-        }
-        if rc < node_best_class[u] {
-            node_best_class[u] = rc;
-        }
-        if rc < node_best_class[v] {
-            node_best_class[v] = rc;
-        }
-    }
-
-    let is_car_node: Vec<bool> = (0..n).map(|i| has_car_out[i] && has_car_in[i]).collect();
-
-    // Prefer snapping buildings to car+walk nodes inside user_bbox; fall back to any routable node
-    let mut snap_points = Vec::new();
-    let mut routable_nodes = Vec::new();
-    for i in 0..n {
-        if !is_car_node[i] && !has_walk[i] {
-            continue;
-        }
-        let xy = world.graph.node_xy[i];
-        let ll = world.meta.proj.to_lon_lat(xy);
-        if !world.meta.bbox.contains(ll) {
-            continue;
-        }
-        let nid = NodeId::new(i as u32);
-        routable_nodes.push(nid);
-        // Prefer car-connected nodes as snapping targets for buildings so trips can use either Car or Walk
-        if is_car_node[i] {
-            snap_points.push(NodePoint {
-                node: nid,
-                xy: [xy.x, xy.y],
-            });
-        }
-    }
-
-    if snap_points.is_empty() {
-        for &nid in &routable_nodes {
-            let xy = world.graph.node_xy[nid.as_usize()];
-            snap_points.push(NodePoint {
-                node: nid,
-                xy: [xy.x, xy.y],
-            });
-        }
-    }
-    if routable_nodes.is_empty() || snap_points.is_empty() {
-        return Err(DemandError::NoRoutableNodes);
-    }
-
-    let snap_tree = RTree::bulk_load(snap_points);
-
-    let mut home_weight = vec![0.0f64; n];
-    let mut work_weight = vec![0.0f64; n];
-    let mut errand_weight = vec![0.0f64; n];
-
-    // 1. Accumulate building floor-area weights onto nearest snapped road node
-    for b in &world.buildings {
-        let ll = world.meta.proj.to_lon_lat(b.centroid);
-        if !world.meta.bbox.contains(ll) {
-            continue;
-        }
-        let Some(nearest) = snap_tree.nearest_neighbor(&[b.centroid.x, b.centroid.y]) else {
-            continue;
+    /// Adds up buildings and points of interest at the nearest junction.
+    fn offers(&self, world: &CityWorld) -> NodeActivityWeights {
+        let n = world.graph.num_nodes();
+        let mut weights = NodeActivityWeights {
+            routable_nodes: self.routable.clone(),
+            home_weight: vec![0.0; n],
+            work_weight: vec![0.0; n],
+            errand_weight: vec![0.0; n],
         };
-        if nearest.distance_2(&[b.centroid.x, b.centroid.y]) > 350.0 * 350.0 {
-            continue;
-        }
-        let idx = nearest.node.as_usize();
-        // Effective gross floor area capped by building typology so single giant warehouses /
-        // exhibition halls (e.g. trade fair halls) don't overpower dense multi-block downtown cores.
-        let raw_gfa = (b.footprint_area_m2 as f64) * (b.levels.max(1.0) as f64);
-        let gfa = raw_gfa.min(120_000.0);
-
-        match b.use_type {
-            BuildingUse::Residential => {
-                home_weight[idx] += gfa * 1.0;
-                errand_weight[idx] += gfa * 0.03;
-            }
-            BuildingUse::Mixed => {
-                home_weight[idx] += gfa * 0.55;
-                work_weight[idx] += gfa.min(60_000.0) * 0.45;
-                errand_weight[idx] += gfa.min(60_000.0) * 0.35;
-            }
-            BuildingUse::Office => {
-                work_weight[idx] += gfa.min(75_000.0) * 1.35;
-                errand_weight[idx] += gfa.min(60_000.0) * 0.18;
-            }
-            BuildingUse::Commercial => {
-                let eff = gfa.min(40_000.0);
-                work_weight[idx] += eff * 0.85;
-                errand_weight[idx] += eff * 0.70;
-            }
-            BuildingUse::Retail => {
-                let eff = gfa.min(45_000.0);
-                work_weight[idx] += eff * 0.55;
-                errand_weight[idx] += eff * 1.45;
-            }
-            BuildingUse::Industrial => {
-                work_weight[idx] += gfa.min(28_000.0) * 0.32;
-            }
-            BuildingUse::Education => {
-                work_weight[idx] += gfa.min(60_000.0) * 1.15;
-                errand_weight[idx] += gfa.min(60_000.0) * 0.35;
-            }
-            BuildingUse::Healthcare => {
-                work_weight[idx] += gfa.min(60_000.0) * 0.95;
-                errand_weight[idx] += gfa.min(60_000.0) * 0.80;
-            }
-            BuildingUse::Civic => {
-                work_weight[idx] += gfa.min(50_000.0) * 0.80;
-                errand_weight[idx] += gfa.min(50_000.0) * 0.65;
-            }
-            BuildingUse::Outbuilding => {}
-            BuildingUse::Unknown => {
-                home_weight[idx] += gfa.min(50_000.0) * 0.50;
-                work_weight[idx] += gfa.min(35_000.0) * 0.25;
-                errand_weight[idx] += gfa.min(35_000.0) * 0.12;
-            }
-        }
-    }
-
-    // 2. Accumulate POI attraction weights (works even when building polygons are missing!)
-    for poi in &world.pois {
-        let ll = world.meta.proj.to_lon_lat(poi.xy);
-        if !world.meta.bbox.contains(ll) {
-            continue;
-        }
-        let Some(nearest) = snap_tree.nearest_neighbor(&[poi.xy.x, poi.xy.y]) else {
-            continue;
-        };
-        if nearest.distance_2(&[poi.xy.x, poi.xy.y]) > 350.0 * 350.0 {
-            continue;
-        }
-        let idx = nearest.node.as_usize();
-        let w = (poi.weight as f64) * 500.0;
-        match poi.kind {
-            PoiKind::OfficeCluster | PoiKind::University | PoiKind::School => {
-                work_weight[idx] += w * 1.5;
-                errand_weight[idx] += w * 0.3;
-            }
-            PoiKind::TransitHub => {
-                work_weight[idx] += w * 1.8;
-                errand_weight[idx] += w * 1.6;
-            }
-            PoiKind::Hospital | PoiKind::Airport => {
-                work_weight[idx] += w * 1.2;
-                errand_weight[idx] += w * 1.0;
-            }
-            PoiKind::Mall | PoiKind::Stadium | PoiKind::Park | PoiKind::Other => {
-                work_weight[idx] += w * 0.4;
-                errand_weight[idx] += w * 1.4;
-            }
-        }
-    }
-
-    // 3. Sparse-building coverage fallback: if <15% of car-routable nodes received building
-    // weights (e.g. only downtown is mapped in OSM), blend road-hierarchy weights onto unweighted nodes!
-    let car_node_count = routable_nodes
-        .iter()
-        .filter(|nid| is_car_node[nid.as_usize()])
-        .count()
-        .max(1);
-    let weighted_home_nodes = routable_nodes
-        .iter()
-        .filter(|nid| home_weight[nid.as_usize()] > 0.0)
-        .count();
-    let weighted_work_nodes = routable_nodes
-        .iter()
-        .filter(|nid| work_weight[nid.as_usize()] > 0.0)
-        .count();
-    let sparse_home = (weighted_home_nodes as f64 / car_node_count as f64) < 0.15;
-    let sparse_work = (weighted_work_nodes as f64 / car_node_count as f64) < 0.10;
-
-    if sparse_home || sparse_work {
-        let any_car_nodes = routable_nodes.iter().any(|nid| is_car_node[nid.as_usize()]);
-        let mut max_r = 1.0f32;
-        for &nid in &routable_nodes {
-            let xy = world.graph.node_xy[nid.as_usize()];
-            let r = (xy.x * xy.x + xy.y * xy.y).sqrt();
-            if r > max_r {
-                max_r = r;
-            }
-        }
-        // Scale fallback weights relative to median existing node weight so mapped downtown stays dominant
-        let mean_home = if weighted_home_nodes > 0 {
-            home_weight.iter().sum::<f64>() / (weighted_home_nodes as f64)
-        } else {
-            250.0
-        };
-        let mean_work = if weighted_work_nodes > 0 {
-            work_weight.iter().sum::<f64>() / (weighted_work_nodes as f64)
-        } else {
-            250.0
-        };
-        let fallback_home_unit = (mean_home * 0.35).clamp(50.0, 1500.0);
-        let fallback_work_unit = (mean_work * 0.30).clamp(50.0, 1500.0);
-
-        for &nid in &routable_nodes {
-            let idx = nid.as_usize();
-            if any_car_nodes && !is_car_node[idx] {
+        let points = self.targets.iter().map(|&node| {
+            let xy = world.graph.node_xy[node.as_usize()];
+            GeomWithData::new([xy.x, xy.y], node)
+        });
+        let index = RTree::bulk_load(points.collect());
+        let buildings = world
+            .buildings
+            .iter()
+            .map(|b| (b.centroid, Offer::of_building(b)));
+        let pois = world.pois.iter().map(|p| (p.xy, Offer::of_poi(p)));
+        for (at, offer) in buildings.chain(pois).filter(|(at, _)| in_city(world, *at)) {
+            let Some(nearest) = index.nearest_neighbor(&[at.x, at.y]) else {
                 continue;
+            };
+            let [x, y] = *nearest.geom();
+            if at.distance_to(MetersXY::new(x, y)) <= MAX_SNAP_M {
+                let i = nearest.data.as_usize();
+                weights.home_weight[i] += offer.home;
+                weights.work_weight[i] += offer.work;
+                weights.errand_weight[i] += offer.errand;
             }
-            let xy = world.graph.node_xy[idx];
-            let norm_r = ((xy.x * xy.x + xy.y * xy.y).sqrt() / max_r).clamp(0.0, 1.0) as f64;
-            let rc = node_best_class[idx];
-            if sparse_home && home_weight[idx] <= 0.0 {
-                let street_mult = match rc {
+        }
+        weights
+    }
+
+    /// Share of the junctions that have some weight.
+    fn share_with(&self, weight: &[f64]) -> f64 {
+        let with = self
+            .targets
+            .iter()
+            .filter(|n| weight[n.as_usize()] > 0.0)
+            .count();
+        with as f64 / self.targets.len() as f64
+    }
+
+    /// Guesses homes and jobs from the streets if most buildings are missing in OSM. Mapped
+    /// districts keep more weight.
+    fn fill_unmapped_areas(&self, world: &CityWorld, weights: &mut NodeActivityWeights) {
+        let no_homes = self.share_with(&weights.home_weight) < MAPPED_HOMES_SHARE;
+        let no_jobs = self.share_with(&weights.work_weight) < MAPPED_JOBS_SHARE;
+        if !no_homes && !no_jobs {
+            return;
+        }
+        let typical = |weight: &[f64]| {
+            let known = weight.iter().filter(|&&w| w > 0.0).count();
+            (weight.iter().sum::<f64>() / known.max(1) as f64).clamp(150.0, 4_500.0) / 3.0
+        };
+        let home_unit = typical(&weights.home_weight);
+        let work_unit = typical(&weights.work_weight);
+        let class = best_road_class(world);
+        let radius = |node: &NodeId| {
+            world.graph.node_xy[node.as_usize()].distance_to(MetersXY::new(0.0, 0.0)) as f64
+        };
+        let city_radius = self.targets.iter().map(radius).fold(1.0, f64::max);
+        for node in &self.targets {
+            let i = node.as_usize();
+            let r = radius(node) / city_radius;
+            if no_homes && weights.home_weight[i] <= 0.0 {
+                let street = match class[i] {
                     RoadClass::Residential | RoadClass::LivingStreet => 2.2,
                     RoadClass::Tertiary => 1.5,
                     RoadClass::Secondary => 1.0,
                     _ => 0.3,
                 };
-                home_weight[idx] += street_mult * (0.4 + 0.8 * norm_r) * fallback_home_unit;
+                weights.home_weight[i] = street * (0.4 + 0.8 * r) * home_unit;
             }
-            if sparse_work && work_weight[idx] <= 0.0 {
-                let street_mult = match rc {
+            if no_jobs && weights.work_weight[i] <= 0.0 {
+                let street = match class[i] {
                     RoadClass::Primary => 2.5,
                     RoadClass::Secondary => 1.8,
                     RoadClass::Tertiary => 1.0,
                     _ => 0.3,
                 };
-                let center_bias = (-2.2 * norm_r * norm_r).exp();
-                work_weight[idx] += street_mult * (0.25 + 1.5 * center_bias) * fallback_work_unit;
+                weights.work_weight[i] = street * (0.25 + 1.5 * (-2.2 * r * r).exp()) * work_unit;
             }
-            if errand_weight[idx] <= 0.0 {
-                errand_weight[idx] += 20.0;
+            if weights.errand_weight[i] <= 0.0 {
+                weights.errand_weight[i] =
+                    0.5 * weights.work_weight[i] + 0.1 * weights.home_weight[i];
             }
         }
     }
+}
 
-    // Ensure errand_weight is non-zero wherever work_weight exists
-    let total_errand: f64 = errand_weight.iter().sum();
-    if total_errand < 1e-3 {
-        for i in 0..n {
-            errand_weight[i] = work_weight[i] * 0.5 + home_weight[i] * 0.1;
+fn in_city(world: &CityWorld, at: MetersXY) -> bool {
+    world.meta.bbox.contains(world.meta.proj.to_lon_lat(at))
+}
+
+/// Most important road at each node.
+fn best_road_class(world: &CityWorld) -> Vec<RoadClass> {
+    let graph = &world.graph;
+    let mut best = vec![RoadClass::Track; graph.num_nodes()];
+    for (e, &class) in graph.edge_road_class.iter().enumerate() {
+        for node in [graph.edge_sources[e], graph.edge_targets[e]] {
+            let best = &mut best[node.as_usize()];
+            *best = (*best).min(class);
         }
     }
+    best
+}
 
-    // 4. Apply user interactive DemandBrush overrides COMMUTATIVELY (order-independent!):
-    //    First compute the natural total weight per resident/job so `added_residents` / `added_jobs`
-    //    produce the exact intended share of city demand regardless of building tag density;
-    //    then apply the product of all multipliers to base weights, and finally add all increments.
-    if !brushes.is_empty() {
-        let base_pop_f = (base_population.max(1_000)) as f64;
-        let nat_home_sum: f64 = home_weight.iter().sum::<f64>().max(1.0);
-        let nat_work_sum: f64 = work_weight.iter().sum::<f64>().max(1.0);
-        let home_unit = nat_home_sum / base_pop_f;
-        let work_unit = nat_work_sum / base_pop_f;
-
-        let mut home_mult_acc = vec![1.0f64; n];
-        let mut work_mult_acc = vec![1.0f64; n];
-        let mut home_add_acc = vec![0.0f64; n];
-        let mut work_add_acc = vec![0.0f64; n];
-
-        for brush in brushes {
-            let r2 = (brush.radius_m.max(10.0)) * (brush.radius_m.max(10.0));
-            let mut affected = Vec::new();
-            for &nid in &routable_nodes {
-                let xy = world.graph.node_xy[nid.as_usize()];
-                let dx = xy.x - brush.center.x;
-                let dy = xy.y - brush.center.y;
-                let d2 = dx * dx + dy * dy;
-                if d2 <= r2 {
-                    let falloff = (1.0 - d2 / r2).max(0.05) as f64;
-                    affected.push((nid.as_usize(), falloff));
-                }
-            }
-            if affected.is_empty() {
-                continue;
-            }
-            let sum_f: f64 = affected.iter().map(|&(_, f)| f).sum();
-            for (idx, falloff) in affected {
-                let share = falloff / sum_f;
-                if brush.residents_multiplier >= 0.0
-                    && (brush.residents_multiplier - 1.0).abs() > 1e-4
-                {
-                    let m = 1.0 + ((brush.residents_multiplier as f64) - 1.0) * falloff;
-                    home_mult_acc[idx] *= m.max(0.0);
-                }
-                if brush.jobs_multiplier >= 0.0 && (brush.jobs_multiplier - 1.0).abs() > 1e-4 {
-                    let m = 1.0 + ((brush.jobs_multiplier as f64) - 1.0) * falloff;
-                    work_mult_acc[idx] *= m.max(0.0);
-                }
-                if brush.added_residents > 0.0 {
-                    home_add_acc[idx] += (brush.added_residents as f64) * home_unit * share;
-                }
-                if brush.added_jobs > 0.0 {
-                    work_add_acc[idx] += (brush.added_jobs as f64) * work_unit * share;
-                }
-            }
-        }
-
-        for i in 0..n {
-            home_weight[i] = home_weight[i] * home_mult_acc[i] + home_add_acc[i];
-            work_weight[i] = work_weight[i] * work_mult_acc[i] + work_add_acc[i];
+/// Multiplies and then adds, so that the order of the brushes does not matter. Changes are
+/// strongest at the centre of a brush.
+fn apply_brushes(
+    world: &CityWorld,
+    brushes: &[DemandBrush],
+    base_population: u32,
+    weights: &mut NodeActivityWeights,
+) {
+    let per_person =
+        |weight: &[f64]| weight.iter().sum::<f64>().max(1.0) / base_population.max(1_000) as f64;
+    let home_unit = per_person(&weights.home_weight);
+    let work_unit = per_person(&weights.work_weight);
+    let mut added = Vec::new();
+    for brush in brushes {
+        let r2 = brush.radius_m.max(10.0).powi(2);
+        let affected: Vec<(usize, f64)> = weights
+            .routable_nodes
+            .iter()
+            .filter_map(|node| {
+                let d2 = world.graph.node_xy[node.as_usize()].distance_sq(brush.center);
+                (d2 <= r2).then(|| (node.as_usize(), (1.0 - d2 / r2).max(0.05) as f64))
+            })
+            .collect();
+        let total: f64 = affected.iter().map(|&(_, strength)| strength).sum();
+        for (i, strength) in affected {
+            let factor = |multiplier: f32| 1.0 + (multiplier.max(0.0) as f64 - 1.0) * strength;
+            weights.home_weight[i] *= factor(brush.residents_multiplier);
+            weights.work_weight[i] *= factor(brush.jobs_multiplier);
+            let share = strength / total;
+            let homes = brush.added_residents.max(0.0) as f64 * home_unit * share;
+            let jobs = brush.added_jobs.max(0.0) as f64 * work_unit * share;
+            added.push((i, homes, jobs));
         }
     }
-
-    Ok(NodeActivityWeights {
-        routable_nodes,
-        home_weight,
-        work_weight,
-        errand_weight,
-        is_car_node,
-    })
+    for (i, homes, jobs) in added {
+        weights.home_weight[i] += homes;
+        weights.work_weight[i] += jobs;
+    }
 }

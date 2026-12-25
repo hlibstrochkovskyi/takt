@@ -1,9 +1,12 @@
-use crate::od_model::{H3Zone, TripTable};
+use crate::trips::Synthesis;
+use crate::zones::Zone;
 use core_types::MetersXY;
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
-/// Per-H3-zone demand summary for 3D hex heatmaps and optimizer hub selection.
+/// Demand of one zone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct H3ZoneSummary {
     pub zone_idx: u16,
@@ -16,7 +19,7 @@ pub struct H3ZoneSummary {
     pub daily_arrivals: u32,
 }
 
-/// Top aggregated origin-to-destination demand corridor (Desire Line).
+/// Trips from one zone to another.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesireLine {
     pub from_zone: u16,
@@ -35,92 +38,62 @@ pub struct DemandPatterns {
     pub top_desire_lines: Vec<DesireLine>,
 }
 
-/// Extracts H3 zone demand distributions and top-K Desire Line corridors from synthesized trips.
-pub fn extract_demand_patterns(
-    zones: &[H3Zone],
-    trips: &TripTable,
-    zone_residents: &[u32],
-    zone_jobs: &[u32],
-    max_desire_lines: usize,
-) -> DemandPatterns {
-    let z_count = zones.len();
+/// Shorter relations are of no interest for public transport.
+const MIN_DISTANCE_M: f32 = 350.0;
+const AM_PEAK_S: Range<u32> = 6 * 3600..10 * 3600;
+const PM_PEAK_S: Range<u32> = 15 * 3600..19 * 3600;
+
+/// Adds up the trips of each zone and lists the `max_lines` busiest relations between zones.
+pub(crate) fn extract(zones: &[Zone], synthesis: &Synthesis, max_lines: usize) -> DemandPatterns {
+    let trips = &synthesis.trips;
     let scale = trips.agent_scale.max(1) as u32;
-    let mut departures = vec![0u32; z_count];
-    let mut arrivals = vec![0u32; z_count];
-
-    // Key: (origin_zone, dest_zone) -> (daily, am_peak, pm_peak)
-    let mut od_counts: BTreeMap<(u16, u16), (u32, u32, u32)> = BTreeMap::new();
-
+    let mut summaries: Vec<H3ZoneSummary> = zones
+        .iter()
+        .zip(0..)
+        .map(|(zone, i)| H3ZoneSummary {
+            zone_idx: i,
+            h3_index: zone.cell.to_string(),
+            center_xy: zone.center_xy,
+            ring_xy: zone.ring_xy.clone(),
+            residents: synthesis.residents[i as usize],
+            jobs: synthesis.jobs[i as usize],
+            daily_departures: 0,
+            daily_arrivals: 0,
+        })
+        .collect();
+    let mut relations: BTreeMap<(u16, u16), DesireLine> = BTreeMap::new();
     for i in 0..trips.len() {
-        let oz = trips.origin_zone[i];
-        let dz = trips.dest_zone[i];
-        let dep = trips.departure_s[i];
-        departures[oz as usize] = departures[oz as usize].saturating_add(scale);
-        arrivals[dz as usize] = arrivals[dz as usize].saturating_add(scale);
-
-        if oz == dz {
-            continue;
+        let (from, to) = (trips.origin_zone[i], trips.dest_zone[i]);
+        summaries[from as usize].daily_departures += scale;
+        summaries[to as usize].daily_arrivals += scale;
+        let (from_xy, to_xy) = (zones[from as usize].center_xy, zones[to as usize].center_xy);
+        let line = relations.entry((from, to)).or_insert_with(|| DesireLine {
+            from_zone: from,
+            to_zone: to,
+            from_xy,
+            to_xy,
+            distance_m: from_xy.distance_to(to_xy),
+            daily_trips: 0,
+            am_peak_trips: 0,
+            pm_peak_trips: 0,
+        });
+        line.daily_trips += scale;
+        if AM_PEAK_S.contains(&trips.departure_s[i]) {
+            line.am_peak_trips += scale;
         }
-        let is_am = (6 * 3600..10 * 3600).contains(&dep);
-        let is_pm = (15 * 3600 + 1800..19 * 3600 + 1800).contains(&dep);
-        let entry = od_counts.entry((oz, dz)).or_insert((0, 0, 0));
-        entry.0 = entry.0.saturating_add(scale);
-        if is_am {
-            entry.1 = entry.1.saturating_add(scale);
-        }
-        if is_pm {
-            entry.2 = entry.2.saturating_add(scale);
+        if PM_PEAK_S.contains(&trips.departure_s[i]) {
+            line.pm_peak_trips += scale;
         }
     }
-
-    let zone_summaries: Vec<H3ZoneSummary> = zones
-        .iter()
-        .enumerate()
-        .map(|(idx, z)| H3ZoneSummary {
-            zone_idx: z.zone_idx,
-            h3_index: z.cell.to_string(),
-            center_xy: z.center_xy,
-            ring_xy: z.ring_xy.clone(),
-            residents: zone_residents[idx],
-            jobs: zone_jobs[idx],
-            daily_departures: departures[idx],
-            daily_arrivals: arrivals[idx],
-        })
+    let mut lines: Vec<DesireLine> = relations
+        .into_values()
+        .filter(|line| line.distance_m >= MIN_DISTANCE_M)
         .collect();
-
-    let mut lines: Vec<DesireLine> = od_counts
-        .into_iter()
-        .filter_map(|((oz, dz), (daily, am, pm))| {
-            let from_xy = zones[oz as usize].center_xy;
-            let to_xy = zones[dz as usize].center_xy;
-            let distance_m = from_xy.distance_to(to_xy);
-            if distance_m < 350.0 {
-                return None;
-            }
-            Some(DesireLine {
-                from_zone: oz,
-                to_zone: dz,
-                from_xy,
-                to_xy,
-                distance_m,
-                daily_trips: daily,
-                am_peak_trips: am,
-                pm_peak_trips: pm,
-            })
-        })
-        .collect();
-
-    // Deterministic sort by (daily_trips DESC, from_zone ASC, to_zone ASC)
-    lines.sort_by(|a, b| {
-        b.daily_trips
-            .cmp(&a.daily_trips)
-            .then_with(|| a.from_zone.cmp(&b.from_zone))
-            .then_with(|| a.to_zone.cmp(&b.to_zone))
-    });
-    lines.truncate(max_desire_lines);
-
+    // The sort is stable, so equally busy relations stay in the order of their zones.
+    lines.sort_by_key(|line| Reverse(line.daily_trips));
+    lines.truncate(max_lines);
     DemandPatterns {
-        zones: zone_summaries,
+        zones: summaries,
         top_desire_lines: lines,
     }
 }
