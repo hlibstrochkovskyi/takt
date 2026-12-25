@@ -181,7 +181,7 @@ fn transit_attracts_drivers_and_extends_the_reach() {
     let after =
         run_meso_simulation_with_transit(&city, &demand, Some(&net), &config(3), None, None)
             .unwrap();
-    assert!(after.metrics.transit_share_pct > 2.0, "{:?}", after.metrics);
+    assert!(after.metrics.transit_share_pct > 2.5, "{:?}", after.metrics);
     assert!(after.metrics.car_share_pct < before.metrics.car_share_pct);
     assert!(!after.transit_trajectories.is_empty());
 

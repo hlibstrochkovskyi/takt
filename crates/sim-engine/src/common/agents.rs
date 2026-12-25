@@ -1,10 +1,7 @@
-use super::{ParkingDensityGrid, VOT_CLASS_MULTS};
+use super::{ParkingDensityGrid, SimConfig, VOT_CLASS_MULTS};
 use core_types::CityWorld;
 use demand_gen::{DemandModel, SplitMix64, TripKind};
 use rayon::prelude::*;
-
-/// Share of residents who consider cycling an everyday option.
-const BIKE_AVAILABILITY: f32 = 0.42;
 
 /// Stable properties of one traveller, shared by the full simulation and the fast evaluator.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,7 +23,7 @@ impl AgentTraits {
         world: &CityWorld,
         demand: &DemandModel,
         parking: &ParkingDensityGrid,
-        seed: u64,
+        config: &SimConfig,
     ) -> Vec<Self> {
         let trips = &demand.trips;
         let agents = trips.agent_id.iter().map(|a| a.as_usize() + 1).max();
@@ -38,7 +35,8 @@ impl AgentTraits {
             .into_par_iter()
             .enumerate()
             .map(|(agent, first)| {
-                let draw = |stream| SplitMix64::derived(seed, agent as u64, stream).next_f32();
+                let draw =
+                    |stream| SplitMix64::derived(config.seed, agent as u64, stream).next_f32();
                 let vot_class = (draw(0x707C_0001) * VOT_CLASS_MULTS.len() as f32) as u8;
                 let external = first.is_some_and(|ti| {
                     matches!(
@@ -58,7 +56,7 @@ impl AgentTraits {
                 Self {
                     external,
                     has_car: draw(0xCA40_0001) < parking.car_availability(home),
-                    has_bike: draw(0xB1CE_0001) < BIKE_AVAILABILITY,
+                    has_bike: draw(0xB1CE_0001) < config.bike_availability,
                     vot_class,
                 }
             })

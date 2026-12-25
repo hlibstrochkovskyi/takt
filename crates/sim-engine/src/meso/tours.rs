@@ -53,7 +53,7 @@ impl Schedule {
         parking: &ParkingDensityGrid,
     ) -> Self {
         let trips = &demand.trips;
-        let traits = AgentTraits::derive(world, demand, parking, config.seed);
+        let traits = AgentTraits::derive(world, demand, parking, config);
         let mut order: Vec<u32> = (0..trips.len() as u32).collect();
         order.par_sort_unstable_by_key(|&t| {
             let t = t as usize;
