@@ -105,19 +105,33 @@ export async function getRoadsBinary(): Promise<DecodedRoadBuffers> {
   return decodeRoadsBinary(raw);
 }
 
-export async function runSimulation(params: {
+/** Zone that cars pay to enter. It lies around the city centre unless a point is given. */
+interface CordonParams {
+  cordonEnabled: boolean;
+  cordonRadiusM: number;
+  cordonTollUsd: number;
+  cordonLon?: number | null;
+  cordonLat?: number | null;
+}
+
+function cordonRequest(cordon: CordonParams) {
+  return {
+    cordon_enabled: cordon.cordonEnabled,
+    cordon_lon: cordon.cordonLon ?? null,
+    cordon_lat: cordon.cordonLat ?? null,
+    cordon_radius_m: cordon.cordonRadiusM,
+    cordon_toll_usd: cordon.cordonTollUsd,
+  };
+}
+
+export async function runSimulation(params: CordonParams & {
   population: number;
   equilibriumIters: number;
   pointQueues: boolean;
   externalCommuterShare: number;
   seed: number;
   maxVisualTrips: number;
-  transitFareUsd?: number;
-  cordonEnabled?: boolean;
-  cordonLon?: number | null;
-  cordonLat?: number | null;
-  cordonRadiusM?: number;
-  cordonTollUsd?: number;
+  transitFareUsd: number;
 }): Promise<SimulationPayload> {
   return invoke<SimulationPayload>("run_simulation", {
     req: {
@@ -127,12 +141,8 @@ export async function runSimulation(params: {
       external_commuter_share: params.externalCommuterShare,
       seed: params.seed,
       max_visual_trips: params.maxVisualTrips,
-      transit_fare_usd: params.transitFareUsd ?? null,
-      cordon_enabled: params.cordonEnabled ?? false,
-      cordon_lon: params.cordonLon ?? null,
-      cordon_lat: params.cordonLat ?? null,
-      cordon_radius_m: params.cordonRadiusM ?? 0,
-      cordon_toll_usd: params.cordonTollUsd ?? 0,
+      transit_fare_usd: params.transitFareUsd,
+      ...cordonRequest(params),
     },
   });
 }
@@ -323,8 +333,9 @@ export async function evaluateTransitEconomics(
   return invoke<EconomicsSummary>("evaluate_transit_economics", { req });
 }
 
-export async function runOptimizer(params: {
+export async function runOptimizer(params: CordonParams & {
   population: number;
+  externalCommuterShare: number;
   econ: EconParamsRequest;
   weights: ObjectiveWeights;
   allowedModes: TransitMode[];
@@ -334,16 +345,14 @@ export async function runOptimizer(params: {
   equilibriumIters: number;
   paretoCount: number;
   seed: number;
-  useRlPolicy?: boolean;
-  cordonEnabled?: boolean;
-  cordonLon?: number | null;
-  cordonLat?: number | null;
-  cordonRadiusM?: number;
-  cordonTollUsd?: number;
+  useRlPolicy: boolean;
+  /** Simulate a full day with every proposal. */
+  verify: boolean;
 }): Promise<OptimizationPayloadDto> {
   return invoke<OptimizationPayloadDto>("run_optimizer_cmd", {
     req: {
       population: params.population,
+      external_commuter_share: params.externalCommuterShare,
       econ: params.econ,
       weights: params.weights,
       allowed_modes: params.allowedModes,
@@ -353,12 +362,9 @@ export async function runOptimizer(params: {
       equilibrium_iters: params.equilibriumIters,
       pareto_count: params.paretoCount,
       seed: params.seed,
-      use_rl_policy: params.useRlPolicy ?? true,
-      cordon_enabled: params.cordonEnabled ?? false,
-      cordon_lon: params.cordonLon ?? null,
-      cordon_lat: params.cordonLat ?? null,
-      cordon_radius_m: params.cordonRadiusM ?? 0,
-      cordon_toll_usd: params.cordonTollUsd ?? 0,
+      use_rl_policy: params.useRlPolicy,
+      verify: params.verify,
+      ...cordonRequest(params),
     },
   });
 }

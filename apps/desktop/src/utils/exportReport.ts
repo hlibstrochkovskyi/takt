@@ -145,7 +145,7 @@ function formatUsdM(val: number, decimals = 1, showPlus = false): string {
     <div class="meta" style="margin-top:12px">
       Peak fleet incl. spares ${sim.required_fleet} · Depot shortfall ${sim.depot_shortfall}<br>
       Completed ${(m.total_trips-m.active_at_midnight-m.deferred_trips-m.unreachable_trips).toLocaleString()} · In progress ${m.active_at_midnight.toLocaleString()} · Deferred ${m.deferred_trips.toLocaleString()} · Unreachable ${m.unreachable_trips.toLocaleString()}<br>
-      Daily Trips: ${m.total_trips.toLocaleString()} · Transit Riders: ${m.transit_trips.toLocaleString()} · Congestion Delay: +${(m.congestion_index * 100).toFixed(1)}% · Policy: ${cordonEnabled ? `Cordon $${cordonTollUsd.toFixed(0)} (${(cordonRadiusM / 1000).toFixed(1)} km)` : "No Cordon"} · Demand Brushes: ${brushCount}
+      Daily Trips: ${m.total_trips.toLocaleString()} · Transit Riders: ${m.transit_trips.toLocaleString()} · Congestion Delay: +${(m.congestion_index * 100).toFixed(1)}% · Equilibrium Gap: ${(m.relative_gap * 100).toFixed(1)}% · Policy: ${cordonEnabled ? `Cordon $${cordonTollUsd.toFixed(0)} (${(cordonRadiusM / 1000).toFixed(1)} km)` : "No Cordon"} · Demand Brushes: ${brushCount}
     </div>
   </section>
 

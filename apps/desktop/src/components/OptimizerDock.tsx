@@ -12,12 +12,30 @@ import {
   ToggleSwitch,
 } from "./ui";
 
+/** What a proposal achieves: simulated if possible, otherwise as estimated by the search. */
+function outcomeOf(alternative: ParetoAlternativeDto, usualTimeMin: number) {
+  const { simulated, fast_metrics: estimate } = alternative;
+  return {
+    transitShare: simulated?.transit_share_pct ?? estimate.transit_share_pct,
+    timeChangeMin: simulated?.avg_time_change_min ?? estimate.avg_travel_time_min - usualTimeMin,
+    economics: simulated?.economics ?? alternative.economics,
+  };
+}
+
+function signed(value: number, digits: number): string {
+  const text = Math.abs(value).toFixed(digits);
+  if (Number(text) === 0) return text;
+  return `${value < 0 ? "−" : "+"}${text}`;
+}
+
 function ParetoFrontChart({
   alternatives,
+  usualTimeMin,
   appliedId,
   onSelect,
 }: {
   alternatives: ParetoAlternativeDto[];
+  usualTimeMin: number;
   appliedId: number | null;
   onSelect: (id: number) => void;
 }) {
@@ -33,20 +51,20 @@ function ParetoFrontChart({
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
 
-  const xVal = (a: ParetoAlternativeDto) =>
-    xAxis === "capex"
-      ? Math.max(0, a.economics.capex_total_m)
-      : a.economics.npv_net_cost_m;
+  const shareOf = (a: ParetoAlternativeDto) => outcomeOf(a, usualTimeMin).transitShare;
+  const xVal = (a: ParetoAlternativeDto) => {
+    const { economics } = outcomeOf(a, usualTimeMin);
+    return xAxis === "capex" ? Math.max(0, economics.capex_total_m) : economics.npv_net_cost_m;
+  };
   const xs = alternatives.map(xVal);
-  const shares = alternatives.map((a) => a.fast_metrics.transit_share_pct);
+  const shares = alternatives.map(shareOf);
 
   const minX = Math.min(...xs);
   const maxX = Math.max(minX + 20, ...xs);
   const minSh = Math.max(0, Math.min(...shares) - 2);
   const maxSh = Math.max(minSh + 5, Math.max(...shares) + 2);
 
-  // Use symlog compression when cost spans >$300M (e.g. $60M Bus vs $2B Metro)
-  // so low/mid-CAPEX options never collapse on top of $0M.
+  // With costs from a few buses to a metro, a logarithmic axis keeps the cheap ones apart.
   const useSymlog = maxX - minX > 300;
   const xMap = (v: number) =>
     useSymlog ? Math.sign(v) * Math.log1p(Math.abs(v) / 45) : v;
@@ -57,23 +75,20 @@ function ParetoFrontChart({
   const yOf = (v: number) => padT + ((maxSh - v) / (maxSh - minSh)) * plotH;
   const showBreakeven = xAxis === "npv" && minX < 0 && maxX > 0;
 
-  // Connect only the true 2D upper-left non-dominated envelope (lower cost, strictly higher PT%)
+  // Connect the proposals that no cheaper one beats in ridership.
   const sorted = [...alternatives].sort((a, b) => xVal(a) - xVal(b));
   const envelope: ParetoAlternativeDto[] = [];
   let bestShare = -Infinity;
   for (const a of sorted) {
-    if (a.fast_metrics.transit_share_pct > bestShare + 1e-6) {
+    if (shareOf(a) > bestShare + 1e-6) {
       envelope.push(a);
-      bestShare = a.fast_metrics.transit_share_pct;
+      bestShare = shareOf(a);
     }
   }
   const polyPts =
     envelope.length >= 2
       ? envelope
-          .map(
-            (a) =>
-              `${xOf(xVal(a)).toFixed(1)},${yOf(a.fast_metrics.transit_share_pct).toFixed(1)}`,
-          )
+          .map((a) => `${xOf(xVal(a)).toFixed(1)},${yOf(shareOf(a)).toFixed(1)}`)
           .join(" ")
       : "";
 
@@ -144,7 +159,8 @@ function ParetoFrontChart({
         )}
         {alternatives.map((a) => {
           const cx = xOf(xVal(a));
-          const cy = yOf(a.fast_metrics.transit_share_pct);
+          const cy = yOf(shareOf(a));
+          const { economics, timeChangeMin } = outcomeOf(a, usualTimeMin);
           const isApplied = appliedId === a.id;
           return (
             <g
@@ -162,7 +178,7 @@ function ParetoFrontChart({
               className="cursor-pointer focus:outline-none"
             >
               <title>
-                {`${a.label} · ${a.line_count}L · CAPEX ${formatUsdM(a.economics.capex_total_m, 0)} · Net ${formatUsdM(a.economics.npv_net_cost_m, 0)} · PT ${a.fast_metrics.transit_share_pct.toFixed(1)}% · Avg ${a.fast_metrics.avg_travel_time_min.toFixed(1)}m`}
+                {`${a.label} · ${a.line_count}L · CAPEX ${formatUsdM(economics.capex_total_m, 0)} · Net ${formatUsdM(economics.npv_net_cost_m, 0)} · PT ${shareOf(a).toFixed(1)}% · ${signed(timeChangeMin, 2)} min per trip`}
               </title>
               <circle
                 cx={cx}
@@ -233,6 +249,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
     optAllowedModes,
     optMaxNewLines,
     optIterations,
+    optVerify,
     optWeights,
     isOptimizing,
     isImportingOsm,
@@ -258,6 +275,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
     toggleOptMode,
     setOptMaxNewLines,
     setOptIterations,
+    setOptVerify,
     setOptWeight,
     setCordonEnabled,
     setCordonRadiusM,
@@ -280,6 +298,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
       optAllowedModes: s.optAllowedModes,
       optMaxNewLines: s.optMaxNewLines,
       optIterations: s.optIterations,
+      optVerify: s.optVerify,
       optWeights: s.optWeights,
       isOptimizing: s.isOptimizing,
       isImportingOsm: s.isImportingOsm,
@@ -305,6 +324,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
       toggleOptMode: s.toggleOptMode,
       setOptMaxNewLines: s.setOptMaxNewLines,
       setOptIterations: s.setOptIterations,
+      setOptVerify: s.setOptVerify,
       setOptWeight: s.setOptWeight,
       setCordonEnabled: s.setCordonEnabled,
       setCordonRadiusM: s.setCordonRadiusM,
@@ -545,6 +565,18 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
         </div>
       </div>
 
+      <div
+        className="border-t border-white/[0.07] pt-2"
+        title="Simulates a full day with every proposal, so that the results do not rest on the estimates of the search. Takes about as long as a few 24h runs."
+      >
+        <ToggleSwitch
+          label="Simulate proposals (24h)"
+          checked={optVerify}
+          disabled={isOptimizing}
+          onChange={setOptVerify}
+        />
+      </div>
+
       {/* Collapsible Objective Weights */}
       <div className="border-t border-white/[0.07] pt-2">
         <button
@@ -644,7 +676,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
         {lockedCount > 0 ? `Optimize (${lockedCount} locked)` : "Optimize Network"}
       </button>
 
-      {(!simResult || simStale) && !isOptimizing && !isSimulating && (
+      {!optVerify && (!simResult || simStale) && !isOptimizing && !isSimulating && (
         <div className="flex items-center justify-between gap-2 rounded-[6px] border border-amber-400/20 bg-amber-500/[0.06] px-2.5 py-1.5">
           <span className="text-[10.5px] leading-snug text-amber-200/85">
             {simResult
@@ -715,12 +747,15 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
           )}
 
           <div className="text-[10.5px] text-[var(--takt-text-2)]">
-            {optResult.used_simulated_roads
-              ? "Estimates use road times from the last matching 24h run."
-              : "Estimates use assumed traffic. Run 24h before optimizing to use simulated road times."}
+            {optResult.alternatives.every((alt) => alt.simulated)
+              ? "Results of a simulated day, compared with the day without transit."
+              : optResult.used_simulated_roads
+                ? "Estimates with road times of the last matching 24h run."
+                : "Estimates with assumed traffic. Simulate the proposals to check them."}
           </div>
           <ParetoFrontChart
             alternatives={optResult.alternatives}
+            usualTimeMin={optResult.baseline_avg_time_min}
             appliedId={appliedParetoId}
             onSelect={(id) => {
               if (!optStale) void applyParetoAlt(id);
@@ -741,7 +776,14 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
           <div className="divide-y divide-white/[0.06] rounded-[6px] border border-white/[0.08] bg-[var(--takt-well)]">
             {optResult.alternatives.map((alt) => {
               const isApplied = appliedParetoId === alt.id;
-              const co2SavedKt = alt.economics.annual_co2_saved_tons / 1000;
+              const { transitShare, timeChangeMin, economics } = outcomeOf(
+                alt,
+                optResult.baseline_avg_time_min,
+              );
+              const estimate = alt.fast_metrics;
+              const estimatedChange =
+                estimate.avg_travel_time_min - optResult.baseline_avg_time_min;
+              const co2SavedKt = economics.annual_co2_saved_tons / 1000;
               const co2Neutral = Math.abs(co2SavedKt) < 0.05;
               const co2Text = co2Neutral
                 ? "0.0kt CO₂"
@@ -779,7 +821,7 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
                           economicsSummaryRunId === simResult.run_id;
                         const verifiedWithinBudget = has24h
                           ? hasVerifiedEcon && economicsSummary.within_budget
-                          : alt.within_budget;
+                          : alt.within_budget && economics.within_budget;
                         const overBudget24h =
                           has24h && hasVerifiedEcon && !economicsSummary.within_budget;
                         const allClean =
@@ -837,10 +879,10 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
                           disabled={isSimulating}
                           onClick={() => void run24hSimulation()}
                           className="takt-btn-primary flex items-center gap-1 rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-semibold disabled:opacity-40"
-                          title="Verify applied network with full 24h Meso simulation"
+                          title="Simulate a day with this network and show its traffic on the map"
                         >
                           <Play className="h-2.5 w-2.5" strokeWidth={2} />
-                          Verify 24h
+                          Run 24h
                         </button>
                       ) : (
                         <button
@@ -856,15 +898,22 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
                     </div>
                   </div>
 
-                  <div className="mt-1.5 grid grid-cols-[auto_auto_1fr] gap-x-2.5 gap-y-0.5 font-mono text-[10.5px] tabular-nums">
+                  <div
+                    className="mt-1.5 grid grid-cols-[auto_auto_1fr] gap-x-2.5 gap-y-0.5 font-mono text-[10.5px] tabular-nums"
+                    title={
+                      alt.simulated
+                        ? `Estimated by the search: PT ${estimate.transit_share_pct.toFixed(1)}%, ${signed(estimatedChange, 2)} min per trip`
+                        : "Estimated by the search"
+                    }
+                  >
                     <span className="whitespace-nowrap text-[var(--takt-text)]">
-                      PT {alt.fast_metrics.transit_share_pct.toFixed(1)}%
+                      PT {transitShare.toFixed(1)}%
                     </span>
                     <span className="whitespace-nowrap text-[var(--takt-text-2)]">
-                      {alt.fast_metrics.avg_travel_time_min.toFixed(1)} min
+                      {signed(timeChangeMin, 2)} min/trip
                     </span>
                     <span className="whitespace-nowrap text-right text-[var(--takt-text)]">
-                      {formatUsdM(alt.economics.capex_total_m, 0)} CAP
+                      {formatUsdM(economics.capex_total_m, 0)} CAP
                     </span>
                     <span className="whitespace-nowrap text-[var(--takt-text-3)]">
                       {alt.line_count}L / {alt.depot_count}D
@@ -882,12 +931,12 @@ export function OptimizerDock({ embedded = false }: { embedded?: boolean }) {
                     </span>
                     <span
                       className={`whitespace-nowrap text-right ${
-                        alt.economics.npv_net_cost_m <= 0
+                        economics.npv_net_cost_m <= 0
                           ? "text-emerald-400"
                           : "text-[var(--takt-text-2)]"
                       }`}
                     >
-                      {formatUsdM(alt.economics.npv_net_cost_m, 0)} NPV
+                      {formatUsdM(economics.npv_net_cost_m, 0)} NPV
                     </span>
                   </div>
                   {isApplied && simResult && !simStale && !isSimulating && (

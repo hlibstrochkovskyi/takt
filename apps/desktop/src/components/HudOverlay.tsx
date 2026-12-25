@@ -1535,11 +1535,9 @@ export function HudOverlay() {
 
                       <div className="text-[11px] tabular-nums text-[var(--takt-text-2)]">
                         {simStale && <div className="text-amber-300">Previous run · inputs changed</div>}
-                        {simResult.metrics.iteration_deltas.length > 0 && (
-                          <div title="Relative change in modeled road travel times on used edges during the last iteration">
-                            Last road time update {((simResult.metrics.iteration_deltas.at(-1) ?? 0) * 100).toFixed(1)}%
-                          </div>
-                        )}
+                        <div title="How much longer drivers are on the road than on the fastest routes. Zero in a user equilibrium.">
+                          Equilibrium gap {(simResult.metrics.relative_gap * 100).toFixed(1)}%
+                        </div>
                         {simResult.required_fleet > 0 && (
                           <div className={simResult.depot_shortfall ? "text-amber-300" : ""}>
                             Peak fleet incl. spares {simResult.required_fleet} · Depot shortfall {simResult.depot_shortfall}
@@ -1844,6 +1842,10 @@ export function HudOverlay() {
                         </span>
                         {simResult && (
                           <>
+                            <span className="font-sans">Shifted departures</span>
+                            <span className="text-right text-[var(--takt-text)]">
+                              {simResult.metrics.shifted_departures.toLocaleString()}
+                            </span>
                             <span className="font-sans">Queue exchanges</span>
                             <span className="text-right text-[var(--takt-text)]">
                               {simResult.metrics.gridlock_releases.toLocaleString()}

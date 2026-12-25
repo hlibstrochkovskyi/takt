@@ -170,6 +170,11 @@ export interface SimMetrics {
   hourly_departures: number[];
   hourly_avg_speed_kmh: number[];
   iteration_deltas: number[];
+  /** Extra time of drivers compared with the fastest routes. Zero in a user equilibrium. */
+  relative_gap: number;
+  iteration_gaps: number[];
+  /** Car trips that leave earlier or later than preferred to avoid congestion. */
+  shifted_departures: number;
   line_ridership: LineRidershipSummary[];
 }
 
@@ -457,6 +462,20 @@ export interface FastEvalMetrics {
   line_ridership: LineRidershipSummary[];
 }
 
+/** Result of a simulated day compared with the day without transit. */
+export interface SimulatedOutcome {
+  transit_share_pct: number;
+  car_share_pct: number;
+  avg_time_change_min: number;
+  p90_time_change_min: number;
+  car_vkt_change_km: number;
+  avg_car_speed_kmh: number;
+  peak_crowding_ratio: number;
+  denied_boardings: number;
+  relative_gap: number;
+  economics: EconomicsSummary;
+}
+
 export interface ParetoAlternativeDto {
   id: number;
   label: string;
@@ -470,6 +489,7 @@ export interface ParetoAlternativeDto {
   fast_metrics: FastEvalMetrics;
   economics: EconomicsSummary;
   validation: ValidationReport;
+  simulated: SimulatedOutcome | null;
 }
 
 export interface OptimizationPayloadDto {

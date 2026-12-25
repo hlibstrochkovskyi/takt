@@ -66,6 +66,11 @@ export interface SimRunProvenance {
   transitSnapshot: TransitNetworkSnapshotDto | null;
 }
 
+/** Commuters from outside the city, as a share of its residents. */
+const EXTERNAL_COMMUTER_SHARE = 0.14;
+/** The same seed for all runs, so that the optimizer can use the simulated day. */
+const SEED = 42;
+
 let xraySeqCounter = 0;
 let isoSeqCounter = 0;
 let baselineSeqCounter = 0;
@@ -122,6 +127,8 @@ interface AppStoreState {
   optAllowedModes: TransitMode[];
   optMaxNewLines: number;
   optIterations: number;
+  /** Simulate a full day with every proposal of the optimizer. */
+  optVerify: boolean;
   optWeights: ObjectiveWeights;
   isOptimizing: boolean;
   optProgress: OptimizerProgress | null;
@@ -250,6 +257,7 @@ interface AppStoreState {
   toggleOptMode: (mode: TransitMode) => void;
   setOptMaxNewLines: (n: number) => void;
   setOptIterations: (n: number) => void;
+  setOptVerify: (on: boolean) => void;
   setOptWeight: (key: keyof ObjectiveWeights, val: number) => void;
   setOptProgress: (p: OptimizerProgress | null) => void;
   setCordonEnabled: (v: boolean) => void;
@@ -359,6 +367,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   optAllowedModes: ["Bus", "Brt", "Tram", "Metro"],
   optMaxNewLines: 10,
   optIterations: 48,
+  optVerify: true,
   isImportingOsm: false,
   bikeAccessEnabled: false,
   parkAndRideEnabled: false,
@@ -849,7 +858,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         iteration: 0,
         total_iterations: simIters,
         fraction: 0.01,
-        message: "Starting 24-hour demand + equilibrium simulation...",
+        message: "Starting the simulation",
       },
     });
     try {
@@ -860,8 +869,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         population: simPopulation,
         equilibriumIters: simIters,
         pointQueues,
-        externalCommuterShare: 0.14,
-        seed: 42,
+        externalCommuterShare: EXTERNAL_COMMUTER_SHARE,
+        seed: SEED,
         maxVisualTrips,
         transitFareUsd,
         cordonEnabled,
@@ -1469,6 +1478,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       optInputEpoch: s.optInputEpoch + 1,
       optStale: s.optResult !== null,
     })),
+  setOptVerify: (optVerify) => set({ optVerify }),
   setOptWeight: (key, val) =>
     set((s) => ({
       optWeights: { ...s.optWeights, [key]: val },
@@ -1540,6 +1550,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       optAllowedModes,
       optMaxNewLines,
       optIterations,
+      optVerify,
     } = get();
     if (!activeCity) {
       set({ error: "Load or ingest a city before running the optimizer." });
@@ -1560,12 +1571,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         pareto_size: 0,
         best_score: 0,
         fraction: 0.02,
-        message: "Starting Lock & Optimize ALNS search...",
+        message: "Starting the search",
       },
     });
     try {
       const res = await api.runOptimizer({
         population: simPopulation,
+        externalCommuterShare: EXTERNAL_COMMUTER_SHARE,
         econ: econParams,
         weights: optWeights,
         allowedModes: optAllowedModes,
@@ -1574,8 +1586,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         pointQueues: get().pointQueues,
         equilibriumIters: get().simIters,
         paretoCount: 4,
-        seed: 42,
+        seed: SEED,
         useRlPolicy: Boolean(useRlPolicy && loadedPolicy !== null),
+        verify: optVerify,
         cordonEnabled,
         cordonRadiusM,
         cordonTollUsd,
