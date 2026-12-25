@@ -118,8 +118,7 @@ impl DemGrid {
         z0 + ty * (z1 - z0)
     }
 
-    /// Computes local terrain slope magnitude in percent via Horn's (1981) 3x3 smoothed
-    /// finite-difference kernel (standard GIS slope operator: exact on planes, suppresses single-pixel DEM noise).
+    /// Slope of the terrain in percent, from the eight points around a place (Horn 1981).
     pub fn sample_slope_pct(&self, xy: MetersXY) -> f32 {
         let h = self.cell_size_m.max(25.0);
         let z_nw = self.sample(MetersXY::new(xy.x - h, xy.y + h));
@@ -162,8 +161,6 @@ pub enum InferenceTier {
     Heuristic = 2,
 }
 
-/// Compact building record used by demand generation and metro foundation-conflict checks.
-/// Visual 3D building extrusion is rendered directly from MapLibre vector tiles.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BuildingRecord {
     pub id: BuildingId,

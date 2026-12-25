@@ -51,7 +51,7 @@ mod tests {
 
     #[test]
     fn dem_bilinear_interpolation_and_slope() {
-        // Linear ramp: z = 10 + 0.10 * x (exact 10% eastbound slope)
+        // The terrain rises by 10 percent towards the east.
         let cols = 10u32;
         let rows = 10u32;
         let cell = 20.0f32;

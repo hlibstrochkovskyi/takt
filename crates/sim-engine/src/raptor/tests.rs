@@ -207,7 +207,7 @@ fn boarding_at_intermediate_stop_accounts_for_onboard_dwell_and_ignores_post_mid
 }
 
 #[test]
-fn raptor_selects_faster_overtaking_express_over_earlier_local() {
+fn an_express_that_overtakes_a_local_run_is_found() {
     let city = build_grid_city(6, 400.);
     let mut net = TransitNetwork::default();
     let points = [0, 4].map(|i| city.graph.node_xy[i]);
@@ -225,22 +225,18 @@ fn raptor_selects_faster_overtaking_express_over_earlier_local() {
     let line = &mut net.lines[0];
     line.reverse_stops.clear();
     line.reverse_edges.clear();
-    // Local departs 07:00 -> arrives 07:30; Express departs 07:05 -> arrives 07:15
+    // The local run takes from 07:00 to 07:30, the express from 07:05 to 07:15.
     line.timetable = vec![
         vec![[25200, 25200], [27000, 27000]],
         vec![[25500, 25500], [26100, 26100]],
     ];
     let rn = RaptorNetwork::build(&city, &net, &[]);
-    assert_eq!(
-        rn.routes.len(),
-        2,
-        "overtaking runs must split into 2 FIFO groups"
-    );
-    // Ready at 06:59 (25140s): Express arrives at 07:15 (960s total), beating Local at 07:30 (1860s)
+    assert_eq!(rn.routes.len(), 2);
+    // From 06:59 the express arrives after 16 minutes.
     let res = rn.query_from(points[0], 25140, RaptorObjective::Clock);
     assert!(
         (res.arrival_clock_s(1) - 960.0).abs() < 1e-3,
-        "expected Express arrival in 960s, got {}",
+        "{}",
         res.arrival_clock_s(1)
     );
     let j = rn.journey_to(&res, points[1]).unwrap();
@@ -249,7 +245,7 @@ fn raptor_selects_faster_overtaking_express_over_earlier_local() {
 }
 
 #[test]
-fn raptor_prefers_less_crowded_later_scheduled_run_for_generalized_objective() {
+fn passengers_wait_for_a_less_crowded_run() {
     let city = build_grid_city(6, 400.);
     let mut net = TransitNetwork::default();
     let points = [0, 4].map(|i| city.graph.node_xy[i]);
@@ -267,30 +263,23 @@ fn raptor_prefers_less_crowded_later_scheduled_run_for_generalized_objective() {
     let line = &mut net.lines[0];
     line.reverse_stops.clear();
     line.reverse_edges.clear();
-    // Two 20-minute runs departing 1 minute apart (07:00 and 07:01), zero denied wait on both.
+    // Two runs of 20 minutes at 07:00 and 07:01.
     line.timetable = vec![
         vec![[25200, 25200], [26400, 26400]],
         vec![[25260, 25260], [26460, 26460]],
     ];
     let mut rn = RaptorNetwork::build(&city, &net, &[]);
     assert_eq!(rn.routes.len(), 1);
-    // Run 0 is crowded (1.15x generalized in-vehicle discomfort -> +180s > 1.5 * 60s = 90s wait)
+    // Riding the crowded first run feels 180 s longer, waiting for the next one only 90 s.
     rn.routes[0].run_crowd_mult[0][0] = 1.15;
     rn.routes[0].run_crowd_mult[1][0] = 1.0;
 
-    // Depart at 06:59:30 (25170s) so after 15s platform access (ready=25185s) BOTH 07:00 and 07:01 are catchable!
-    // Generalized routing must pick uncrowded Run 1 instead of prematurely breaking on Run 0!
+    // Both runs can be reached from 06:59:30.
     let res_gen = rn.query_from(points[0], 25170, RaptorObjective::Generalized);
     let j_gen = rn.journey_to(&res_gen, points[1]).unwrap();
-    assert_eq!(
-        j_gen.legs()[0].run_idx,
-        Some(1),
-        "Generalized RAPTOR must choose uncrowded Run 1 (gen={:.1}s), got run {:?}",
-        j_gen.total_generalized_s,
-        j_gen.legs()[0].run_idx
-    );
+    assert_eq!(j_gen.legs()[0].run_idx, Some(1));
 
-    // Clock-only routing still picks the earliest arrival (Run 0)
+    // Who only looks at the clock takes the first one.
     let res_clk = rn.query_from(points[0], 25170, RaptorObjective::Clock);
     let j_clk = rn.journey_to(&res_clk, points[1]).unwrap();
     assert_eq!(j_clk.legs()[0].run_idx, Some(0));

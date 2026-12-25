@@ -329,7 +329,7 @@ impl DesignSpace {
         net.rebuild_transfers();
         let ends = |t: &transit_model::TransferLink| (t.from_stop, t.to_stop);
         let mut links: BTreeMap<_, _> = net.transfers.drain(..).map(|t| (ends(&t), t)).collect();
-        links.extend(self.retained.transfers.iter().map(|t| (ends(t), t.clone())));
+        links.extend(self.retained.transfers.iter().map(|t| (ends(t), *t)));
         net.transfers = links.into_values().collect();
     }
 

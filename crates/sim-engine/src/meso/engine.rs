@@ -105,8 +105,10 @@ pub fn run_meso_simulation_with_transit_and_cache(
     let parking = ParkingDensityGrid::build(world);
     let schedule = Arc::new(Schedule::build(world, demand, config, cache, &parking));
     let transit = transit.filter(|net| !net.lines.is_empty());
-    let mut stages = Stages::default();
-    stages.setup = started.elapsed().as_secs_f64();
+    let stages = Stages {
+        setup: started.elapsed().as_secs_f64(),
+        ..Stages::default()
+    };
     let sim = Simulation {
         world,
         config,

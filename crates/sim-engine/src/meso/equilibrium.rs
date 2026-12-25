@@ -110,13 +110,17 @@ fn retime_signals(
         if !signalized {
             continue;
         }
+        #[allow(
+            clippy::needless_range_loop,
+            reason = "the period also selects the load"
+        )]
         for p in 0..NUM_ROUTING_PERIODS {
             let Some(split) = topology.green_split(v, |e| load(p, e)) else {
                 continue;
             };
             for e in topology.incoming(v) {
-                let target = split[topology.edge_axis[e] as usize];
-                greens[e][p] += step * (target - greens[e][p]);
+                let green = &mut greens[e][p];
+                *green += step * (split[topology.edge_axis[e] as usize] - *green);
             }
         }
     }

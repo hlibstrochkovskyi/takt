@@ -48,12 +48,13 @@ impl RoadGraph {
             let xy = self.node_xy[node];
             let finite = xy.x.is_finite() && xy.y.is_finite() && self.node_elev_m[node].is_finite();
             ensure(finite, || format!("node {node} has no valid position"))?;
-            for edge in self.node_offsets[node] as usize..self.node_offsets[node + 1] as usize {
-                let source = self.edge_sources[edge].as_usize();
-                ensure(source == node, || {
-                    format!("edge {edge} of node {node} starts at {source}")
-                })?;
-            }
+            let edges = self.node_offsets[node] as usize..self.node_offsets[node + 1] as usize;
+            let own = self.edge_sources[edges]
+                .iter()
+                .all(|source| source.as_usize() == node);
+            ensure(own, || {
+                format!("an edge of node {node} starts somewhere else")
+            })?;
         }
         for edge in 0..self.num_edges() {
             self.check_edge(geom, edge)?;

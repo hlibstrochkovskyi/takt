@@ -293,12 +293,11 @@ struct Observer<'a> {
 }
 
 impl<'a> Observer<'a> {
-    fn new(num_edges: usize, entry_waits: bool, bins: Option<&'a mut Vec<BinAccum>>) -> Self {
-        let bins = bins.map(|b| {
-            b.clear();
-            b.resize(num_edges * NUM_TIME_BINS, BinAccum::default());
-            b
-        });
+    fn new(num_edges: usize, entry_waits: bool, mut bins: Option<&'a mut Vec<BinAccum>>) -> Self {
+        if let Some(bins) = &mut bins {
+            bins.clear();
+            bins.resize(num_edges * NUM_TIME_BINS, BinAccum::default());
+        }
         let empty = || vec![BinAccum::default(); num_edges * NUM_ROUTING_PERIODS];
         Self {
             num_edges,

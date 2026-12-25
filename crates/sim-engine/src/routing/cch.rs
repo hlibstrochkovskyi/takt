@@ -198,7 +198,7 @@ fn contract(mut neighbours: Vec<Vec<u32>>) -> (Vec<u32>, Vec<Vec<u32>>) {
     // Nodes by their number of neighbours. Entries become outdated when that number changes, then
     // there is a newer one.
     let mut by_degree: Vec<Vec<u32>> = Vec::new();
-    let mut enqueue = |by_degree: &mut Vec<Vec<u32>>, degree: usize, node: u32| {
+    let enqueue = |by_degree: &mut Vec<Vec<u32>>, degree: usize, node: u32| {
         if degree >= by_degree.len() {
             by_degree.resize_with(degree + 1, Vec::new);
         }

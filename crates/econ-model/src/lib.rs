@@ -14,9 +14,10 @@ pub const ANNUAL_EQUIVALENT_DAYS: f64 = 310.0;
 /// Well-to-wheel emissions of an average car in the EU per kilometre.
 pub const CAR_CO2_KG_PER_VKT: f64 = 0.195;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum BudgetMode {
     /// Costs are computed but not limited.
+    #[default]
     InfiniteSandbox,
     /// Limits on the total investment and the annual operating cost after fares, in million USD.
     RealisticBudget {
@@ -37,12 +38,6 @@ impl BudgetMode {
             max_capex_m,
             max_annual_opex_m,
         })
-    }
-}
-
-impl Default for BudgetMode {
-    fn default() -> Self {
-        Self::InfiniteSandbox
     }
 }
 

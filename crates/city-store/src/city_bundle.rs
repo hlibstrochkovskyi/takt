@@ -195,7 +195,7 @@ fn read_header_and_table(file: &mut File) -> Result<Vec<ChunkEntry>, StoreError>
     Ok(entries)
 }
 
-fn find_chunk<'a>(entries: &'a [ChunkEntry], tag: [u8; 4]) -> Result<&'a ChunkEntry, StoreError> {
+fn find_chunk(entries: &[ChunkEntry], tag: [u8; 4]) -> Result<&ChunkEntry, StoreError> {
     entries
         .iter()
         .find(|e| e.tag == tag)

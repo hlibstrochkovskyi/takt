@@ -54,7 +54,7 @@ impl Grid {
         let on_main_street = row == self.n / 2 || column == self.n / 2;
         if on_border && on_main_street {
             NodeFlags::GATEWAY
-        } else if !on_border && row % 2 == 0 && column % 2 == 0 {
+        } else if !on_border && row.is_multiple_of(2) && column.is_multiple_of(2) {
             NodeFlags::SIGNALIZED
         } else {
             NodeFlags::empty()
