@@ -9,6 +9,8 @@ mod output;
 mod plans;
 pub mod road_queues;
 pub(crate) mod router_cache;
+#[cfg(test)]
+mod tests;
 pub(crate) mod tours;
 pub(crate) mod transit_choice;
 mod visuals;

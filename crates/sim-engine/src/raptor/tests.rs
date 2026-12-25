@@ -1,9 +1,125 @@
 use super::*;
-use transit_model::TransitMode;
+use core_types::synthetic::build_grid_city;
+use transit_model::{LockState, TransferLink, TransitMode};
+
+fn at(x: f32, y: f32) -> MetersXY {
+    MetersXY::new(x, y)
+}
+
+fn add_line(
+    net: &mut TransitNetwork,
+    city: &CityWorld,
+    mode: TransitMode,
+    headway_s: u32,
+    points: &[MetersXY],
+) {
+    let line = net
+        .add_line_from_waypoints(
+            city,
+            format!("L{}", net.lines.len()),
+            mode,
+            points,
+            false,
+            false,
+            LockState::Proposed,
+            None,
+        )
+        .unwrap();
+    net.lines[line.as_usize()].service.peak_headway_s = headway_s;
+}
+
+fn journey(
+    net: &TransitNetwork,
+    city: &CityWorld,
+    objective: RaptorObjective,
+    from: MetersXY,
+    to: MetersXY,
+) -> TransitJourney {
+    let rn = RaptorNetwork::build(city, net, &[]);
+    let found = rn.query_from(from, 8 * 3600, objective);
+    rn.journey_to(&found, to).unwrap()
+}
+
+#[test]
+fn parallel_lines_share_passengers_by_frequency_and_exclude_a_slow_detour() {
+    let city = build_grid_city(6, 400.0);
+    let (a, b) = (at(-800.0, 0.0), at(800.0, 0.0));
+    let mut net = TransitNetwork::default();
+    add_line(&mut net, &city, TransitMode::Bus, 300, &[a, b]);
+    add_line(&mut net, &city, TransitMode::Bus, 600, &[a, b]);
+    add_line(
+        &mut net,
+        &city,
+        TransitMode::Bus,
+        300,
+        &[a, at(0.0, 1200.0), b],
+    );
+
+    let j = journey(&net, &city, RaptorObjective::Generalized, a, b);
+    assert!(j.parallel_lines);
+    assert_eq!(j.transfers(), 0);
+    let mut shares = j.line_shares().to_vec();
+    shares.sort_by(f32::total_cmp);
+    assert_eq!(shares.len(), 2);
+    assert!((shares[0] - 1.0 / 3.0).abs() < 0.02, "{shares:?}");
+
+    let first = j.legs()[0].route_idx;
+    let taken = (0..3000).filter(|&trip| j.realize(42, trip).legs()[0].route_idx == first);
+    let share = taken.count() as f32 / 3000.0;
+    assert!((share - j.line_shares()[0]).abs() < 0.025);
+
+    let fastest = journey(&net, &city, RaptorObjective::Clock, a, b);
+    assert!(fastest.total_clock_s <= j.total_clock_s + 1e-3);
+}
+
+#[test]
+fn additional_service_never_makes_the_journey_longer() {
+    let city = build_grid_city(8, 300.0);
+    let (a, b) = (at(-600.0, 0.0), at(600.0, 0.0));
+    let mut net = TransitNetwork::default();
+    let mut last = f32::INFINITY;
+    for lines in 1..=4 {
+        add_line(&mut net, &city, TransitMode::Bus, 600, &[a, b]);
+        let j = journey(&net, &city, RaptorObjective::Clock, a, b);
+        assert_eq!(j.legs().len(), lines);
+        for share in j.line_shares() {
+            assert!((share - 1.0 / lines as f32).abs() < 0.01);
+        }
+        assert!(j.total_clock_s < last);
+        last = j.total_clock_s;
+    }
+    let nearby = [at(-600.0, 300.0), at(600.0, 300.0)];
+    add_line(&mut net, &city, TransitMode::Metro, 600, &nearby);
+    let j = journey(&net, &city, RaptorObjective::Clock, a, b);
+    assert!(j.total_clock_s <= last + 1e-3);
+}
+
+#[test]
+fn transfers_without_walking_time_cannot_form_a_cycle() {
+    let city = build_grid_city(8, 500.0);
+    let mut net = TransitNetwork::default();
+    for y in [0.0, 40.0] {
+        let points = [at(-1200.0, y), at(0.0, y), at(1200.0, y)];
+        add_line(&mut net, &city, TransitMode::Metro, 300, &points);
+    }
+    for (from, to) in [(1, 4), (4, 1)] {
+        net.transfers.push(TransferLink {
+            from_stop: StopId::new(from),
+            to_stop: StopId::new(to),
+            walk_time_s: 0.0,
+            is_metro_interchange: true,
+        });
+    }
+    let (from, to) = (at(-1200.0, 0.0), at(1200.0, 40.0));
+    let cheapest = journey(&net, &city, RaptorObjective::Generalized, from, to);
+    let fastest = journey(&net, &city, RaptorObjective::Clock, from, to);
+    assert!(!cheapest.legs().is_empty());
+    assert!(fastest.total_clock_s <= cheapest.total_clock_s + 1e-3);
+}
 
 #[test]
 fn boarding_uses_actual_run_including_wait_and_intermediate_dwell() {
-    let city = core_types::synthetic::build_grid_city(8, 500.);
+    let city = build_grid_city(8, 500.);
     let mut net = TransitNetwork::default();
     let points = [0, 3, 7].map(|i| city.graph.node_xy[i]);
     net.add_line_from_waypoints(
@@ -13,7 +129,7 @@ fn boarding_uses_actual_run_including_wait_and_intermediate_dwell() {
         &points,
         false,
         false,
-        transit_model::LockState::ExistingLocked,
+        LockState::ExistingLocked,
         None,
     )
     .unwrap();
@@ -40,7 +156,7 @@ fn boarding_uses_actual_run_including_wait_and_intermediate_dwell() {
 
 #[test]
 fn boarding_at_intermediate_stop_accounts_for_onboard_dwell_and_ignores_post_midnight_runs() {
-    let city = core_types::synthetic::build_grid_city(8, 300.);
+    let city = build_grid_city(8, 300.);
     let mut net = TransitNetwork::default();
     let points = [0, 1, 5].map(|i| city.graph.node_xy[i]);
     net.add_line_from_waypoints(
@@ -50,7 +166,7 @@ fn boarding_at_intermediate_stop_accounts_for_onboard_dwell_and_ignores_post_mid
         &points,
         false,
         false,
-        transit_model::LockState::ExistingLocked,
+        LockState::ExistingLocked,
         None,
     )
     .unwrap();
@@ -92,7 +208,7 @@ fn boarding_at_intermediate_stop_accounts_for_onboard_dwell_and_ignores_post_mid
 
 #[test]
 fn raptor_selects_faster_overtaking_express_over_earlier_local() {
-    let city = core_types::synthetic::build_grid_city(6, 400.);
+    let city = build_grid_city(6, 400.);
     let mut net = TransitNetwork::default();
     let points = [0, 4].map(|i| city.graph.node_xy[i]);
     net.add_line_from_waypoints(
@@ -102,7 +218,7 @@ fn raptor_selects_faster_overtaking_express_over_earlier_local() {
         &points,
         false,
         false,
-        transit_model::LockState::ExistingLocked,
+        LockState::ExistingLocked,
         None,
     )
     .unwrap();
@@ -134,7 +250,7 @@ fn raptor_selects_faster_overtaking_express_over_earlier_local() {
 
 #[test]
 fn raptor_prefers_less_crowded_later_scheduled_run_for_generalized_objective() {
-    let city = core_types::synthetic::build_grid_city(6, 400.);
+    let city = build_grid_city(6, 400.);
     let mut net = TransitNetwork::default();
     let points = [0, 4].map(|i| city.graph.node_xy[i]);
     net.add_line_from_waypoints(
@@ -144,7 +260,7 @@ fn raptor_prefers_less_crowded_later_scheduled_run_for_generalized_objective() {
         &points,
         false,
         false,
-        transit_model::LockState::ExistingLocked,
+        LockState::ExistingLocked,
         None,
     )
     .unwrap();
