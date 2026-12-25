@@ -16,7 +16,7 @@ pub use cost::{
     bike_cost_min, car_cordon_toll_min, car_cost_min, routing_period, transit_cost_min,
     walk_cost_min, TravelMode, VOT_CLASS_MULTS,
 };
-pub use link_time::{implied_load, volume_delay_s};
+pub use link_time::volume_delay_s;
 pub use logit::{ModeCosts, ModeShares};
 pub use metrics::{LineRidershipSummary, SimMetrics};
 pub use parking::ParkingDensityGrid;

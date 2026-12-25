@@ -1,4 +1,4 @@
-use super::roads::EdgeVolumes;
+use super::roads::{EdgeLoads, EdgeVolumes};
 use crate::common::NUM_ROUTING_PERIODS;
 use crate::meso::car_routing::{CarRequest, CarRoute, CarRouter};
 use crate::meso::SimRouterCache;
@@ -22,6 +22,8 @@ pub(super) struct CarRoutes {
     /// Routes of each leg without duplicates, the fastest at the baseline travel times first.
     legs: Vec<Range<u32>>,
     periods: Vec<u8>,
+    /// Legs that start in the same period one after the other.
+    by_period: Vec<u32>,
     num_edges: usize,
 }
 
@@ -80,8 +82,10 @@ impl CarRoutes {
             routes: Vec::new(),
             legs: Vec::with_capacity(requests.len()),
             periods: requests.iter().map(|r| r.0).collect(),
+            by_period: (0..requests.len() as u32).collect(),
             num_edges: graph.num_edges(),
         };
+        all.by_period.sort_by_key(|&leg| requests[leg as usize].0);
         for &request in requests {
             let first = all.routes.len() as u32;
             let mut known: Vec<&CarRoute> = Vec::new();
@@ -172,26 +176,49 @@ impl CarRoutes {
 
     /// Person trips per period and edge, given the number of travellers who drive each leg.
     pub fn volumes(&self, drivers: &[f32], shares: &RouteShares) -> EdgeVolumes {
+        self.load(drivers, shares, |_, _| 1.0)
+    }
+
+    /// Like `volumes`, but links that are overloaded only pass on what they can discharge, so
+    /// that the queue at one bottleneck relieves the streets behind it (Bliemer et al. 2014).
+    pub fn metered_volumes(
+        &self,
+        drivers: &[f32],
+        shares: &RouteShares,
+        loads: &EdgeLoads,
+    ) -> EdgeVolumes {
+        let passed: EdgeLoads = loads
+            .iter()
+            .map(|x| x.iter().map(|x| 1.0 / x.max(1.0)).collect())
+            .collect();
+        self.load(drivers, shares, |p, e| passed[p][e])
+    }
+
+    /// `passed(period, edge)` is the share of the traffic on an edge that leaves it.
+    fn load(
+        &self,
+        drivers: &[f32],
+        shares: &RouteShares,
+        passed: impl Fn(usize, usize) -> f32 + Sync,
+    ) -> EdgeVolumes {
         // Parts of fixed size keep floating-point sums independent of the thread count.
-        const PARTS: usize = 16;
+        const PARTS: usize = 24;
         let size = self.legs.len().div_ceil(PARTS).max(1);
-        let parts: Vec<EdgeVolumes> = (0..PARTS)
-            .into_par_iter()
-            .map(|part| {
-                let mut volumes = vec![Vec::new(); NUM_ROUTING_PERIODS];
-                for leg in (part * size..(part + 1) * size).take_while(|&i| i < drivers.len()) {
-                    let volume = &mut volumes[self.periods[leg] as usize];
-                    if volume.is_empty() {
-                        volume.resize(self.num_edges, 0.0f32);
-                    }
-                    for (route, share) in self
-                        .routes_of(leg)
-                        .iter()
-                        .zip(&shares.0[self.leg_range(leg)])
-                    {
-                        let persons = drivers[leg] * share;
+        let parts: Vec<[Vec<f32>; NUM_ROUTING_PERIODS]> = self
+            .by_period
+            .par_chunks(size)
+            .map(|legs| {
+                let mut volumes: [Vec<f32>; NUM_ROUTING_PERIODS] = Default::default();
+                for leg in legs.iter().map(|&leg| leg as usize) {
+                    let p = self.periods[leg] as usize;
+                    let volume = &mut volumes[p];
+                    volume.resize(self.num_edges, 0.0);
+                    let shares = &shares.0[self.leg_range(leg)];
+                    for (route, share) in self.routes_of(leg).iter().zip(shares) {
+                        let mut persons = drivers[leg] * share;
                         for &e in self.edges_of(route) {
                             volume[e as usize] += persons;
+                            persons *= passed(p, e as usize);
                         }
                     }
                 }
@@ -201,7 +228,7 @@ impl CarRoutes {
         (0..NUM_ROUTING_PERIODS)
             .into_par_iter()
             .map(|p| {
-                let mut total = vec![0.0f32; self.num_edges];
+                let mut total = vec![0.0; self.num_edges];
                 for part in &parts {
                     for (total, value) in total.iter_mut().zip(&part[p]) {
                         *total += value;

@@ -1,5 +1,5 @@
 use super::car_choice::CarRoutes;
-use super::roads::{EdgeLoads, Roads, Traffic};
+use super::roads::{Roads, Traffic};
 use super::{Evaluation, FastEvalMetrics};
 use crate::common::routing_period;
 use crate::meso::car_routing::CarRequest;
@@ -65,10 +65,9 @@ pub(super) struct Sample {
     pub zones: Arc<[[u32; 2]]>,
     /// Transit searches by the vehicles that may be combined with transit.
     searches: [TransitChoice; 4],
-    /// Without transit: traffic, number of drivers per leg, link loads and all key figures.
-    pub undisturbed: Traffic,
+    /// Without transit: number of drivers per leg, their traffic and all key figures.
     pub baseline_drivers: Vec<f32>,
-    pub baseline_loads: EdgeLoads,
+    pub undisturbed: Traffic,
     pub baseline: FastEvalMetrics,
 }
 
@@ -120,22 +119,18 @@ impl Sample {
         Self {
             weight: represented / schedule.legs.len().max(1) as f32,
             schedule,
-            undisturbed: roads.undisturbed(&routes),
+            undisturbed: roads.undisturbed(&routes, &vec![0.0; requests.len()]),
             routes,
             zones,
             searches,
             baseline_drivers: Vec::new(),
-            baseline_loads: Vec::new(),
             baseline: FastEvalMetrics::default(),
         }
     }
 
     /// Keeps the evaluation without transit as the reference for all others.
     pub fn set_baseline(&mut self, without_transit: Evaluation, roads: &Roads) {
-        let volumes = self
-            .routes
-            .volumes(&without_transit.drivers, &self.undisturbed.shares);
-        self.baseline_loads = roads.loads(&volumes, None);
+        self.undisturbed = roads.undisturbed(&self.routes, &without_transit.drivers);
         self.baseline_drivers = without_transit.drivers;
         self.baseline = without_transit.metrics;
     }

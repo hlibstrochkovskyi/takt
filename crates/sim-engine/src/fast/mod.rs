@@ -274,7 +274,7 @@ impl FastEvalContext {
     fn narrowed_roads(&self, open: Option<&OpenShares>, sample: &Sample) -> Traffic {
         let mut traffic = sample.undisturbed.clone();
         if open.is_some() {
-            let (drivers, loads) = (&sample.baseline_drivers, &sample.baseline_loads);
+            let (drivers, loads) = (&sample.baseline_drivers, &sample.undisturbed.loads);
             self.roads
                 .settle(&mut traffic, &sample.routes, drivers, loads, open);
         }
@@ -299,7 +299,7 @@ impl FastEvalContext {
             let next = match (&transit, &loads) {
                 (Some(current), Some(loads)) if round < MAX_ROUNDS => {
                     let mut next = traffic.clone();
-                    let before = &sample.baseline_loads;
+                    let before = &sample.undisturbed.loads;
                     self.roads
                         .settle(&mut next, &sample.routes, &drivers, before, open.as_ref());
                     let mut feedback = current.feedback.clone();

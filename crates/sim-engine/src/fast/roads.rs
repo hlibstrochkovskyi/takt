@@ -1,7 +1,6 @@
 use super::car_choice::{CarRoutes, RouteShares};
 use crate::common::{
-    dedicated_lane_edges, implied_load, mixed_traffic_pcu, volume_delay_s, NUM_ROUTING_PERIODS,
-    PERIOD_HOURS,
+    dedicated_lane_edges, mixed_traffic_pcu, volume_delay_s, NUM_ROUTING_PERIODS, PERIOD_HOURS,
 };
 use crate::meso::road_queues::DEFAULT_CAR_OCCUPANCY;
 use core_types::junction::{is_signal_controlled, saturation_vph, JunctionTopology};
@@ -16,14 +15,9 @@ pub(super) type EdgeLoads = Vec<Vec<f32>>;
 /// Share of its capacity that a link keeps for cars per period.
 pub(super) type OpenShares = Vec<[f32; NUM_ROUTING_PERIODS]>;
 
-/// Volume in the busiest hour of a period relative to its mean hour.
-const PEAK_HOUR: f32 = 1.4;
-/// The baseline times also contain queues that spill over from other streets. Limits how much
-/// more of a link's own traffic they are attributed to.
-const MAX_PEAKING: f32 = 2.0;
-/// Times that drivers reconsider their routes before the travellers reconsider the mode.
-const STEPS: usize = 2;
-
+/// Volume in the busiest hour of a period relative to its mean hour. The agreement with the full
+/// simulation hardly changes between 1.0 and 1.3.
+const PEAK_HOUR: f32 = 1.25;
 /// Effect of transit that takes road space, `None` if no line uses a street.
 pub(super) fn open_shares(world: &CityWorld, net: &TransitNetwork) -> Option<OpenShares> {
     let graph = &world.graph;
@@ -64,6 +58,7 @@ pub(super) struct Roads {
 pub(super) struct Traffic {
     pub shares: RouteShares,
     pub times: Vec<Vec<f32>>,
+    pub loads: EdgeLoads,
     /// Number of averaged route choices.
     steps: usize,
 }
@@ -91,17 +86,25 @@ impl Roads {
         }
     }
 
-    /// Traffic without transit.
-    pub fn undisturbed(&self, routes: &CarRoutes) -> Traffic {
+    /// Traffic at the simulated times without transit.
+    pub fn undisturbed(&self, routes: &CarRoutes, drivers: &[f32]) -> Traffic {
+        /// Bottlenecks in a row that a route may pass.
+        const ROUNDS: usize = 8;
+        let shares = routes.shares(&self.baseline_tt);
+        let mut loads = self.loads(&routes.volumes(drivers, &shares), None);
+        for _ in 0..ROUNDS {
+            loads = self.loads(&routes.metered_volumes(drivers, &shares, &loads), None);
+        }
         Traffic {
-            shares: routes.shares(&self.baseline_tt),
+            shares,
+            loads,
             times: self.baseline_tt.clone(),
             steps: 1,
         }
     }
 
     /// Loads with signals that are timed for the volumes, as in the full simulation.
-    pub fn loads(&self, volumes: &EdgeVolumes, open: Option<&OpenShares>) -> EdgeLoads {
+    fn loads(&self, volumes: &EdgeVolumes, open: Option<&OpenShares>) -> EdgeLoads {
         volumes
             .par_iter()
             .enumerate()
@@ -140,11 +143,7 @@ impl Roads {
                     if (after - before).abs() < 1e-4 {
                         return time_s;
                     }
-                    let implied = implied_load(free, time_s);
-                    let peaking = (implied / before.max(1e-3)).clamp(1.0, MAX_PEAKING);
-                    let old = implied.max(before);
-                    let new = (old + (after - before) * peaking).max(0.0);
-                    let change = volume_delay_s(free, new) - volume_delay_s(free, old);
+                    let change = volume_delay_s(free, after) - volume_delay_s(free, before);
                     (time_s + change).max(free)
                 };
                 baseline.iter().enumerate().map(time).collect()
@@ -152,7 +151,8 @@ impl Roads {
             .collect()
     }
 
-    /// Lets drivers reconsider their routes until travel times and volumes nearly fit together.
+    /// Lets drivers reconsider their routes once for the new demand and capacity. Repeated calls
+    /// average the choices, so that travel times and volumes approach each other.
     /// `drivers` is the number of travellers who drive each leg.
     pub fn settle(
         &self,
@@ -162,15 +162,24 @@ impl Roads {
         before: &EdgeLoads,
         open: Option<&OpenShares>,
     ) {
-        for _ in 0..STEPS {
-            let volumes = routes.volumes(drivers, &traffic.shares);
-            traffic.times = self.times(before, &self.loads(&volumes, open));
-            traffic.steps += 1;
-            let latest = routes.shares(&traffic.times);
-            traffic.shares.approach(&latest, 1.0 / traffic.steps as f32);
-        }
-        let volumes = routes.volumes(drivers, &traffic.shares);
-        traffic.times = self.times(before, &self.loads(&volumes, open));
+        self.reload(traffic, routes, drivers, before, open);
+        traffic.steps += 1;
+        let latest = routes.shares(&traffic.times);
+        traffic.shares.approach(&latest, 1.0 / traffic.steps as f32);
+        self.reload(traffic, routes, drivers, before, open);
+    }
+
+    fn reload(
+        &self,
+        traffic: &mut Traffic,
+        routes: &CarRoutes,
+        drivers: &[f32],
+        before: &EdgeLoads,
+        open: Option<&OpenShares>,
+    ) {
+        let volumes = routes.metered_volumes(drivers, &traffic.shares, &traffic.loads);
+        traffic.loads = self.loads(&volumes, open);
+        traffic.times = self.times(before, &traffic.loads);
     }
 }
 
