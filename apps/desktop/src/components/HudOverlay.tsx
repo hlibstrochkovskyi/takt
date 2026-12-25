@@ -22,6 +22,7 @@ import { useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { DemandBrushKind, EditorTool, TransitMode } from "../ipc/types";
 import { useAppStore } from "../store/appStore";
+import { formatUsdM } from "../utils/format";
 import { CityCatalogContent, CitySwitcher } from "./CitySwitcher";
 import { PlaceSearch } from "./PlaceSearch";
 import { CrossSectionPanel } from "./CrossSectionPanel";
@@ -29,8 +30,7 @@ import { OptimizerDock } from "./OptimizerDock";
 import { TimelineDock } from "./TimelineDock";
 import {
   ConfirmButton,
-  formatUsdM,
-  MODE_DOT_COLORS,
+  MODE_COLORS as MODE_DOT_COLORS,
   PrecisionSlider,
   SectionHeader,
   SegmentedControl,

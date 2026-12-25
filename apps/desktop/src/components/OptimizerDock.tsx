@@ -3,9 +3,9 @@ import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { ObjectiveWeights, ParetoAlternativeDto, TransitMode } from "../ipc/types";
 import { useAppStore } from "../store/appStore";
+import { formatUsdM } from "../utils/format";
 import {
-  formatUsdM,
-  MODE_DOT_COLORS,
+  MODE_COLORS as MODE_DOT_COLORS,
   PrecisionSlider,
   SectionHeader,
   SegmentedControl,
