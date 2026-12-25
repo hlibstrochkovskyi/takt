@@ -77,7 +77,7 @@ fn validate_overpass_json(bytes: &[u8], label: &str) -> Result<OverpassResponse,
     if let Some(ref remark) = resp.remark {
         let lower = remark.to_ascii_lowercase();
         if lower.contains("error") || lower.contains("timeout") || lower.contains("memory") {
-            return Err(format!("Overpass runtime remark ({label}): {remark}"));
+            return Err(format!("Overpass reports ({label}): {remark}"));
         }
     }
     Ok(resp)
@@ -92,89 +92,83 @@ pub(crate) fn query_overpass_cached(
     label: &str,
     mirrors: &[&str],
 ) -> Result<OverpassResponse, IngestError> {
-    if cancel.is_cancelled() {
-        return Err(IngestError::Cancelled);
-    }
-
     let key = format!("{label}_{:016x}", fnv1a64(query.as_bytes()));
     if let Some(cached) = cache.read_overpass(&key) {
         match validate_overpass_json(&cached, label) {
-            Ok(parsed) => {
-                tracing::info!("overpass cache hit for {label}");
-                return Ok(parsed);
-            }
+            Ok(parsed) => return Ok(parsed),
             Err(err) => {
-                tracing::warn!("Evicting poisoned Overpass cache ({label}): {err}");
+                tracing::warn!("removing a damaged response from the cache: {err}");
                 cache.remove_overpass(&key);
             }
         }
     }
 
-    let mut errs = Vec::new();
-    let mut retryable_mirrors: Vec<&str> = Vec::new();
-    for pass in 0..2 {
-        let targets: Vec<&str> = if pass == 0 {
-            mirrors.to_vec()
-        } else {
-            if retryable_mirrors.is_empty() {
-                break;
-            }
+    let mut last_problem = String::new();
+    let mut to_try = mirrors.to_vec();
+    for pause in [Duration::ZERO, Duration::from_millis(3500)] {
+        if to_try.is_empty() {
+            break;
+        }
+        std::thread::sleep(pause);
+        let mut busy = Vec::new();
+        for mirror in to_try {
             if cancel.is_cancelled() {
                 return Err(IngestError::Cancelled);
             }
-            tracing::info!("Overpass mirrors busy ({label}); backing off 3.5s before retry...");
-            std::thread::sleep(Duration::from_millis(3500));
-            std::mem::take(&mut retryable_mirrors)
-        };
-
-        for mirror in targets {
-            if cancel.is_cancelled() {
-                return Err(IngestError::Cancelled);
-            }
-            tracing::info!(
-                "querying Overpass ({label}) via {mirror} (pass {})",
-                pass + 1
-            );
-            match client.post(mirror).form(&[("data", query)]).send() {
-                Ok(resp) if resp.status().is_success() => match resp.bytes() {
-                    Ok(b) if !b.is_empty() => match validate_overpass_json(&b, label) {
-                        Ok(parsed) => {
-                            let _ = cache.write_overpass(&key, &b);
-                            return Ok(parsed);
-                        }
-                        Err(err) => {
-                            tracing::warn!("Overpass mirror error ({mirror}): {err}");
-                            errs.push(format!("{mirror}: {err}"));
-                        }
-                    },
-                    Ok(_) => errs.push(format!("{mirror}: empty response")),
-                    Err(e) => errs.push(format!("{mirror}: body read failed: {e}")),
-                },
-                Ok(resp) => {
-                    let status = resp.status();
-                    tracing::warn!("Overpass mirror HTTP {status} ({mirror})");
-                    errs.push(format!("{mirror}: HTTP {status}"));
-                    if pass == 0
-                        && matches!(status.as_u16(), 429 | 502 | 503 | 504)
-                        && !retryable_mirrors.contains(&mirror)
-                    {
-                        retryable_mirrors.push(mirror);
-                    }
+            tracing::info!("asking {mirror} for {label}");
+            let problem = match ask_mirror(client, mirror, query, label) {
+                Ok((bytes, parsed)) => {
+                    // Without the cache the next import only takes longer.
+                    let _ = cache.write_overpass(&key, &bytes);
+                    return Ok(parsed);
                 }
-                Err(e) => {
-                    tracing::warn!("Overpass mirror request failed ({mirror}): {e}");
-                    errs.push(format!("{mirror}: {e}"));
+                Err(MirrorError::Busy(problem)) => {
+                    busy.push(mirror);
+                    problem
                 }
-            }
+                Err(MirrorError::Failed(problem)) => problem,
+            };
+            tracing::warn!("{mirror}: {problem}");
+            last_problem = format!("{mirror}: {problem}");
             std::thread::sleep(Duration::from_millis(600));
         }
+        to_try = busy;
     }
 
     Err(IngestError::Overpass(format!(
-        "All {} Overpass mirrors are currently overloaded or unavailable (last: {}). Wait a moment and retry, use a smaller zone, or import an offline .osm.pbf extract from download.geofabrik.de.",
-        mirrors.len(),
-        errs.last().map(|s| s.as_str()).unwrap_or("unknown error")
+        "none of the {} Overpass servers answered (last problem: {last_problem}). Try again in a minute, select a smaller area, or import an .osm.pbf file from download.geofabrik.de.",
+        mirrors.len()
     )))
+}
+
+enum MirrorError {
+    /// Worth another try after a pause.
+    Busy(String),
+    Failed(String),
+}
+
+fn ask_mirror(
+    client: &reqwest::blocking::Client,
+    mirror: &str,
+    query: &str,
+    label: &str,
+) -> Result<(Vec<u8>, OverpassResponse), MirrorError> {
+    let failed = |e: reqwest::Error| MirrorError::Failed(e.to_string());
+    let response = client
+        .post(mirror)
+        .form(&[("data", query)])
+        .send()
+        .map_err(failed)?;
+    let status = response.status();
+    if matches!(status.as_u16(), 429 | 502 | 503 | 504) {
+        return Err(MirrorError::Busy(status.to_string()));
+    }
+    if !status.is_success() {
+        return Err(MirrorError::Failed(status.to_string()));
+    }
+    let bytes = response.bytes().map_err(failed)?;
+    let parsed = validate_overpass_json(&bytes, label).map_err(MirrorError::Failed)?;
+    Ok((bytes.to_vec(), parsed))
 }
 
 /// Mirrors to try in order. The Swiss one only covers Switzerland.

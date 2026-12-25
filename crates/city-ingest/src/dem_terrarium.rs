@@ -1,3 +1,5 @@
+//! Terrain heights from the Terrarium tiles on AWS (<https://registry.opendata.aws/terrain-tiles/>).
+
 use crate::error::IngestError;
 use crate::progress::CancelFlag;
 use city_store::TileCache;
@@ -12,8 +14,7 @@ const TILE_SIZE: usize = 256;
 const MAX_TERRARIUM_ZOOM: u8 = 15;
 const MAX_GRID_DIM: u32 = 1024;
 
-/// Converts WGS84 `(lon, lat)` to fractional Web Mercator tile coordinates at zoom `z`.
-#[inline]
+/// Position in the grid of the tiles at zoom `z`, with the part within the tile as fraction.
 pub fn lon_lat_to_tile_f64(lon: f64, lat: f64, z: u8) -> (f64, f64) {
     let z = z.min(MAX_TERRARIUM_ZOOM);
     let n = (1u32 << z) as f64;
@@ -24,8 +25,7 @@ pub fn lon_lat_to_tile_f64(lon: f64, lat: f64, z: u8) -> (f64, f64) {
     (x, y)
 }
 
-/// Decodes AWS Terrarium RGB pixel into elevation in meters above sea level.
-#[inline]
+/// Metres above sea level of a pixel.
 pub fn decode_terrarium_rgb(r: u8, g: u8, b: u8) -> f32 {
     (r as f32) * 256.0 + (g as f32) + (b as f32) / 256.0 - 32768.0
 }
@@ -41,70 +41,60 @@ fn choose_dem_zoom(bbox: &BBox) -> u8 {
     }
 }
 
-/// Removes isolated SRTM/Terrarium resampling spikes & ringing craters (e.g. coastal ±1000m
-/// glitches) using a fast 7x7 selective median filter while preserving genuine hills, sharp peaks,
-/// and narrow V-shaped river valleys/gorges.
-pub(crate) fn despike_dem_tile(elevs: &mut [f32], w: usize, h: usize) {
-    if w < 3 || h < 3 || elevs.len() != w * h {
-        return;
-    }
+/// Removes single wrong pixels, which occur along coasts with errors of up to 1000 m. They are
+/// replaced by the median of their surroundings.
+fn remove_spikes(heights: &mut [f32], w: usize, h: usize) {
     const RADIUS: usize = 3;
-    const JUMP_PRECHECK_M: f32 = 35.0;
-    const MEDIAN_THRESH_M: f32 = 55.0;
-    const AXIS_CONTINUITY_M: f32 = 25.0;
-    let src = elevs.to_vec();
-    let mut win = Vec::with_capacity((2 * RADIUS + 1) * (2 * RADIUS + 1));
+    /// Smaller differences to the neighbours are normal.
+    const SUSPICIOUS_STEP_M: f32 = 35.0;
+    const MAX_DEVIATION_M: f32 = 55.0;
+    let original = heights.to_vec();
+    let mut nearby = Vec::with_capacity((2 * RADIUS + 1).pow(2));
     for y in 0..h {
-        let y0 = y.saturating_sub(RADIUS);
-        let y1 = (y + RADIUS + 1).min(h);
         for x in 0..w {
-            let v = src[y * w + x];
-            let has_jump = !v.is_finite()
-                || (y > 0 && (v - src[(y - 1) * w + x]).abs() > JUMP_PRECHECK_M)
-                || (y + 1 < h && (v - src[(y + 1) * w + x]).abs() > JUMP_PRECHECK_M)
-                || (x > 0 && (v - src[y * w + (x - 1)]).abs() > JUMP_PRECHECK_M)
-                || (x + 1 < w && (v - src[y * w + (x + 1)]).abs() > JUMP_PRECHECK_M);
-            if !has_jump {
+            let height = original[y * w + x];
+            let neighbours = [
+                (y > 0).then(|| original[(y - 1) * w + x]),
+                (y + 1 < h).then(|| original[(y + 1) * w + x]),
+                (x > 0).then(|| original[y * w + x - 1]),
+                (x + 1 < w).then(|| original[y * w + x + 1]),
+            ];
+            let is_step = |other: f32| (height - other).abs() > SUSPICIOUS_STEP_M;
+            let suspicious = !height.is_finite() || neighbours.into_iter().flatten().any(is_step);
+            if !suspicious || continues_in_a_line(&original, w, h, x, y) {
                 continue;
             }
-            // Preserve genuine narrow 1-D valleys, gorges, and ridges: if any collinear pair of
-            // opposite 8-neighbors agrees with `v` within `AXIS_CONTINUITY_M`, it's a continuous
-            // topographic feature rather than an isolated ringing spike!
-            if v.is_finite() && y > 0 && y + 1 < h && x > 0 && x + 1 < w {
-                let axes = [
-                    (src[(y - 1) * w + x], src[(y + 1) * w + x]),
-                    (src[y * w + (x - 1)], src[y * w + (x + 1)]),
-                    (src[(y - 1) * w + (x - 1)], src[(y + 1) * w + (x + 1)]),
-                    (src[(y - 1) * w + (x + 1)], src[(y + 1) * w + (x - 1)]),
-                ];
-                let continuous_feature = axes.iter().any(|&(a, b)| {
-                    (v - a).abs() <= AXIS_CONTINUITY_M && (v - b).abs() <= AXIS_CONTINUITY_M
-                });
-                if continuous_feature {
-                    continue;
-                }
+            nearby.clear();
+            for row in y.saturating_sub(RADIUS)..(y + RADIUS + 1).min(h) {
+                let start = row * w;
+                let columns = start + x.saturating_sub(RADIUS)..start + (x + RADIUS + 1).min(w);
+                nearby.extend(original[columns].iter().copied().filter(|v| v.is_finite()));
             }
-            let x0 = x.saturating_sub(RADIUS);
-            let x1 = (x + RADIUS + 1).min(w);
-            win.clear();
-            for ny in y0..y1 {
-                for nx in x0..x1 {
-                    let nv = src[ny * w + nx];
-                    if nv.is_finite() {
-                        win.push(nv);
-                    }
-                }
-            }
-            if win.is_empty() {
+            if nearby.is_empty() {
                 continue;
             }
-            let mid = win.len() / 2;
-            let (_, med, _) = win.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-            if !v.is_finite() || (v - *med).abs() > MEDIAN_THRESH_M {
-                elevs[y * w + x] = *med;
+            let middle = nearby.len() / 2;
+            let (_, median, _) = nearby.select_nth_unstable_by(middle, |a, b| a.total_cmp(b));
+            if !height.is_finite() || (height - *median).abs() > MAX_DEVIATION_M {
+                heights[y * w + x] = *median;
             }
         }
     }
+}
+
+/// True in valleys and on ridges: two opposite neighbours have about the same height. At the
+/// border of a tile there may be only one of them.
+fn continues_in_a_line(heights: &[f32], w: usize, h: usize, x: usize, y: usize) -> bool {
+    const SIMILAR_M: f32 = 25.0;
+    let is_similar = |dx: isize, dy: isize| {
+        let (x2, y2) = (x.checked_add_signed(dx)?, y.checked_add_signed(dy)?);
+        let inside = x2 < w && y2 < h;
+        inside.then(|| (heights[y2 * w + x2] - heights[y * w + x]).abs() <= SIMILAR_M)
+    };
+    [(0, 1), (1, 0), (1, 1), (1, -1)].iter().any(|&(dx, dy)| {
+        let opposite = [is_similar(dx, dy), is_similar(-dx, -dy)];
+        opposite.contains(&Some(true)) && !opposite.contains(&Some(false))
+    })
 }
 
 fn decode_tile_png(png_bytes: &[u8], z: u8, tx: u32, ty: u32) -> Result<Vec<f32>, IngestError> {
@@ -121,7 +111,7 @@ fn decode_tile_png(png_bytes: &[u8], z: u8, tx: u32, ty: u32) -> Result<Vec<f32>
     for px in rgb.pixels() {
         elevs.push(decode_terrarium_rgb(px[0], px[1], px[2]));
     }
-    despike_dem_tile(&mut elevs, TILE_SIZE, TILE_SIZE);
+    remove_spikes(&mut elevs, TILE_SIZE, TILE_SIZE);
     Ok(elevs)
 }
 
@@ -176,144 +166,146 @@ fn fetch_or_load_tile(
     Err(IngestError::Dem(format!("failed {url}: {last_err}")))
 }
 
-/// Samples a global pixel `(gpx, gpy)` seamlessly across the fetched Terrarium tile mosaic.
-fn sample_global_pixel(
-    tile_map: &BTreeMap<(u32, u32), Vec<f32>>,
-    max_tile: u32,
-    gpx: i64,
-    gpy: i64,
-) -> Option<f32> {
-    let max_px = ((max_tile as i64) + 1) * (TILE_SIZE as i64) - 1;
-    let cx = gpx.clamp(0, max_px);
-    let cy = gpy.clamp(0, max_px);
-    let tx = (cx / (TILE_SIZE as i64)) as u32;
-    let ty = (cy / (TILE_SIZE as i64)) as u32;
-    let lx = (cx % (TILE_SIZE as i64)) as usize;
-    let ly = (cy % (TILE_SIZE as i64)) as usize;
-    tile_map.get(&(tx, ty)).map(|t| t[ly * TILE_SIZE + lx])
+/// Tiles that together cover an area.
+struct Mosaic {
+    zoom: u8,
+    tiles: BTreeMap<(u32, u32), Vec<f32>>,
 }
 
-/// Fetches AWS Terrarium tiles covering the exact rounded-up `DemGrid` footprint
-/// (including a 1-pixel interpolation halo across tile seams) and builds a local-meter `DemGrid`.
+impl Mosaic {
+    /// Loads all tiles between two corners.
+    fn load(
+        south_west: LonLat,
+        north_east: LonLat,
+        zoom: u8,
+        cache: &TileCache,
+        cancel: &CancelFlag,
+        client: Option<&reqwest::blocking::Client>,
+    ) -> Result<Self, IngestError> {
+        let (west, south) = lon_lat_to_tile_f64(south_west.lon, south_west.lat, zoom);
+        let (east, north) = lon_lat_to_tile_f64(north_east.lon, north_east.lat, zoom);
+        // Interpolation at the border also needs the neighbouring pixels.
+        let margin = 1.5 / TILE_SIZE as f64;
+        let last = f64::from((1u32 << zoom) - 1);
+        let index = |position: f64| position.floor().clamp(0.0, last) as u32;
+        let columns = index(west - margin)..=index(east + margin);
+        let numbers: Vec<(u32, u32)> = (index(north - margin)..=index(south + margin))
+            .flat_map(|ty| columns.clone().map(move |tx| (tx, ty)))
+            .collect();
+        let load = |&(tx, ty): &(u32, u32)| {
+            if cancel.is_cancelled() {
+                return Err(IngestError::Cancelled);
+            }
+            Ok((
+                (tx, ty),
+                fetch_or_load_tile(client, cache, cancel, zoom, tx, ty)?,
+            ))
+        };
+        let tiles = numbers.par_iter().map(load).collect::<Result<_, _>>()?;
+        Ok(Self { zoom, tiles })
+    }
+
+    fn pixel(&self, x: i64, y: i64) -> Option<f32> {
+        let size = TILE_SIZE as i64;
+        let last = (size << self.zoom) - 1;
+        let (x, y) = (x.clamp(0, last), y.clamp(0, last));
+        let tile = self.tiles.get(&((x / size) as u32, (y / size) as u32))?;
+        tile.get((y % size * size + x % size) as usize).copied()
+    }
+
+    /// Height between the centres of the four nearest pixels.
+    fn height(&self, at: LonLat) -> Option<f32> {
+        let (x, y) = lon_lat_to_tile_f64(at.lon, at.lat, self.zoom);
+        let (x, y) = (x * TILE_SIZE as f64 - 0.5, y * TILE_SIZE as f64 - 0.5);
+        let (left, top) = (x.floor(), y.floor());
+        let (dx, dy) = ((x - left) as f32, (y - top) as f32);
+        let row = |y: i64| {
+            let x = left as i64;
+            let (a, b) = (self.pixel(x, y)?, self.pixel(x + 1, y)?);
+            Some(a + dx * (b - a))
+        };
+        let (upper, lower) = (row(top as i64)?, row(top as i64 + 1)?);
+        Some(upper + dy * (lower - upper))
+    }
+}
+
+/// Terrain of a city, or `None` if no elevation data is available.
 pub fn build_dem_grid(
-    buffered_bbox: &BBox,
+    area: &BBox,
     proj: &LocalProj,
     cache: &TileCache,
     cancel: &CancelFlag,
     allow_network: bool,
-) -> Result<DemGrid, IngestError> {
-    let sw = proj.to_local(LonLat::new(buffered_bbox.min_lon, buffered_bbox.min_lat));
-    let ne = proj.to_local(LonLat::new(buffered_bbox.max_lon, buffered_bbox.max_lat));
-    let width_m = (ne.x - sw.x).max(50.0);
-    let height_m = (ne.y - sw.y).max(50.0);
-
-    let cell_size_m = (width_m.max(height_m) / (MAX_GRID_DIM as f32)).max(20.0);
-    let cols = ((width_m / cell_size_m).ceil() as u32 + 1).clamp(2, MAX_GRID_DIM + 1);
-    let rows = ((height_m / cell_size_m).ceil() as u32 + 1).clamp(2, MAX_GRID_DIM + 1);
-
-    // Compute exact actual extent of the grid corners (including rounded-up east/north bounds)
-    let actual_max_x = sw.x + ((cols - 1) as f32) * cell_size_m;
-    let actual_max_y = sw.y + ((rows - 1) as f32) * cell_size_m;
-    let grid_sw_ll = proj.to_lon_lat(MetersXY::new(sw.x, sw.y));
-    let grid_ne_ll = proj.to_lon_lat(MetersXY::new(actual_max_x, actual_max_y));
-
-    let z = choose_dem_zoom(buffered_bbox);
-    let max_tile = (1u32 << z) - 1;
-    let (tx_min_f, ty_max_f) = lon_lat_to_tile_f64(grid_sw_ll.lon, grid_sw_ll.lat, z);
-    let (tx_max_f, ty_min_f) = lon_lat_to_tile_f64(grid_ne_ll.lon, grid_ne_ll.lat, z);
-
-    // Add 1-pixel interpolation halo before converting to tile indices so seam taps never miss a tile
-    let px_per_tile = TILE_SIZE as f64;
-    let halo = 1.5 / px_per_tile;
-    let tx_min = ((tx_min_f - halo).floor() as i64).clamp(0, max_tile as i64) as u32;
-    let tx_max = ((tx_max_f + halo).floor() as i64).clamp(0, max_tile as i64) as u32;
-    let ty_min = ((ty_min_f - halo).floor() as i64).clamp(0, max_tile as i64) as u32;
-    let ty_max = ((ty_max_f + halo).floor() as i64).clamp(0, max_tile as i64) as u32;
-
-    let mut tile_coords = Vec::new();
-    for ty in ty_min..=ty_max {
-        for tx in tx_min..=tx_max {
-            tile_coords.push((tx, ty));
-        }
-    }
+) -> Result<Option<DemGrid>, IngestError> {
+    let (origin, width_m, height_m) = extent(area, proj);
+    let cell_m = (width_m.max(height_m) / MAX_GRID_DIM as f32).max(20.0);
+    let points = |length_m: f32| ((length_m / cell_m).ceil() as u32 + 1).clamp(2, MAX_GRID_DIM + 1);
+    let (cols, rows) = (points(width_m), points(height_m));
+    let position = |col: u32, row: u32| {
+        proj.to_lon_lat(MetersXY::new(
+            origin.x + col as f32 * cell_m,
+            origin.y + row as f32 * cell_m,
+        ))
+    };
 
     let client = if allow_network {
-        Some(
-            reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(20))
-                .user_agent("urban-sim/0.1 (open urban mobility simulator)")
-                .build()
-                .map_err(|e| IngestError::Network(e.to_string()))?,
-        )
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent("urban-sim/0.1 (open urban mobility simulator)")
+            .build();
+        Some(client.map_err(|e| IngestError::Network(e.to_string()))?)
     } else {
         None
     };
-
-    let fetched: Result<Vec<((u32, u32), Vec<f32>)>, IngestError> = tile_coords
-        .par_iter()
-        .map(|&(tx, ty)| {
-            if cancel.is_cancelled() {
-                return Err(IngestError::Cancelled);
-            }
-            let data = fetch_or_load_tile(client.as_ref(), cache, cancel, z, tx, ty)?;
-            Ok(((tx, ty), data))
-        })
-        .collect();
-
-    let tiles_vec = match fetched {
-        Ok(v) => v,
+    let corners = (position(0, 0), position(cols - 1, rows - 1));
+    let zoom = choose_dem_zoom(area);
+    let mosaic = Mosaic::load(corners.0, corners.1, zoom, cache, cancel, client.as_ref());
+    let mosaic = match mosaic {
+        Ok(mosaic) => mosaic,
         Err(IngestError::Cancelled) => return Err(IngestError::Cancelled),
         Err(err) => {
-            if allow_network {
-                tracing::warn!("DEM fetch failed ({err}); falling back to flat 0m elevation grid");
-            }
-            return Ok(DemGrid::flat(sw.x, sw.y, width_m, height_m, 0.0));
+            tracing::warn!("no elevation data: {err}");
+            return Ok(None);
         }
     };
+    let heights = (0..rows)
+        .flat_map(|row| (0..cols).map(move |col| (col, row)))
+        .map(|(col, row)| mosaic.height(position(col, row)))
+        .collect::<Option<Vec<f32>>>()
+        .ok_or_else(|| IngestError::Dem("the elevation tiles do not cover the city".into()))?;
+    Ok(Some(DemGrid::new(
+        origin.x, origin.y, cell_m, cols, rows, heights,
+    )?))
+}
 
-    let tile_map: BTreeMap<(u32, u32), Vec<f32>> = tiles_vec.into_iter().collect();
+/// Terrain at sea level for cities without elevation data.
+pub fn flat_dem_grid(area: &BBox, proj: &LocalProj) -> DemGrid {
+    let (origin, width_m, height_m) = extent(area, proj);
+    DemGrid::flat(origin.x, origin.y, width_m, height_m, 0.0)
+}
 
-    // Seam-free bilinear sampling in global pixel space (pixel-center aligned: -0.5 px)
-    let mut elevations_m = vec![0.0f32; (cols as usize) * (rows as usize)];
-    for r in 0..rows {
-        let y = sw.y + (r as f32) * cell_size_m;
-        for c in 0..cols {
-            let x = sw.x + (c as f32) * cell_size_m;
-            let ll = proj.to_lon_lat(MetersXY::new(x, y));
-            let (fx, fy) = lon_lat_to_tile_f64(ll.lon, ll.lat, z);
-
-            let gx = fx * px_per_tile - 0.5;
-            let gy = fy * px_per_tile - 0.5;
-            let x0 = gx.floor() as i64;
-            let y0 = gy.floor() as i64;
-            let dx = (gx - x0 as f64) as f32;
-            let dy = (gy - y0 as f64) as f32;
-
-            let z00 = sample_global_pixel(&tile_map, max_tile, x0, y0)
-                .ok_or_else(|| IngestError::Dem("missing DEM mosaic pixel (0,0)".into()))?;
-            let z10 = sample_global_pixel(&tile_map, max_tile, x0 + 1, y0).unwrap_or(z00);
-            let z01 = sample_global_pixel(&tile_map, max_tile, x0, y0 + 1).unwrap_or(z00);
-            let z11 = sample_global_pixel(&tile_map, max_tile, x0 + 1, y0 + 1).unwrap_or(z00);
-
-            let z0 = z00 + dx * (z10 - z00);
-            let z1 = z01 + dx * (z11 - z01);
-            elevations_m[(r as usize) * (cols as usize) + (c as usize)] = z0 + dy * (z1 - z0);
-        }
-    }
-
-    Ok(DemGrid::new(
-        sw.x,
-        sw.y,
-        cell_size_m,
-        cols,
-        rows,
-        elevations_m,
-    )?)
+/// South-western corner, width and height.
+fn extent(area: &BBox, proj: &LocalProj) -> (MetersXY, f32, f32) {
+    let origin = proj.to_local(LonLat::new(area.min_lon, area.min_lat));
+    let end = proj.to_local(LonLat::new(area.max_lon, area.max_lat));
+    (
+        origin,
+        (end.x - origin.x).max(50.0),
+        (end.y - origin.y).max(50.0),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SIZE: usize = 32;
+
+    fn terrain(height: impl Fn(usize, usize) -> f32) -> Vec<f32> {
+        (0..SIZE * SIZE)
+            .map(|i| height(i % SIZE, i / SIZE))
+            .collect()
+    }
 
     #[test]
     fn terrarium_colours_and_tile_numbers() {
@@ -324,49 +316,48 @@ mod tests {
     }
 
     #[test]
-    fn despike_removes_terrarium_ringing_craters_and_preserves_slopes() {
-        let (w, h) = (32, 32);
-        // Smooth linear mountain slope rising 10m per pixel (~25% grade at 40m pixels -> real hills)
-        let mut grid = vec![0.0f32; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                grid[y * w + x] = 100.0 + (x as f32) * 10.0;
-            }
+    fn single_wrong_pixels_are_replaced() {
+        let slope = terrain(|x, _| 100.0 + 10.0 * x as f32);
+        let mut damaged = slope.clone();
+        // Values from a tile at the coast near Odesa.
+        let wrong = [
+            (15, 15, -1450.0),
+            (16, 15, 1076.0),
+            (15, 16, -486.0),
+            (16, 16, 460.0),
+        ];
+        for (x, y, height) in wrong {
+            damaged[y * SIZE + x] = height;
         }
-        let clean = grid.clone();
-        // Inject a 3x3 coastal ringing crater (-1450m / +1076m like Odesa tile 12/2398/1449)
-        grid[15 * w + 15] = -1450.0;
-        grid[15 * w + 16] = 1076.0;
-        grid[16 * w + 15] = -486.0;
-        grid[16 * w + 16] = 460.0;
-
-        despike_dem_tile(&mut grid, w, h);
-
-        // Ringing crater pixels must be snapped back near the true slope (~250..260m)
-        for &(y, x) in &[(15, 15), (15, 16), (16, 15), (16, 16)] {
+        remove_spikes(&mut damaged, SIZE, SIZE);
+        for (repaired, height) in damaged.iter().zip(&slope) {
             assert!(
-                (grid[y * w + x] - clean[y * w + x]).abs() <= 20.0,
-                "corrupt pixel ({y},{x}) not despiked: got {}, expected ~{}",
-                grid[y * w + x],
-                clean[y * w + x]
+                (repaired - height).abs() <= 20.0,
+                "{repaired} instead of {height}"
             );
         }
-        // Genuine mountain slope pixels far from the spike remain untouched
-        assert!((grid[5 * w + 28] - clean[5 * w + 28]).abs() < 1e-4);
+    }
 
-        // Steep V-shaped river valley (25 m/px walls, 0m floor along Y) must NOT invert into a ridge!
-        let mut valley = vec![0.0f32; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                valley[y * w + x] = ((x as isize - 16).abs() as f32) * 25.0;
-            }
-        }
-        let valley_clean = valley.clone();
-        despike_dem_tile(&mut valley, w, h);
-        assert!(
-            (valley[16 * w + 16] - valley_clean[16 * w + 16]).abs() < 1e-4,
-            "valley floor must stay 0m, got {}",
-            valley[16 * w + 16]
-        );
+    #[test]
+    fn steep_valleys_stay_as_they_are() {
+        let valley = terrain(|x, _| 40.0 * x.abs_diff(16) as f32);
+        let mut filtered = valley.clone();
+        remove_spikes(&mut filtered, SIZE, SIZE);
+        assert!(filtered == valley);
+    }
+
+    #[test]
+    fn heights_are_interpolated_across_the_border_of_two_tiles() {
+        let tile = |first: usize| {
+            (0..TILE_SIZE * TILE_SIZE)
+                .map(|i| (first + i % TILE_SIZE) as f32)
+                .collect::<Vec<_>>()
+        };
+        let tiles = BTreeMap::from([((0, 0), tile(0)), ((1, 0), tile(TILE_SIZE))]);
+        let mosaic = Mosaic { zoom: 1, tiles };
+        // The border between the tiles is at the prime meridian.
+        let height = mosaic.height(LonLat::new(0.0, 60.0)).unwrap();
+        assert!((height - (TILE_SIZE as f32 - 0.5)).abs() < 1e-3, "{height}");
+        assert!(mosaic.height(LonLat::new(10.0, -60.0)).is_none());
     }
 }

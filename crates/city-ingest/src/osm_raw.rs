@@ -458,13 +458,14 @@ pub fn parse_meters(raw: &str) -> Option<f32> {
 
 /// Kind and attraction of a point of interest.
 pub fn classify_poi_tags(tags: &Tags) -> Option<(PoiKind, f32)> {
-    match tags.get("railway") {
-        Some("station" | "halt" | "subway_entrance") => return Some((PoiKind::TransitHub, 8.0)),
-        _ => {}
+    if matches!(
+        tags.get("railway"),
+        Some("station" | "halt" | "subway_entrance")
+    ) {
+        return Some((PoiKind::TransitHub, 8.0));
     }
-    match tags.get("aeroway") {
-        Some("terminal" | "aerodrome") => return Some((PoiKind::Airport, 15.0)),
-        _ => {}
+    if matches!(tags.get("aeroway"), Some("terminal" | "aerodrome")) {
+        return Some((PoiKind::Airport, 15.0));
     }
     if let Some(amenity) = tags.get("amenity") {
         return match amenity {

@@ -1,3 +1,5 @@
+//! Import of a city from OpenStreetMap and elevation tiles.
+
 pub mod buildings;
 pub mod dem_terrarium;
 pub mod error;
@@ -14,7 +16,7 @@ pub use osm_transit::{fetch_osm_transit_routes, OsmTransitRouteDraft};
 pub use progress::{CancelFlag, IngestProgress, IngestStage, ProgressSink};
 
 use crate::buildings::extract_buildings_and_pois;
-use crate::dem_terrarium::build_dem_grid;
+use crate::dem_terrarium::{build_dem_grid, flat_dem_grid};
 use crate::graph_builder::build_road_graph;
 use crate::osm_overpass::fetch_overpass;
 use crate::osm_pbf::parse_osm_pbf;
@@ -26,7 +28,10 @@ use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-/// Buffer added around the user's selected bbox so boundary intersections and DEM edges stay intact.
+/// Marks the source of cities whose terrain is flat because there was no elevation data.
+pub const NO_ELEVATION: &str = " without elevation";
+
+/// Streets this far outside of the selected area are imported as well.
 pub const DEFAULT_BUFFER_METERS: f64 = 500.0;
 
 #[derive(Debug, Clone)]
@@ -103,7 +108,9 @@ fn ingest(
     let dem = stages.run(IngestStage::FetchingDem, "dem_fetch", || {
         build_dem_grid(&buffered_bbox, &proj, cache, cancel, opts.fetch_dem)
     })?;
-    let (raw, source) = match source {
+    let has_dem = dem.is_some();
+    let dem = dem.unwrap_or_else(|| flat_dem_grid(&buffered_bbox, &proj));
+    let (raw, mut source) = match source {
         OsmSource::Overpass => {
             let raw = stages.run(IngestStage::FetchingOsm, "osm_overpass", || {
                 fetch_overpass(&buffered_bbox, cache, cancel, opts.include_buildings)
@@ -118,6 +125,9 @@ fn ingest(
             (raw, format!("pbf:{}", file.unwrap_or("local")))
         }
     };
+    if !has_dem {
+        source.push_str(NO_ELEVATION);
+    }
     let world = compile(&mut stages, opts, buffered_bbox, proj, dem, raw, source)?;
     let summary = stages.run(IngestStage::SavingBundle, "save_bundle", || {
         Ok(store.save_city(&world)?)
