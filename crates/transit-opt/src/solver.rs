@@ -9,7 +9,7 @@ use crate::config::{
     OptimizerProgress, PreviewLine,
 };
 use crate::corridors::corridors_for_unmet_trips;
-use crate::design::{Candidate, DesignSpace, Genome, Precision};
+use crate::design::{Candidate, DesignSpace, Genome};
 use crate::finalists::select_finalists;
 use crate::headways::tune_headways;
 use crate::moves::MOVES;
@@ -20,7 +20,7 @@ use crate::seeds::starting_genomes;
 use core_types::CityWorld;
 use demand_gen::{DemandModel, SplitMix64};
 use rayon::prelude::*;
-use sim_engine::SimConfig;
+use sim_engine::{SampleSize, SimConfig};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -244,7 +244,7 @@ impl<'a> Search<'a> {
             .into_par_iter()
             .map(|genome| {
                 monitor.check().ok()?;
-                space.evaluate(world, genome, Precision::Search)
+                space.evaluate(world, genome, SampleSize::Search)
             })
             .collect();
         self.monitor.check()?;
@@ -415,7 +415,7 @@ impl<'a> Search<'a> {
                 self.demand,
                 &known,
                 &self.space.hubs,
-                &candidate.metrics.top_unmet_od,
+                &candidate.unmet_pairs,
                 PER_NETWORK,
             ));
             for (line, spec) in (self.space.first_new_line()..).zip(&candidate.genome) {
@@ -449,12 +449,13 @@ impl<'a> Search<'a> {
                 if monitor.check().is_err() {
                     return Vec::new();
                 }
-                let candidate = &self.pool[i];
-                let (genome, network) = (candidate.genome.clone(), candidate.network.clone());
-                let candidate = space.assess(world, genome, network, Precision::Full);
+                let genome = self.pool[i].genome.clone();
+                let Some(candidate) = space.evaluate(world, genome, SampleSize::Full) else {
+                    return Vec::new();
+                };
                 let tuned = tune_headways(&candidate, space);
                 let tuned = (tuned != candidate.genome)
-                    .then(|| space.evaluate(world, tuned, Precision::Full))
+                    .then(|| space.evaluate(world, tuned, SampleSize::Full))
                     .flatten();
                 tuned.into_iter().chain([candidate]).collect()
             })

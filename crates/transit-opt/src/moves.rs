@@ -118,7 +118,7 @@ fn add_line(
             let mode = space.mode_for(c, preferred)?;
             let new = 1.0 - space.overlap(genome, c, mode);
             Some((
-                space.routes.demand_in_reach(c, &parent.unmet) * new * new,
+                space.routes.demand_in_reach(c, &parent.unmet_by_zone) * new * new,
                 c,
                 mode,
             ))

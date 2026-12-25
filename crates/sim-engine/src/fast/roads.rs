@@ -18,6 +18,11 @@ pub(super) type OpenShares = Vec<[f32; NUM_ROUTING_PERIODS]>;
 /// Volume in the busiest hour of a period relative to its mean hour. The agreement with the full
 /// simulation hardly changes between 1.0 and 1.3.
 const PEAK_HOUR: f32 = 1.25;
+/// Route choices per round, and the change of travel times below which they have settled. With a
+/// fixed small number of steps, streets that lose a lane end up in an arbitrary state.
+const MAX_STEPS: usize = 8;
+const SETTLED: f64 = 0.01;
+
 /// Effect of transit that takes road space, `None` if no line uses a street.
 pub(super) fn open_shares(world: &CityWorld, net: &TransitNetwork) -> Option<OpenShares> {
     let graph = &world.graph;
@@ -59,8 +64,8 @@ pub(super) struct Traffic {
     pub shares: RouteShares,
     pub times: Vec<Vec<f32>>,
     pub loads: EdgeLoads,
-    /// Number of averaged route choices.
-    steps: usize,
+    /// Number of averaged route choices per period.
+    steps: [u16; NUM_ROUTING_PERIODS],
 }
 
 impl Roads {
@@ -90,70 +95,70 @@ impl Roads {
     pub fn undisturbed(&self, routes: &CarRoutes, drivers: &[f32]) -> Traffic {
         /// Bottlenecks in a row that a route may pass.
         const ROUNDS: usize = 8;
+        const ALL: [bool; NUM_ROUTING_PERIODS] = [true; NUM_ROUTING_PERIODS];
         let shares = routes.shares(&self.baseline_tt);
         let mut loads = self.loads(&routes.volumes(drivers, &shares), None);
         for _ in 0..ROUNDS {
-            loads = self.loads(&routes.metered_volumes(drivers, &shares, &loads), None);
+            let volumes = routes.metered_volumes(drivers, &shares, &loads, ALL);
+            loads = self.loads(&volumes, None);
         }
         Traffic {
             shares,
             loads,
             times: self.baseline_tt.clone(),
-            steps: 1,
+            steps: [1; NUM_ROUTING_PERIODS],
         }
     }
 
-    /// Loads with signals that are timed for the volumes, as in the full simulation.
     fn loads(&self, volumes: &EdgeVolumes, open: Option<&OpenShares>) -> EdgeLoads {
-        volumes
+        let periods = volumes.par_iter().enumerate();
+        periods
+            .map(|(p, persons)| self.period_loads(p, persons, open))
+            .collect()
+    }
+
+    /// Loads with signals that are timed for the volumes, as in the full simulation.
+    fn period_loads(&self, p: usize, persons: &[f32], open: Option<&OpenShares>) -> Vec<f32> {
+        let per_hour = PEAK_HOUR / PERIOD_HOURS[p] / DEFAULT_CAR_OCCUPANCY;
+        let open = |e: usize| open.map_or(1.0, |shares| shares[e][p]);
+        let mut green = self.usual_green.clone();
+        let demand = |e: usize| persons[e] * per_hour / (self.saturation_vph[e] * open(e));
+        let split = |&v: &usize| Some((v, self.topology.green_split(v, demand)?));
+        let splits: Vec<_> = self
+            .signals
             .par_iter()
-            .enumerate()
-            .map(|(p, persons)| {
-                let per_hour = PEAK_HOUR / PERIOD_HOURS[p] / DEFAULT_CAR_OCCUPANCY;
-                let open = |e: usize| open.map_or(1.0, |shares| shares[e][p]);
-                let mut green = self.usual_green.clone();
-                for &v in &self.signals {
-                    let demand =
-                        |e: usize| persons[e] * per_hour / (self.saturation_vph[e] * open(e));
-                    if let Some(split) = self.topology.green_split(v, demand) {
-                        for e in self.topology.incoming(v) {
-                            green[e] = split[self.topology.edge_axis[e] as usize];
-                        }
-                    }
-                }
-                let capacity =
-                    |e: usize| self.along_vph[e].min(self.saturation_vph[e] * green[e]) * open(e);
-                (0..persons.len())
-                    .map(|e| persons[e] * per_hour / capacity(e).max(1.0))
-                    .collect()
-            })
+            .with_min_len(256)
+            .filter_map(split)
+            .collect();
+        for (v, split) in splits {
+            for e in self.topology.incoming(v) {
+                green[e] = split[self.topology.edge_axis[e] as usize];
+            }
+        }
+        let capacity =
+            |e: usize| self.along_vph[e].min(self.saturation_vph[e] * green[e]) * open(e);
+        (0..persons.len())
+            .map(|e| persons[e] * per_hour / capacity(e).max(1.0))
             .collect()
     }
 
     /// Link times after the loads changed from `before` to `after`. An unchanged link keeps its
     /// simulated time.
-    fn times(&self, before: &EdgeLoads, after: &EdgeLoads) -> Vec<Vec<f32>> {
-        self.baseline_tt
-            .par_iter()
-            .enumerate()
-            .map(|(p, baseline)| {
-                let time = |(e, &time_s): (usize, &f32)| {
-                    let free = self.free_flow_s[e];
-                    let (before, after) = (before[p][e], after[p][e]);
-                    if (after - before).abs() < 1e-4 {
-                        return time_s;
-                    }
-                    let change = volume_delay_s(free, after) - volume_delay_s(free, before);
-                    (time_s + change).max(free)
-                };
-                baseline.iter().enumerate().map(time).collect()
-            })
-            .collect()
+    fn period_times(&self, p: usize, before: &[f32], after: &[f32]) -> Vec<f32> {
+        let time = |(e, &time_s): (usize, &f32)| {
+            let free = self.free_flow_s[e];
+            if (after[e] - before[e]).abs() < 1e-4 {
+                return time_s;
+            }
+            let change = volume_delay_s(free, after[e]) - volume_delay_s(free, before[e]);
+            (time_s + change).max(free)
+        };
+        self.baseline_tt[p].iter().enumerate().map(time).collect()
     }
 
-    /// Lets drivers reconsider their routes once for the new demand and capacity. Repeated calls
-    /// average the choices, so that travel times and volumes approach each other.
-    /// `drivers` is the number of travellers who drive each leg.
+    /// Lets drivers reconsider their routes for the new demand and capacity until travel times
+    /// settle, separately for each period. The choices are averaged, so that times and volumes
+    /// approach each other. `drivers` is the number of travellers who drive each leg.
     pub fn settle(
         &self,
         traffic: &mut Traffic,
@@ -162,13 +167,24 @@ impl Roads {
         before: &EdgeLoads,
         open: Option<&OpenShares>,
     ) {
-        self.reload(traffic, routes, drivers, before, open);
-        traffic.steps += 1;
-        let latest = routes.shares(&traffic.times);
-        traffic.shares.approach(&latest, 1.0 / traffic.steps as f32);
-        self.reload(traffic, routes, drivers, before, open);
+        let mut moving = [true; NUM_ROUTING_PERIODS];
+        for _ in 0..MAX_STEPS {
+            let change = self.reload(traffic, routes, drivers, before, open, moving);
+            for (p, moving) in moving.iter_mut().enumerate() {
+                *moving &= change[p] >= SETTLED;
+                traffic.steps[p] += u16::from(*moving);
+            }
+            if moving == [false; NUM_ROUTING_PERIODS] {
+                return;
+            }
+            let step = traffic.steps.map(|steps| 1.0 / f32::from(steps));
+            routes.reconsider(&mut traffic.shares, &traffic.times, moving, step);
+        }
+        self.reload(traffic, routes, drivers, before, open, moving);
     }
 
+    /// Updates volumes and times for the current routes in the given periods. Returns the change
+    /// of travel times relative to the time that all drivers spend on the road.
     fn reload(
         &self,
         traffic: &mut Traffic,
@@ -176,10 +192,31 @@ impl Roads {
         drivers: &[f32],
         before: &EdgeLoads,
         open: Option<&OpenShares>,
-    ) {
-        let volumes = routes.metered_volumes(drivers, &traffic.shares, &traffic.loads);
-        traffic.loads = self.loads(&volumes, open);
-        traffic.times = self.times(before, &traffic.loads);
+        periods: [bool; NUM_ROUTING_PERIODS],
+    ) -> [f64; NUM_ROUTING_PERIODS] {
+        let volumes = routes.metered_volumes(drivers, &traffic.shares, &traffic.loads, periods);
+        let mut change = [0.0; NUM_ROUTING_PERIODS];
+        (
+            &mut traffic.loads,
+            &mut traffic.times,
+            &mut change,
+            &volumes,
+        )
+            .into_par_iter()
+            .enumerate()
+            .filter(|&(p, _)| periods[p])
+            .for_each(|(p, (loads, times, change, volumes))| {
+                *loads = self.period_loads(p, volumes, open);
+                let new = self.period_times(p, &before[p], loads);
+                let (mut changed, mut total) = (0.0f64, 0.0f64);
+                for ((&volume, &old), &new) in volumes.iter().zip(times.iter()).zip(&new) {
+                    changed += (volume * (new - old).abs()) as f64;
+                    total += (volume * new) as f64;
+                }
+                *times = new;
+                *change = changed / total.max(1.0);
+            });
+        change
     }
 }
 
@@ -197,18 +234,21 @@ mod tests {
         simulated[1][1] = 11.0;
         simulated[1][2] = 200.0;
         let roads = Roads::new(graph, free, simulated);
-        let before = vec![vec![0.8f32; m]; NUM_ROUTING_PERIODS];
-        assert_eq!(roads.times(&before, &before), roads.baseline_tt);
+        let before = vec![0.8f32; m];
+        assert_eq!(
+            roads.period_times(1, &before, &before),
+            roads.baseline_tt[1]
+        );
 
         let mut after = before.clone();
-        after[1][1] = 0.4;
-        after[1][2] = 0.7;
-        after[1][3] = 0.0;
-        let relieved = &roads.times(&before, &after)[1];
+        after[1] = 0.4;
+        after[2] = 0.7;
+        after[3] = 0.0;
+        let relieved = roads.period_times(1, &before, &after);
         assert!(relieved[1] < 11.0 && relieved[2] < 200.0);
         assert!(relieved.iter().all(|&t| t >= 10.0));
-        after[1][2] = 1.6;
-        assert!(roads.times(&before, &after)[1][2] > 200.0);
+        after[2] = 1.6;
+        assert!(roads.period_times(1, &before, &after)[2] > 200.0);
     }
 
     #[test]

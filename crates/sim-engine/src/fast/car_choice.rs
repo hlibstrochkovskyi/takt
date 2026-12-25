@@ -140,22 +140,53 @@ impl CarRoutes {
 
     /// Logit choice among the routes of each leg.
     pub fn shares(&self, period_tt: &[Vec<f32>]) -> RouteShares {
-        let of_leg = |leg: usize| {
-            let times: Vec<f32> = self.times(leg, period_tt).collect();
-            let fastest = times.iter().copied().fold(f32::INFINITY, f32::min).max(1.0);
-            let weight = |time: &f32| (ROUTE_CHOICE * (1.0 - time / fastest)).exp();
-            let total: f32 = times.iter().map(weight).sum();
-            times
-                .into_iter()
-                .map(move |time| weight(&time) / total)
-                .collect::<Vec<_>>()
-        };
+        let legs = (0..self.legs.len()).into_par_iter();
         RouteShares(
+            legs.flat_map_iter(|leg| self.leg_shares(leg, period_tt))
+                .collect(),
+        )
+    }
+
+    fn leg_shares(&self, leg: usize, period_tt: &[Vec<f32>]) -> Vec<f32> {
+        let mut shares: Vec<f32> = self.times(leg, period_tt).collect();
+        let fastest = shares
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min)
+            .max(1.0);
+        for share in &mut shares {
+            *share = (ROUTE_CHOICE * (1.0 - *share / fastest)).exp();
+        }
+        let total: f32 = shares.iter().sum();
+        shares.iter_mut().for_each(|share| *share /= total);
+        shares
+    }
+
+    /// Moves the shares in the given periods towards the choice at new travel times.
+    pub fn reconsider(
+        &self,
+        shares: &mut RouteShares,
+        period_tt: &[Vec<f32>],
+        periods: [bool; NUM_ROUTING_PERIODS],
+        step: [f32; NUM_ROUTING_PERIODS],
+    ) {
+        let old = &shares.0;
+        let of_leg = |leg: usize| {
+            let p = self.periods[leg] as usize;
+            let mut next = old[self.leg_range(leg)].to_vec();
+            if periods[p] && next.len() > 1 {
+                for (share, latest) in next.iter_mut().zip(self.leg_shares(leg, period_tt)) {
+                    *share += step[p] * (latest - *share);
+                }
+            }
+            next
+        };
+        *shares = RouteShares(
             (0..self.legs.len())
                 .into_par_iter()
                 .flat_map_iter(of_leg)
                 .collect(),
-        )
+        );
     }
 
     pub fn drives(&self, shares: &RouteShares, period_tt: &[Vec<f32>]) -> Drives {
@@ -176,22 +207,25 @@ impl CarRoutes {
 
     /// Person trips per period and edge, given the number of travellers who drive each leg.
     pub fn volumes(&self, drivers: &[f32], shares: &RouteShares) -> EdgeVolumes {
-        self.load(drivers, shares, |_, _| 1.0)
+        self.load(drivers, shares, |_, _| 1.0, |_| true)
     }
 
     /// Like `volumes`, but links that are overloaded only pass on what they can discharge, so
     /// that the queue at one bottleneck relieves the streets behind it (Bliemer et al. 2014).
+    /// Other periods than the given ones stay empty.
     pub fn metered_volumes(
         &self,
         drivers: &[f32],
         shares: &RouteShares,
         loads: &EdgeLoads,
+        periods: [bool; NUM_ROUTING_PERIODS],
     ) -> EdgeVolumes {
-        let passed: EdgeLoads = loads
-            .iter()
-            .map(|x| x.iter().map(|x| 1.0 / x.max(1.0)).collect())
-            .collect();
-        self.load(drivers, shares, |p, e| passed[p][e])
+        self.load(
+            drivers,
+            shares,
+            |p, e| 1.0 / loads[p][e].max(1.0),
+            |p| periods[p],
+        )
     }
 
     /// `passed(period, edge)` is the share of the traffic on an edge that leaves it.
@@ -200,17 +234,20 @@ impl CarRoutes {
         drivers: &[f32],
         shares: &RouteShares,
         passed: impl Fn(usize, usize) -> f32 + Sync,
+        wanted: impl Fn(usize) -> bool + Sync,
     ) -> EdgeVolumes {
         // Parts of fixed size keep floating-point sums independent of the thread count.
-        const PARTS: usize = 24;
-        let size = self.legs.len().div_ceil(PARTS).max(1);
+        const LEGS_PER_PART: usize = 2000;
         let parts: Vec<[Vec<f32>; NUM_ROUTING_PERIODS]> = self
             .by_period
-            .par_chunks(size)
+            .par_chunks(LEGS_PER_PART)
             .map(|legs| {
                 let mut volumes: [Vec<f32>; NUM_ROUTING_PERIODS] = Default::default();
                 for leg in legs.iter().map(|&leg| leg as usize) {
                     let p = self.periods[leg] as usize;
+                    if !wanted(p) {
+                        continue;
+                    }
                     let volume = &mut volumes[p];
                     volume.resize(self.num_edges, 0.0);
                     let shares = &shares.0[self.leg_range(leg)];
@@ -229,7 +266,7 @@ impl CarRoutes {
             .into_par_iter()
             .map(|p| {
                 let mut total = vec![0.0; self.num_edges];
-                for part in &parts {
+                for part in parts.iter().filter(|_| wanted(p)) {
                     for (total, value) in total.iter_mut().zip(&part[p]) {
                         *total += value;
                     }
@@ -237,14 +274,5 @@ impl CarRoutes {
                 total
             })
             .collect()
-    }
-}
-
-impl RouteShares {
-    /// Moves the shares towards newer ones by the given step.
-    pub fn approach(&mut self, latest: &Self, step: f32) {
-        for (share, latest) in self.0.iter_mut().zip(&latest.0) {
-            *share += step * (latest - *share);
-        }
     }
 }

@@ -23,7 +23,7 @@ pub use common::{
     NUM_ROUTING_PERIODS, NUM_TIME_BINS, SECONDS_PER_DAY,
 };
 pub use error::SimError;
-pub use fast::{FastEvalContext, FastEvalMetrics};
+pub use fast::{DetailedEvaluation, FastEvalContext, FastEvalMetrics, SampleSize};
 pub use isochrone::{compute_isochrone, IsochroneHex, IsochroneMode, IsochroneResult};
 pub use meso::{
     run_meso_simulation, run_meso_simulation_with_transit,

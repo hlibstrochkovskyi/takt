@@ -9,7 +9,7 @@ use crate::score::Gains;
 use core_types::{CityWorld, DepotId, MetersXY};
 use demand_gen::DemandModel;
 use econ_model::{evaluate_economics, EconomicsSummary};
-use sim_engine::{FastEvalContext, FastEvalMetrics, SimConfig};
+use sim_engine::{FastEvalContext, FastEvalMetrics, SampleSize, SimConfig};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -65,13 +65,6 @@ impl LineSpec {
     }
 }
 
-/// Size of the sample of travellers in an evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Precision {
-    Search,
-    Full,
-}
-
 /// An evaluated network.
 #[derive(Clone)]
 pub(crate) struct Candidate {
@@ -81,8 +74,9 @@ pub(crate) struct Candidate {
     pub economics: EconomicsSummary,
     pub validation: ValidationReport,
     pub gains: Gains,
-    /// Remaining car traffic per zone, only known from the search.
-    pub unmet: Vec<f32>,
+    /// Remaining car traffic per zone and between the zones with the most of it.
+    pub unmet_by_zone: Vec<f32>,
+    pub unmet_pairs: Vec<(u16, u16, f32)>,
 }
 
 impl Candidate {
@@ -262,8 +256,6 @@ impl DesignSpace {
             )?;
             net.lines.last_mut()?.service = spec.service();
         }
-        self.plan_cycles(world, &mut net);
-        self.assign_depots(world, &mut net);
         self.connect_stops(&mut net);
         Some(net)
     }
@@ -277,14 +269,6 @@ impl DesignSpace {
     ) {
         self.routes.extend(world, demand, &corridors);
         self.corridors.extend(corridors);
-    }
-
-    /// Computes the round trip times in the peak with the lanes that the network takes from cars.
-    pub fn plan_cycles(&self, world: &CityWorld, net: &mut TransitNetwork) {
-        let road_times = self.evaluator.period_tt_for_network(world, net);
-        for line in &mut net.lines {
-            line.planning_cycle_s = Some(line.peak_cycle_s(world, &net.stops, &road_times));
-        }
     }
 
     /// Stables the new lines in existing depots with free space, else in one new depot per mode.
@@ -354,29 +338,18 @@ impl DesignSpace {
         &self,
         world: &CityWorld,
         genome: Genome,
-        precision: Precision,
+        size: SampleSize,
     ) -> Option<Candidate> {
-        let network = self.build(world, &genome)?;
-        Some(self.assess(world, genome, network, precision))
-    }
+        let mut network = self.build(world, &genome)?;
+        let found = self.evaluator.evaluate_in_detail(world, &network, size);
+        // The number of vehicles depends on the traffic that the network itself changes.
+        for line in &mut network.lines {
+            let cycle_s = line.peak_cycle_s(world, &network.stops, &found.road_times);
+            line.planning_cycle_s = Some(cycle_s);
+        }
+        self.assign_depots(world, &mut network);
 
-    pub fn assess(
-        &self,
-        world: &CityWorld,
-        genome: Genome,
-        network: TransitNetwork,
-        precision: Precision,
-    ) -> Candidate {
-        let ((metrics, unmet), baseline) = match precision {
-            Precision::Search => (
-                self.evaluator.evaluate_with_unmet(world, &network),
-                self.evaluator.surrogate_baseline(),
-            ),
-            Precision::Full => (
-                (self.evaluator.evaluate(world, &network), Vec::new()),
-                self.evaluator.baseline(),
-            ),
-        };
+        let metrics = found.metrics;
         let economics = evaluate_economics(
             world,
             &network,
@@ -384,15 +357,20 @@ impl DesignSpace {
             metrics.served_transit_riders,
             metrics.car_vkt_saved_km,
         );
-        Candidate {
+        let baseline = match size {
+            SampleSize::Search => self.evaluator.surrogate_baseline(),
+            SampleSize::Full => self.evaluator.baseline(),
+        };
+        Some(Candidate {
             validation: validate_transit_network(world, &network),
             gains: Gains::of(&metrics, &economics, baseline, self.usd_per_min()),
             genome,
             network,
             metrics,
             economics,
-            unmet,
-        }
+            unmet_by_zone: found.unmet_by_zone,
+            unmet_pairs: found.unmet_pairs,
+        })
     }
 
     pub fn usd_per_min(&self) -> f64 {

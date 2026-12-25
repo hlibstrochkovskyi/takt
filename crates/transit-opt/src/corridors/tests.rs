@@ -2,7 +2,7 @@ use super::routes::station_overlap;
 use super::*;
 use core_types::synthetic::build_grid_city;
 use demand_gen::{generate_demand, DemandConfig, DemandModel};
-use sim_engine::{FastEvalContext, SimConfig};
+use sim_engine::{FastEvalContext, SampleSize, SimConfig};
 use transit_model::TransitNetwork;
 
 fn demand(city: &CityWorld) -> DemandModel {
@@ -78,10 +78,12 @@ fn remaining_car_trips_suggest_new_corridors() {
     let demand = demand(&city);
     let (corridors, hubs) = discover_corridors(&city, &demand, None, 12);
     let evaluator = FastEvalContext::build(&city, &demand, SimConfig::default(), None);
-    let (metrics, _) = evaluator.evaluate_with_unmet(&city, &TransitNetwork::default());
-    assert!(!metrics.top_unmet_od.is_empty());
-    let pairs = &metrics.top_unmet_od;
-    let found = corridors_for_unmet_trips(&city, &demand, &corridors, &hubs, pairs, 6);
+    let nothing = TransitNetwork::default();
+    let pairs = evaluator
+        .evaluate_in_detail(&city, &nothing, SampleSize::Full)
+        .unmet_pairs;
+    assert!(!pairs.is_empty());
+    let found = corridors_for_unmet_trips(&city, &demand, &corridors, &hubs, &pairs, 6);
     for (i, c) in found.iter().enumerate() {
         let mut others = corridors.iter().chain(&found[..i]);
         assert!(!others.any(|other| other.connects(c.start(), c.end(), 750.0)));

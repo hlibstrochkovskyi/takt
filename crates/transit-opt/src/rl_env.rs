@@ -3,12 +3,12 @@
 
 use crate::config::{OptError, OptimizerConfig};
 use crate::corridors::CorridorRole;
-use crate::design::{Candidate, DesignSpace, Genome, LineSpec, Precision, MAX_PEAK_HEADWAY_S};
+use crate::design::{Candidate, DesignSpace, Genome, LineSpec, MAX_PEAK_HEADWAY_S};
 use core_types::CityWorld;
 use demand_gen::DemandModel;
 use econ_model::EconomicsSummary;
 use serde::{Deserialize, Serialize};
-use sim_engine::{FastEvalMetrics, SimConfig};
+use sim_engine::{FastEvalMetrics, SampleSize, SimConfig};
 use std::borrow::Cow;
 use transit_model::TransitMode::{self, Brt, Bus, Metro, Tram};
 use transit_model::{TransitNetwork, ValidationReport};
@@ -116,7 +116,7 @@ impl<'a> TransitDesignEnv<'a> {
         max_steps: u32,
     ) -> Result<Self, OptError> {
         let empty = space
-            .evaluate(&world, Genome::new(), Precision::Search)
+            .evaluate(&world, Genome::new(), SampleSize::Search)
             .ok_or_else(|| OptError::InvalidConfig("the present network is broken".into()))?;
         // Trunks come first in the list of corridors.
         let first = space.corridors.iter().take(RL_TOP_CORRIDORS).enumerate();
@@ -334,7 +334,7 @@ impl<'a> TransitDesignEnv<'a> {
         }
         if let Some(genome) = self.change(action) {
             // Lines that cannot be built leave the network as it is.
-            if let Some(next) = self.space.evaluate(&self.world, genome, Precision::Search) {
+            if let Some(next) = self.space.evaluate(&self.world, genome, SampleSize::Search) {
                 self.present = next;
             }
         }

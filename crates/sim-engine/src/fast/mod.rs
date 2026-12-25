@@ -28,7 +28,6 @@ use rayon::prelude::*;
 use roads::{open_shares, OpenShares, Roads, Traffic};
 use sample::{zone_places, Sample};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -88,10 +87,25 @@ pub struct FastEvalMetrics {
     /// Passengers in the busiest hour per line and segment between forward stops.
     #[serde(skip)]
     pub line_seg_peak_pax: Vec<Vec<f32>>,
-    /// Zone pairs with the most remaining car traffic `(zone, zone, vehicle-km)`, largest first.
-    /// Only filled by `evaluate_with_unmet`.
-    #[serde(skip)]
-    pub top_unmet_od: Vec<(u16, u16, f32)>,
+}
+
+/// Travellers in an evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleSize {
+    /// Enough to compare networks with each other.
+    Search,
+    /// For final figures.
+    Full,
+}
+
+pub struct DetailedEvaluation {
+    pub metrics: FastEvalMetrics,
+    /// Remaining car traffic in vehicle-km, half of each trip at either end.
+    pub unmet_by_zone: Vec<f32>,
+    /// Zone pairs with the most remaining car traffic and its amount, largest first.
+    pub unmet_pairs: Vec<(u16, u16, f32)>,
+    /// `[period][edge]`
+    pub road_times: Vec<Vec<f32>>,
 }
 
 /// Everything about a city and its demand that does not depend on the candidate network.
@@ -218,17 +232,25 @@ impl FastEvalContext {
         self.run(world, transit, &self.search).metrics
     }
 
-    /// Like `evaluate_surrogate`, with the remaining car traffic per zone in vehicle-km and in
-    /// `top_unmet_od`.
-    pub fn evaluate_with_unmet(
+    /// Evaluates a network with details for a search.
+    pub fn evaluate_in_detail(
         &self,
         world: &CityWorld,
         transit: &TransitNetwork,
-    ) -> (FastEvalMetrics, Vec<f32>) {
-        let mut result = self.run(world, transit, &self.search);
-        let (by_zone, pairs) = self.unmet_demand(&self.search, &result.drivers);
-        result.metrics.top_unmet_od = pairs;
-        (result.metrics, by_zone)
+        size: SampleSize,
+    ) -> DetailedEvaluation {
+        let sample = match size {
+            SampleSize::Search => &self.search,
+            SampleSize::Full => &self.full,
+        };
+        let result = self.run(world, transit, sample);
+        let (unmet_by_zone, unmet_pairs) = self.unmet_demand(sample, &result.drivers);
+        DetailedEvaluation {
+            metrics: result.metrics,
+            unmet_by_zone,
+            unmet_pairs,
+            road_times: result.traffic.times,
+        }
     }
 
     /// Also returns daily car person trips `[period][edge]`, for comparison with traffic counts.
@@ -256,19 +278,6 @@ impl FastEvalContext {
         (0..by_period[0].len())
             .map(|e| by_period.iter().map(|volume| volume[e]).sum())
             .collect()
-    }
-
-    /// Road times once drivers have adapted to the lanes and road space the network takes from
-    /// them, as `[period][edge]`.
-    pub fn period_tt_for_network(
-        &self,
-        world: &CityWorld,
-        transit: &TransitNetwork,
-    ) -> Cow<'_, [Vec<f32>]> {
-        match open_shares(world, transit) {
-            Some(open) => Cow::Owned(self.narrowed_roads(Some(&open), &self.search).times),
-            None => Cow::Borrowed(&self.roads.baseline_tt),
-        }
     }
 
     fn narrowed_roads(&self, open: Option<&OpenShares>, sample: &Sample) -> Traffic {
@@ -438,7 +447,6 @@ impl FastEvalContext {
             eval_ms: 0.0,
             line_ridership: ridership.lines,
             line_seg_peak_pax: loads.map(|l| l.peak_segments(net)).unwrap_or_default(),
-            top_unmet_od: Vec::new(),
         }
     }
 
