@@ -6,8 +6,9 @@ mod feed;
 mod tests;
 
 use crate::error::TransitError;
+use crate::line::LockState;
 use crate::modes::TransitMode;
-use crate::network::{LockState, NewLine, TransitNetwork};
+use crate::network::{NewLine, TransitNetwork};
 use calendar::Calendar;
 use core_types::{CityWorld, LonLat, MetersXY};
 use feed::Feed;
