@@ -2,6 +2,7 @@ use crate::args::{CityArgs, DemandArgs};
 use crate::Result;
 use city_store::CityStore;
 use clap::Args;
+use core_types::EdgeId;
 use sim_engine::{
     calibrate_sim_parameters, parse_traffic_counts_csv, run_meso_simulation, CalibrationReport,
     SimConfig,
@@ -63,9 +64,16 @@ pub fn run(store: &CityStore, args: CalibrateArgs) -> Result {
         let error = item
             .error_pct()
             .map_or("-".to_string(), |pct| format!("{pct:+.1} %"));
+        let street = world.geometry.edge_name(EdgeId::new(item.edge));
         println!(
-            "  {:<24} edge {:<7} {:>7.0} simulated, {:>7.0} counted, {error:>9}, GEH {:.1}",
-            item.label, item.edge, item.modeled, item.observed, item.geh
+            "  {:<24} {:>7.0} simulated, {:>7.0} counted, {error:>9}, GEH {:.1}, {} (edge {}, {:.0} m away)",
+            item.label,
+            item.modeled,
+            item.observed,
+            item.geh,
+            street.unwrap_or("unnamed street"),
+            item.edge,
+            item.snap_dist_m
         );
     }
     Ok(())
