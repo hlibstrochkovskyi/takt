@@ -1376,12 +1376,13 @@ pub async fn import_gtfs_cmd(
     let world_bg = Arc::clone(&world);
     let path_buf = PathBuf::from(path);
 
-    let net = tokio::task::spawn_blocking(move || {
+    let import = tokio::task::spawn_blocking(move || {
         import_gtfs_zip(&world_bg, &path_buf, true).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())??;
 
+    let net = import.network;
     let imported_lines = net.lines.len();
     let imported_stops = net.stops.len();
     let snapshot = build_transit_snapshot(&world, &net);
@@ -1391,7 +1392,7 @@ pub async fn import_gtfs_cmd(
         snapshot,
         imported_lines,
         imported_stops,
-        skipped_routes: 0,
+        skipped_routes: import.skipped_patterns,
     })
 }
 

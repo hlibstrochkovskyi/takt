@@ -1455,6 +1455,20 @@ pub fn precompute_auto_spaced_line(
     })
 }
 
+/// What `TransitNetwork::add_line` needs to know.
+pub(crate) struct NewLine<'a> {
+    pub name: String,
+    pub mode: TransitMode,
+    pub waypoints: &'a [MetersXY],
+    pub dedicated_lane: bool,
+    pub tsp_enabled: bool,
+    pub lock_state: LockState,
+    pub color: Option<[u8; 3]>,
+    pub both_directions: bool,
+    /// For a metro: on the surface instead of in a tunnel.
+    pub at_grade: bool,
+}
+
 impl TransitNetwork {
     /// Reprice service using the simulated peaks without expanding authored depots.
     /// Returns required vehicles including spares and the number lacking assigned space.
@@ -1685,8 +1699,7 @@ impl TransitNetwork {
         color: Option<[u8; 3]>,
         rebuild_transfers_now: bool,
     ) -> Option<LineId> {
-        self.add_directional_line(
-            world,
+        let line = NewLine {
             name,
             mode,
             waypoints,
@@ -1694,25 +1707,29 @@ impl TransitNetwork {
             tsp_enabled,
             lock_state,
             color,
-            rebuild_transfers_now,
-            true,
-        )
+            both_directions: true,
+            at_grade: false,
+        };
+        let id = self.add_line(world, line)?;
+        if rebuild_transfers_now {
+            self.rebuild_transfers();
+        }
+        Some(id)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn add_directional_line(
-        &mut self,
-        world: &CityWorld,
-        name: String,
-        mode: TransitMode,
-        waypoints: &[MetersXY],
-        dedicated_lane: bool,
-        tsp_enabled: bool,
-        lock_state: LockState,
-        color: Option<[u8; 3]>,
-        rebuild_transfers_now: bool,
-        bidirectional: bool,
-    ) -> Option<LineId> {
+    /// Adds a line through the given points. Returns `None` if no streets connect them.
+    pub(crate) fn add_line(&mut self, world: &CityWorld, line: NewLine) -> Option<LineId> {
+        let NewLine {
+            name,
+            mode,
+            waypoints,
+            dedicated_lane,
+            tsp_enabled,
+            lock_state,
+            color,
+            both_directions,
+            at_grade,
+        } = line;
         if waypoints.len() < 2 {
             return None;
         }
@@ -1725,7 +1742,7 @@ impl TransitNetwork {
             .unwrap_or(0);
         let line_id = LineId::new(next_raw_id);
 
-        let (metro_profile, station_depths) = if mode == TransitMode::Metro {
+        let (metro_profile, station_depths) = if mode == TransitMode::Metro && !at_grade {
             let (prof, depths) = self.solve_metro_profile_against_existing(world, waypoints);
             (Some(prof), depths)
         } else {
@@ -1760,7 +1777,7 @@ impl TransitNetwork {
             if fwd.is_empty() {
                 return None;
             }
-            let rev = if bidirectional {
+            let rev = if both_directions {
                 let r = route_surface_edges(world, mode, &rev_nodes)?;
                 if r.is_empty() {
                     return None;
@@ -1799,7 +1816,7 @@ impl TransitNetwork {
             forward_stops.push(stop_id);
         }
 
-        let mut reverse_stops = if bidirectional {
+        let mut reverse_stops = if both_directions {
             forward_stops.clone()
         } else {
             Vec::new()
@@ -1831,9 +1848,6 @@ impl TransitNetwork {
             timetable: Vec::new(),
         });
 
-        if rebuild_transfers_now {
-            self.rebuild_transfers();
-        }
         Some(line_id)
     }
 

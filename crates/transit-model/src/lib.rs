@@ -1,12 +1,12 @@
 pub mod error;
-pub mod gtfs_import;
+pub mod gtfs;
 pub mod metro_profile;
 pub mod modes;
 pub mod network;
 pub mod validator;
 
 pub use error::TransitError;
-pub use gtfs_import::import_gtfs_zip;
+pub use gtfs::{import_gtfs_zip, GtfsImport};
 pub use metro_profile::{
     segment_intersection_2d, solve_metro_vertical_profile, MetroVerticalProfile, ProfileSample,
     StationProfilePoint, TunnelRegime,
