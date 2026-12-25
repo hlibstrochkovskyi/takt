@@ -1,10 +1,10 @@
-"""Zero-dependency batched masked REINFORCE + EMA-baseline + entropy trainer for UrbanTransitEnv.
-
-Trains a 2-layer MLP policy directly against the Rust Fast BPR+RAPTOR environment
-and exports valid `.onnx` and `.json` policy files for Hybrid RL + ALNS optimization.
+"""Trains a policy that designs transit networks, by policy gradients (REINFORCE).
 
 Usage:
-    python3 python/urban_rl/train_policy.py --episodes 24 --out-onnx policy.onnx --out-json policy.json
+    python3 python/urban_rl/train_policy.py --episodes 600 --out-onnx policy.onnx
+
+At the end the policy is compared with random actions. It only helps the search if it is better,
+and it is trained on a single city: without --city-id on a synthetic grid.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import argparse
 import math
 import random
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -21,223 +22,162 @@ from urban_rl.env import UrbanTransitEnv
 from urban_rl.onnx_export import MAX_LAYER_WIDTH, export_mlp_to_json, export_mlp_to_onnx
 
 
-class SimpleMlpPolicy:
-    def __init__(self, in_dim: int, hidden_dim: int, out_dim: int, seed: int = 42) -> None:
-        if hidden_dim <= 0 or hidden_dim > MAX_LAYER_WIDTH:
-            raise ValueError(f"hidden_dim must be in 1..={MAX_LAYER_WIDTH}, got {hidden_dim}")
-        rng = random.Random(seed)
-        self.in_dim = in_dim
-        self.hidden_dim = hidden_dim
-        self.out_dim = out_dim
-        s1 = math.sqrt(2.0 / in_dim) * 0.4
-        s2 = math.sqrt(2.0 / hidden_dim) * 0.3
-        self.w1 = [rng.gauss(0.0, s1) for _ in range(hidden_dim * in_dim)]
-        self.b1 = [0.05] * hidden_dim
-        self.w2 = [rng.gauss(0.0, s2) for _ in range(out_dim * hidden_dim)]
-        self.b2 = [0.0] * out_dim
+class Policy:
+    """Perceptron with one hidden layer. The weights are stored row by row."""
+
+    def __init__(self, in_dim: int, hidden: int, out_dim: int, rng: random.Random) -> None:
+        self.in_dim, self.hidden, self.out_dim = in_dim, hidden, out_dim
+        scale_in, scale_out = math.sqrt(2.0 / in_dim), 0.01
+        self.params = {
+            "w1": [rng.gauss(0.0, scale_in) for _ in range(hidden * in_dim)],
+            "b1": [0.0] * hidden,
+            "w2": [rng.gauss(0.0, scale_out) for _ in range(out_dim * hidden)],
+            "b2": [0.0] * out_dim,
+        }
 
     def forward(self, obs: list[float]) -> tuple[list[float], list[float]]:
-        h = [0.0] * self.hidden_dim
-        for j in range(self.hidden_dim):
-            acc = self.b1[j]
-            row = j * self.in_dim
-            for i in range(self.in_dim):
-                acc += self.w1[row + i] * obs[i]
-            h[j] = acc if acc > 0.0 else 0.0
+        """Activations of the hidden layer and preference for each action."""
+        w1, b1, w2, b2 = (self.params[name] for name in ("w1", "b1", "w2", "b2"))
+        n, m = self.in_dim, self.hidden
+        dot = lambda weights, start, x: sum(w * v for w, v in zip(weights[start : start + len(x)], x))
+        hidden = [max(0.0, b1[j] + dot(w1, j * n, obs)) for j in range(m)]
+        return hidden, [b2[k] + dot(w2, k * m, hidden) for k in range(self.out_dim)]
 
-        logits = [0.0] * self.out_dim
-        for k in range(self.out_dim):
-            acc = self.b2[k]
-            row = k * self.hidden_dim
-            for j in range(self.hidden_dim):
-                acc += self.w2[row + j] * h[j]
-            logits[k] = acc
-        return h, logits
-
-    def masked_probs(self, logits: list[float], mask: list[bool]) -> list[float]:
-        valid_logits = [logits[a] for a, ok in enumerate(mask) if ok]
-        if not valid_logits:
-            raise RuntimeError("No valid actions in action_mask")
-        best = max(valid_logits)
-        exps = [
-            math.exp(max(-40.0, min(0.0, logits[a] - best))) if ok else 0.0
-            for a, ok in enumerate(mask)
-        ]
-        s = sum(exps)
-        if s <= 1e-12:
-            valid_cnt = max(1, sum(1 for ok in mask if ok))
-            return [1.0 / valid_cnt if ok else 0.0 for ok in mask]
-        return [v / s for v in exps]
-
-    def sample_action(
-        self, obs: list[float], mask: list[bool], rng: random.Random
-    ) -> tuple[int, list[float], list[float]]:
-        h, logits = self.forward(obs)
-        probs = self.masked_probs(logits, mask)
-        r = rng.random()
-        acc = 0.0
-        chosen = 0
-        for a, p in enumerate(probs):
-            if p > 0.0:
-                acc += p
-                chosen = a
-                if r <= acc:
-                    break
-        return chosen, h, probs
-
-    def reinforce_batch_update(
-        self,
-        batch: list[list[tuple[list[float], list[float], list[float], list[bool], int, float]]],
-        baseline: float,
-        lr: float = 0.008,
-        gamma: float = 1.0,
-        entropy_coef: float = 0.01,
-    ) -> float:
-        """Unbiased batched REINFORCE update using a prior-episode EMA baseline, synchronized
-        gradient accumulation across all episodes/timesteps, gamma**t weighting, and entropy bonus.
-        Returns the mean episode return of the batch so the caller can update the EMA baseline.
-        """
-        if not batch:
-            return baseline
-
-        grad_w1 = [0.0] * len(self.w1)
-        grad_b1 = [0.0] * len(self.b1)
-        grad_w2 = [0.0] * len(self.w2)
-        grad_b2 = [0.0] * len(self.b2)
-
-        ep_returns: list[float] = []
-        inv_batch = 1.0 / len(batch)
-
-        for trajectory in batch:
-            if not trajectory:
-                continue
-            returns = [0.0] * len(trajectory)
-            g = 0.0
-            for t in range(len(trajectory) - 1, -1, -1):
-                g = trajectory[t][5] + gamma * g
-                returns[t] = g
-            ep_returns.append(returns[0])
-
-            discount = 1.0
-            for (obs, h, probs, mask, action, _), ret in zip(trajectory, returns):
-                # Advantage against prior-rollout EMA baseline (unbiased even for 1-step episodes!)
-                adv = max(-10.0, min(10.0, ret - baseline)) * discount
-
-                # Masked policy entropy H(pi) = -sum_k p_k log(p_k)
-                # dH / dlogits_k = -p_k * (log(p_k) + H) for unmasked actions
-                ent = 0.0
-                for k, ok in enumerate(mask):
-                    if ok and probs[k] > 1e-12:
-                        ent -= probs[k] * math.log(probs[k])
-
-                d_logits = [0.0] * self.out_dim
-                for k in range(self.out_dim):
-                    if not mask[k]:
-                        continue
-                    pg = ((1.0 if k == action else 0.0) - probs[k]) * adv
-                    ent_g = 0.0
-                    if entropy_coef > 0.0 and probs[k] > 1e-12:
-                        ent_g = entropy_coef * (-probs[k] * (math.log(probs[k]) + ent))
-                    d_logits[k] = (pg + ent_g) * inv_batch
-
-                # Accumulate output-layer gradients using FIXED current weights
-                d_h = [0.0] * self.hidden_dim
-                for k in range(self.out_dim):
-                    dl = d_logits[k]
-                    if dl == 0.0:
-                        continue
-                    grad_b2[k] += dl
-                    row = k * self.hidden_dim
-                    for j in range(self.hidden_dim):
-                        d_h[j] += dl * self.w2[row + j]
-                        grad_w2[row + j] += dl * h[j]
-
-                # Accumulate hidden-layer gradients
-                for j in range(self.hidden_dim):
-                    if h[j] <= 0.0:
-                        continue
-                    dh = d_h[j]
-                    if dh == 0.0:
-                        continue
-                    grad_b1[j] += dh
-                    row = j * self.in_dim
-                    for i in range(self.in_dim):
-                        grad_w1[row + i] += dh * obs[i]
-
-                discount *= gamma
-
-        # Global L2 gradient clipping for numerical stability
-        sq_norm = (
-            sum(x * x for x in grad_w1)
-            + sum(x * x for x in grad_b1)
-            + sum(x * x for x in grad_w2)
-            + sum(x * x for x in grad_b2)
-        )
-        norm = math.sqrt(sq_norm)
-        scale = (5.0 / norm) if norm > 5.0 else 1.0
-        step = lr * scale
-
-        for idx in range(len(self.w1)):
-            self.w1[idx] += step * grad_w1[idx]
-        for idx in range(len(self.b1)):
-            self.b1[idx] += step * grad_b1[idx]
-        for idx in range(len(self.w2)):
-            self.w2[idx] += step * grad_w2[idx]
-        for idx in range(len(self.b2)):
-            self.b2[idx] += step * grad_b2[idx]
-
-        return sum(ep_returns) / max(1, len(ep_returns))
-
-    def to_layer_dicts(self) -> list[dict]:
+    def layers(self) -> list[dict]:
+        first = {"in_dim": self.in_dim, "out_dim": self.hidden, "activation": "Relu"}
+        last = {"in_dim": self.hidden, "out_dim": self.out_dim, "activation": "Linear"}
         return [
-            {
-                "in_dim": self.in_dim,
-                "out_dim": self.hidden_dim,
-                "weights": self.w1,
-                "bias": self.b1,
-                "activation": "Relu",
-            },
-            {
-                "in_dim": self.hidden_dim,
-                "out_dim": self.out_dim,
-                "weights": self.w2,
-                "bias": self.b2,
-                "activation": "Linear",
-            },
+            first | {"weights": self.params["w1"], "bias": self.params["b1"]},
+            last | {"weights": self.params["w2"], "bias": self.params["b2"]},
         ]
+
+
+def probabilities(logits: list[float], mask: list[bool]) -> list[float]:
+    best = max(logit for logit, possible in zip(logits, mask) if possible)
+    weights = [math.exp(x - best) if possible else 0.0 for x, possible in zip(logits, mask)]
+    total = sum(weights)
+    return [w / total for w in weights]
+
+
+@dataclass
+class Step:
+    obs: list[float]
+    hidden: list[float]
+    probs: list[float]
+    action: int
+    reward: float
+
+
+@dataclass
+class Adam:
+    """Step sizes adapted to each weight (Kingma & Ba 2015)."""
+
+    rate: float
+    steps: int = 0
+    mean: dict = field(default_factory=dict)
+    square: dict = field(default_factory=dict)
+
+    def ascend(self, params: dict, grads: dict) -> None:
+        self.steps += 1
+        fix1, fix2 = 1.0 - 0.9**self.steps, 1.0 - 0.999**self.steps
+        for name, grad in grads.items():
+            mean = self.mean.setdefault(name, [0.0] * len(grad))
+            square = self.square.setdefault(name, [0.0] * len(grad))
+            values = params[name]
+            for i, g in enumerate(grad):
+                mean[i] = 0.9 * mean[i] + 0.1 * g
+                square[i] = 0.999 * square[i] + 0.001 * g * g
+                values[i] += self.rate * (mean[i] / fix1) / (math.sqrt(square[i] / fix2) + 1e-8)
+
+
+def play(env: UrbanTransitEnv, choose) -> tuple[list[Step], float]:
+    """One episode, and the gain of the final network over the city without new lines."""
+    obs, info = env.reset()
+    baseline = float(info["baseline_score"])
+    steps: list[Step] = []
+    while True:
+        obs = [float(x) for x in obs]
+        hidden, probs, action = choose(obs, list(info["action_mask"]))
+        next_obs, reward, terminated, truncated, info = env.step(action)
+        steps.append(Step(obs, hidden, probs, action, reward))
+        if terminated or truncated:
+            valid = info["is_feasible"] and info["within_budget"]
+            return steps, float(info["score"]) - baseline if valid else float("-inf")
+        obs = next_obs
+
+
+def gradients(
+    policy: Policy, episodes: list[list[Step]], baseline: list[float], gamma: float, entropy: float
+) -> dict:
+    """Gradient of the expected return, plus a bonus for undecided policies.
+
+    `baseline` holds the usual return after each step. It is updated with the new episodes only
+    after its use, so that the gradient stays unbiased.
+    """
+    grads = {name: [0.0] * len(values) for name, values in policy.params.items()}
+    w2 = policy.params["w2"]
+    n, m = policy.in_dim, policy.hidden
+    returns_at: list[list[float]] = [[] for _ in baseline]
+    for steps in episodes:
+        future = 0.0
+        for t in reversed(range(len(steps))):
+            step = steps[t]
+            future = step.reward + gamma * future
+            returns_at[t].append(future)
+            advantage = future - baseline[t]
+            disorder = -sum(p * math.log(p) for p in step.probs if p > 1e-12)
+            back = [0.0] * m
+            for k, p in enumerate(step.probs):
+                if p <= 0.0:
+                    continue
+                d = ((k == step.action) - p) * advantage
+                d -= entropy * p * (math.log(max(p, 1e-12)) + disorder)
+                d /= len(episodes)
+                grads["b2"][k] += d
+                for j, h in enumerate(step.hidden):
+                    grads["w2"][k * m + j] += d * h
+                    back[j] += d * w2[k * m + j]
+            for j, h in enumerate(step.hidden):
+                if h > 0.0:
+                    grads["b1"][j] += back[j]
+                    for i, x in enumerate(step.obs):
+                        grads["w1"][j * n + i] += back[j] * x
+    for t, returns in enumerate(returns_at):
+        if returns:
+            baseline[t] += 0.3 * (sum(returns) / len(returns) - baseline[t])
+    return grads
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--city-id")
+    parser.add_argument("--population", type=int, default=30_000)
+    parser.add_argument("--episodes", type=int, default=600)
+    parser.add_argument("--batch-size", type=int, default=12)
+    parser.add_argument("--hidden", type=int, default=32)
+    parser.add_argument("--max-new-lines", type=int, default=6)
+    parser.add_argument("--max-steps", type=int, default=16)
+    parser.add_argument("--max-capex-m", type=float)
+    parser.add_argument("--max-opex-m", type=float)
+    parser.add_argument("--allowed-modes", help="for example bus,brt,tram")
+    parser.add_argument("--gamma", type=float, default=1.0)
+    parser.add_argument("--lr", type=float, default=0.01)
+    parser.add_argument("--entropy-coef", type=float, default=0.1)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--out-onnx", default="urban_policy.onnx")
+    parser.add_argument("--out-json", default="urban_policy.json")
+    args = parser.parse_args()
+    if not 0 < args.hidden <= MAX_LAYER_WIDTH:
+        parser.error(f"--hidden must be in 1..={MAX_LAYER_WIDTH}")
+    if min(args.batch_size, args.episodes) <= 0:
+        parser.error("--batch-size and --episodes must be positive")
+    return args
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train masked RL MLP policy for UrbanTransitEnv")
-    parser.add_argument("--city-id", type=str, default=None)
-    parser.add_argument("--population", type=int, default=12_000)
-    parser.add_argument("--episodes", type=int, default=16)
-    parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--hidden", type=int, default=32)
-    parser.add_argument("--max-new-lines", type=int, default=4)
-    parser.add_argument("--max-steps", type=int, default=6)
-    parser.add_argument("--max-capex-m", type=float, default=None)
-    parser.add_argument("--max-opex-m", type=float, default=None)
-    parser.add_argument("--allowed-modes", type=str, default=None)
-    parser.add_argument("--gamma", type=float, default=1.0)
-    parser.add_argument("--lr", type=float, default=0.01)
-    parser.add_argument("--entropy-coef", type=float, default=0.01)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--out-onnx", type=str, default="urban_policy.onnx")
-    parser.add_argument("--out-json", type=str, default="urban_policy.json")
-    args = parser.parse_args()
-
-    if args.hidden <= 0 or args.hidden > MAX_LAYER_WIDTH:
-        parser.error(f"--hidden must be in 1..={MAX_LAYER_WIDTH}")
-    if args.batch_size <= 0:
-        parser.error("--batch-size must be >= 1")
-
-    modes = (
-        [m.strip() for m in args.allowed_modes.split(",") if m.strip()]
-        if args.allowed_modes
-        else None
-    )
-
+    args = parse_args()
     rng = random.Random(args.seed)
     with UrbanTransitEnv(
         city_id=args.city_id,
@@ -247,67 +187,48 @@ def main() -> None:
         seed=args.seed,
         max_capex_m=args.max_capex_m,
         max_opex_m=args.max_opex_m,
-        allowed_modes=modes,
+        allowed_modes=args.allowed_modes.split(",") if args.allowed_modes else None,
         gamma=args.gamma,
     ) as env:
-        # Run an initial reset to confirm live obs_dim & action_dim from the backend
-        first_obs, first_info = env.reset(seed=args.seed)
-        policy = SimpleMlpPolicy(env.obs_dim, args.hidden, env.action_dim, seed=args.seed)
+        policy = Policy(env.obs_dim, args.hidden, env.action_dim, rng)
 
-        ema_baseline = 0.0
-        baseline_init = False
-        best_ep_score = float("-inf")
-        batch = []
+        def sample(obs, mask):
+            hidden, logits = policy.forward(obs)
+            probs = probabilities(logits, mask)
+            return hidden, probs, rng.choices(range(len(probs)), probs)[0]
 
-        for ep in range(1, args.episodes + 1):
-            if ep == 1:
-                obs_raw, info = first_obs, first_info
-            else:
-                obs_raw, info = env.reset()
-            obs = [float(x) for x in obs_raw]
-            mask = list(info["action_mask"])
-            traj = []
-            ep_reward = 0.0
-            final_score = float(info["baseline_score"])
+        def prefer(obs, mask):
+            hidden, logits = policy.forward(obs)
+            probs = probabilities(logits, mask)
+            return hidden, probs, max(range(len(probs)), key=probs.__getitem__)
 
-            for _ in range(args.max_steps):
-                action, h, probs = policy.sample_action(obs, mask, rng)
-                next_obs_raw, reward, terminated, truncated, step_info = env.step(action)
-                traj.append((obs, h, probs, mask, action, reward))
-                ep_reward += reward
-                final_score = float(step_info["score"])
-                obs = [float(x) for x in next_obs_raw]
-                mask = list(step_info["action_mask"])
-                if terminated or truncated:
-                    break
+        def anything(_obs, mask):
+            return [], [], rng.choice([a for a, possible in enumerate(mask) if possible])
 
-            batch.append(traj)
-            best_ep_score = max(best_ep_score, final_score)
+        def mean(gains):
+            valid = [g for g in gains if math.isfinite(g)]
+            return sum(valid) / len(valid) if valid else float("nan")
 
-            if len(batch) >= args.batch_size or ep == args.episodes:
-                mean_ret = policy.reinforce_batch_update(
-                    batch,
-                    baseline=ema_baseline if baseline_init else 0.0,
-                    lr=args.lr,
-                    gamma=args.gamma,
-                    entropy_coef=args.entropy_coef,
-                )
-                ema_baseline = mean_ret if not baseline_init else (0.7 * ema_baseline + 0.3 * mean_ret)
-                baseline_init = True
-                batch.clear()
+        random_gains = [play(env, anything)[1] for _ in range(32)]
+        optimizer = Adam(args.lr)
+        baseline = [0.0] * args.max_steps
+        done = 0
+        while done < args.episodes:
+            batch = [play(env, sample) for _ in range(min(args.batch_size, args.episodes - done))]
+            done += len(batch)
+            episodes = [steps for steps, _ in batch]
+            # Less and less exploration.
+            entropy = args.entropy_coef * (1.0 - done / args.episodes)
+            grads = gradients(policy, episodes, baseline, args.gamma, entropy)
+            optimizer.ascend(policy.params, grads)
+            print(f"{done:>5} episodes, mean gain {mean([gain for _, gain in batch]):+.2f}")
 
-            if ep == 1 or ep % 5 == 0 or ep == args.episodes:
-                print(
-                    f"[Ep {ep:>3}/{args.episodes}] steps={len(traj)} "
-                    f"ep_reward={ep_reward:+.3f} score={final_score:.2f} "
-                    f"best={best_ep_score:.2f} ema_base={ema_baseline:+.3f}"
-                )
+        print(f"\nRandom networks: mean gain {mean(random_gains):+.2f}, best {max(random_gains):+.2f}")
+        print(f"Trained policy: gain {play(env, prefer)[1]:+.2f}")
 
-    layers = policy.to_layer_dicts()
-    onnx_p = export_mlp_to_onnx(layers, args.out_onnx, model_name="urban_rl_mlp")
-    json_p = export_mlp_to_json(layers, args.out_json, model_name="urban_rl_mlp")
-    print(f"Exported ONNX policy -> {onnx_p} ({onnx_p.stat().st_size} bytes)")
-    print(f"Exported JSON policy -> {json_p} ({json_p.stat().st_size} bytes)")
+    layers = policy.layers()
+    print(f"Saved {export_mlp_to_onnx(layers, args.out_onnx, model_name='urban_rl_mlp')}")
+    print(f"Saved {export_mlp_to_json(layers, args.out_json, model_name='urban_rl_mlp')}")
 
 
 if __name__ == "__main__":

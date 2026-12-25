@@ -1,8 +1,6 @@
-"""Zero-dependency ONNX (opset 17) & JSON exporter for MLP RL policies.
+"""Writes perceptrons as ONNX (opset 17) or JSON files for `transit_opt::MlpPolicy`.
 
-Exports standard ONNX `ModelProto -> GraphProto -> Gemm(transB=1) + Relu/Tanh`
-files directly loadable by both Rust `transit_opt::MlpPolicy::load_from_path`
-and standard `onnx` / `onnxruntime` toolchains.
+The ONNX files consist of `Gemm` and `Relu` or `Tanh` nodes. No package is needed to write them.
 """
 
 from __future__ import annotations

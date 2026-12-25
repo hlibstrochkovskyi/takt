@@ -1,3 +1,5 @@
+//! Python module with the environment for reinforcement learning.
+
 use city_store::CityStore;
 use demand_gen::{generate_demand, DemandConfig};
 use econ_model::{BudgetMode, EconConfig};
@@ -5,45 +7,16 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use sim_engine::SimConfig;
+use std::fmt::Display;
 use transit_model::{TransitMode, TransitNetwork};
 use transit_opt::{OptimizerConfig, TransitDesignEnv, RL_ACTION_DIM, RL_OBS_DIM};
 use uuid::Uuid;
 
-fn parse_modes(modes: Option<Vec<String>>) -> PyResult<Vec<TransitMode>> {
-    let Some(list) = modes else {
-        return Ok(vec![
-            TransitMode::Bus,
-            TransitMode::Brt,
-            TransitMode::Tram,
-            TransitMode::Metro,
-        ]);
-    };
-    let mut out = Vec::new();
-    for raw in list {
-        let m = match raw.trim().to_ascii_lowercase().as_str() {
-            "bus" => TransitMode::Bus,
-            "brt" => TransitMode::Brt,
-            "tram" => TransitMode::Tram,
-            "metro" => TransitMode::Metro,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown transit mode '{other}' (expected bus, brt, tram, metro)"
-                )));
-            }
-        };
-        if !out.contains(&m) {
-            out.push(m);
-        }
-    }
-    if out.is_empty() {
-        return Err(PyValueError::new_err(
-            "allowed_modes must contain at least one mode",
-        ));
-    }
-    Ok(out)
+fn value_error(error: impl Display) -> PyErr {
+    PyValueError::new_err(error.to_string())
 }
 
-/// Native PyO3 wrapper around `transit_opt::TransitDesignEnv` for high-speed Gymnasium / PPO training.
+/// The same environment as `urban-cli rl-server`, without a second process.
 #[pyclass]
 pub struct PyTransitEnv {
     inner: TransitDesignEnv<'static>,
@@ -54,9 +27,9 @@ impl PyTransitEnv {
     #[new]
     #[pyo3(signature = (
         city_id=None,
-        population=12000,
-        max_new_lines=4,
-        max_steps=8,
+        population=30000,
+        max_new_lines=6,
+        max_steps=16,
         seed=42,
         max_capex_m=None,
         max_opex_m=None,
@@ -75,78 +48,46 @@ impl PyTransitEnv {
         allowed_modes: Option<Vec<String>>,
         gamma: f64,
     ) -> PyResult<Self> {
-        if let Some(c) = max_capex_m {
-            if !c.is_finite() || c < 0.0 {
-                return Err(PyValueError::new_err("max_capex_m must be finite and >= 0"));
-            }
+        if !(gamma > 0.0 && gamma <= 1.0) {
+            return Err(value_error("gamma must be in (0, 1]"));
         }
-        if let Some(o) = max_opex_m {
-            if !o.is_finite() || o < 0.0 {
-                return Err(PyValueError::new_err("max_opex_m must be finite and >= 0"));
-            }
-        }
-        if !gamma.is_finite() || gamma <= 0.0 || gamma > 1.0 {
-            return Err(PyValueError::new_err("gamma must be in (0, 1]"));
-        }
-        let budget_mode = match (max_capex_m, max_opex_m) {
-            (Some(c), Some(o)) => BudgetMode::RealisticBudget {
-                max_capex_m: c,
-                max_annual_opex_m: o,
-            },
-            (Some(c), None) => BudgetMode::RealisticBudget {
-                max_capex_m: c,
-                max_annual_opex_m: f64::INFINITY,
-            },
-            (None, Some(o)) => BudgetMode::RealisticBudget {
-                max_capex_m: f64::INFINITY,
-                max_annual_opex_m: o,
-            },
-            (None, None) => BudgetMode::InfiniteSandbox,
+        let budget_mode = BudgetMode::from_limits(max_capex_m, max_opex_m)
+            .ok_or_else(|| value_error("the limits of the budget must not be negative"))?;
+        let allowed_modes = match allowed_modes {
+            Some(names) => names
+                .iter()
+                .map(|name| name.parse().map_err(value_error))
+                .collect::<PyResult<Vec<TransitMode>>>()?,
+            None => TransitMode::ALL.to_vec(),
         };
-        let modes = parse_modes(allowed_modes)?;
-
         let world = match city_id {
-            Some(id_str) => {
-                let uid = Uuid::parse_str(&id_str)
-                    .map_err(|e| PyValueError::new_err(format!("invalid city UUID: {e}")))?;
-                let store =
-                    CityStore::open_default().map_err(|e| PyValueError::new_err(e.to_string()))?;
-                store
-                    .load_city(uid)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+            Some(id) => {
+                let id = Uuid::parse_str(&id).map_err(value_error)?;
+                let store = CityStore::open_default().map_err(value_error)?;
+                store.load_city(id).map_err(value_error)?
             }
             None => core_types::synthetic::build_grid_city(8, 500.0),
         };
-        let demand = generate_demand(
-            &world,
-            &DemandConfig {
-                population,
-                seed,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-
-        let opt_cfg = OptimizerConfig {
+        let demand_config = DemandConfig {
+            population,
+            seed,
+            ..Default::default()
+        };
+        let demand = generate_demand(&world, &demand_config).map_err(value_error)?;
+        let config = OptimizerConfig {
             econ: EconConfig {
                 budget_mode,
                 ..Default::default()
             },
-            allowed_modes: modes,
+            allowed_modes,
             max_new_lines,
             seed,
             ..Default::default()
         };
-        let mut env = TransitDesignEnv::new(
-            world,
-            &demand,
-            &TransitNetwork::default(),
-            SimConfig::default(),
-            None,
-            opt_cfg,
-            max_steps,
-        )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let (network, sim) = (TransitNetwork::default(), SimConfig::default());
+        let mut env =
+            TransitDesignEnv::new(world, &demand, &network, &sim, None, &config, max_steps)
+                .map_err(value_error)?;
         env.set_gamma(gamma);
 
         Ok(Self { inner: env })
@@ -162,13 +103,7 @@ impl PyTransitEnv {
         RL_ACTION_DIM
     }
 
-    #[pyo3(signature = (seed=None))]
-    pub fn reset<'py>(
-        &mut self,
-        py: Python<'py>,
-        seed: Option<u64>,
-    ) -> PyResult<(Vec<f32>, Bound<'py, PyDict>)> {
-        let _ = seed;
+    pub fn reset<'py>(&mut self, py: Python<'py>) -> PyResult<(Vec<f32>, Bound<'py, PyDict>)> {
         let r = py.allow_threads(|| self.inner.reset());
         let info = PyDict::new(py);
         info.set_item("action_mask", r.action_mask)?;

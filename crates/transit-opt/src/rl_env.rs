@@ -38,9 +38,9 @@ pub const RL_ACTION_DIM: usize = FIRST_EDIT + 4;
 
 const HEADWAY_STEP_S: u32 = 60;
 const INVALID_ACTION_REWARD: f64 = -0.5;
-/// Largest distance of a score from that of the empty network. Networks that break a rule would
-/// otherwise outweigh everything else that a policy learns.
-const MAX_GAIN: f64 = 10.0;
+/// Gains far beyond this count less and less. Networks that break a rule would otherwise outweigh
+/// everything else that a policy learns.
+const TYPICAL_GAIN: f64 = 10.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RlResetResponse {
@@ -182,7 +182,7 @@ impl<'a> TransitDesignEnv<'a> {
     /// the final network and no detour pays off (Ng et al. 1999).
     fn potential(&self) -> f64 {
         let gain = self.score(&self.present) - self.score(&self.empty);
-        gain.clamp(-MAX_GAIN, MAX_GAIN)
+        gain / (1.0 + gain.abs() / TYPICAL_GAIN)
     }
 
     /// Line of the present network with the largest value among those that pass the filter.

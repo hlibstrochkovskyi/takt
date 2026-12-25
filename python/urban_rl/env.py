@@ -1,8 +1,7 @@
-"""Gymnasium-compatible RL environment for the Rust Urban Mobility & Transit Optimizer.
+"""Transit network design as a Gymnasium environment.
 
-Automatically uses the compiled PyO3 extension (`urban_mobility_py`) when installed,
-or falls back seamlessly to a deadlock-safe `urban-cli rl-server` stdio JSON-lines bridge.
-Subclasses `gymnasium.Env` with `Box`/`Discrete` spaces automatically when Gymnasium is installed.
+Uses the compiled module `urban_mobility_py` if it is installed, else a separate process of
+`urban-cli rl-server` that exchanges JSON lines. Works without Gymnasium and NumPy.
 """
 
 from __future__ import annotations
@@ -51,9 +50,9 @@ class UrbanTransitEnv(_BaseEnv):
     def __init__(
         self,
         city_id: Optional[str] = None,
-        population: int = 12_000,
-        max_new_lines: int = 4,
-        max_steps: int = 8,
+        population: int = 30_000,
+        max_new_lines: int = 6,
+        max_steps: int = 16,
         seed: int = 42,
         max_capex_m: Optional[float] = None,
         max_opex_m: Optional[float] = None,
@@ -72,7 +71,6 @@ class UrbanTransitEnv(_BaseEnv):
         self._stderr_lines: collections.deque[str] = collections.deque(maxlen=64)
         self._stderr_thread: Optional[threading.Thread] = None
 
-        # Prefer native PyO3 module if installed via `maturin develop --release`
         try:
             import urban_mobility_py  # type: ignore
 
@@ -126,7 +124,7 @@ class UrbanTransitEnv(_BaseEnv):
             text=True,
             bufsize=1,
         )
-        # Drain stderr continuously on a daemon thread so the pipe can NEVER fill and deadlock!
+        # The process would block as soon as nobody empties a full pipe.
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr,
             args=(self._proc.stderr,),
@@ -174,7 +172,7 @@ class UrbanTransitEnv(_BaseEnv):
             return found
         raise FileNotFoundError(
             "Could not find `urban-cli`. Build it with `cargo build -p urban-cli --release` "
-            "or install native PyO3 bindings via `maturin develop --release`."
+            "or install the compiled module with `maturin develop --release`."
         )
 
     def _rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -220,9 +218,8 @@ class UrbanTransitEnv(_BaseEnv):
     ) -> tuple[Any, dict[str, Any]]:
         if _HAS_GYMNASIUM:
             super().reset(seed=seed)
-        _ = options
         if self._py_env is not None:
-            obs, info = self._py_env.reset(seed=seed)
+            obs, info = self._py_env.reset()
             return self._format_obs(obs), info
         resp = self._rpc({"cmd": "reset"})
         if "obs_dim" in resp and "action_dim" in resp:
