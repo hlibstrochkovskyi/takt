@@ -10,11 +10,14 @@ pub use config::{
     OptimizerProgress, ParetoAlternative, PreviewLine, ScenarioDiff,
 };
 pub use corridors::{
-    corridor_role_allows_mode, discover_candidate_corridors, discover_candidate_corridors_with_flows,
-    discover_major_hubs, find_best_depot_site, pick_depot_site_near, precompute_depot_sites,
-    CandidateCorridor, CorridorRole, CorridorRouteCache,
+    corridor_role_allows_mode, discover_candidate_corridors,
+    discover_candidate_corridors_with_flows, discover_major_hubs, find_best_depot_site,
+    pick_depot_site_near, precompute_depot_sites, CandidateCorridor, CorridorRole,
+    CorridorRouteCache,
 };
-pub use policy::{parse_json_mlp, parse_onnx_mlp, Activation, DenseLayer, MlpPolicy, PolicySummary};
+pub use policy::{
+    parse_json_mlp, parse_onnx_mlp, Activation, DenseLayer, MlpPolicy, PolicySummary,
+};
 pub use rl_env::{
     RlResetResponse, RlStepResponse, TransitDesignEnv, RL_ACTION_DIM, RL_OBS_DIM, RL_TOP_CORRIDORS,
 };
@@ -106,8 +109,7 @@ mod tests {
             assert!(
                 alt.is_feasible,
                 "alternative '{}' has engineering errors: {:?}",
-                alt.label,
-                alt.validation.issues
+                alt.label, alt.validation.issues
             );
         }
         // Alternatives are ordered by increasing Net NPV cost
@@ -173,15 +175,15 @@ mod tests {
             assert!(
                 alt.within_budget,
                 "expected within-budget alternative, got CAPEX=${:.1}M OPEX=${:.1}M",
-                alt.economics.capex_total_m,
-                alt.economics.net_annual_subsidy_m
+                alt.economics.capex_total_m, alt.economics.net_annual_subsidy_m
             );
             assert!(alt.economics.capex_total_m <= 120.01);
         }
     }
 
     #[test]
-    fn regression_existing_editable_retained_locked_depot_untouched_and_impossible_budget_rejected() {
+    fn regression_existing_editable_retained_locked_depot_untouched_and_impossible_budget_rejected()
+    {
         let city = build_grid_city(8, 500.0);
         let demand = generate_demand(
             &city,
@@ -394,16 +396,9 @@ mod tests {
         assert!(hybrid.feasible_candidates > 0);
 
         // Verify exact reward telescoping (no positive-sum reward-farming cycle!) and latched done state
-        let mut env2 = TransitDesignEnv::new(
-            city,
-            &demand,
-            &base,
-            SimConfig::default(),
-            None,
-            opt_cfg,
-            8,
-        )
-        .unwrap();
+        let mut env2 =
+            TransitDesignEnv::new(city, &demand, &base, SimConfig::default(), None, opt_cfg, 8)
+                .unwrap();
         env2.reset();
         let s1 = env2.step(2); // Add BRT on corridor 0
         let s2 = env2.step(28); // Prune corridor 0 -> back to baseline!
@@ -417,7 +412,10 @@ mod tests {
         let s3 = env2.step(0); // Finalize
         assert!(s3.terminated);
         assert!(s3.action_mask.iter().all(|&m| !m));
-        assert!(s3.reward.abs() < 1e-9, "Finalize must not give fake +0.5 bonus");
+        assert!(
+            s3.reward.abs() < 1e-9,
+            "Finalize must not give fake +0.5 bonus"
+        );
         let after_done = env2.step(2); // Must be strict no-op!
         assert!(after_done.terminated);
         assert_eq!(after_done.step_index, s3.step_index);
@@ -548,12 +546,20 @@ mod tests {
         let logits = parsed.forward_logits(&obs).unwrap();
         assert_eq!(logits.len(), RL_ACTION_DIM);
         // Expected: h0 = relu(0.5 * (48 * 0.2) + 0.1) = 4.9; logits = 4 * (0.3 * 4.9) - 0.2 = 5.68
-        assert!((logits[0] - 5.68).abs() < 1e-4, "alpha=0.5 mismatch: {}", logits[0]);
+        assert!(
+            (logits[0] - 5.68).abs() < 1e-4,
+            "alpha=0.5 mismatch: {}",
+            logits[0]
+        );
 
         // 2. Reject truncated weight tensor WITHOUT panicking!
         let trunc_bytes = wrap_model(
             &[node("MatMul", &["obs", "W0"], &["logits"], &[])],
-            &[tensor_f32("W0", &[RL_OBS_DIM as i64, RL_ACTION_DIM as i64], &[])],
+            &[tensor_f32(
+                "W0",
+                &[RL_OBS_DIM as i64, RL_ACTION_DIM as i64],
+                &[],
+            )],
             "obs",
             "logits",
         );
@@ -571,11 +577,20 @@ mod tests {
         // 4. Reject dangling unused Relu(logits) -> debug node!
         let dangling_bytes = wrap_model(
             &[
-                node("Gemm", &["obs", "W0", "b0"], &["logits"], &[attr_int("transB", 1)]),
+                node(
+                    "Gemm",
+                    &["obs", "W0", "b0"],
+                    &["logits"],
+                    &[attr_int("transB", 1)],
+                ),
                 node("Relu", &["logits"], &["debug"], &[]),
             ],
             &[
-                tensor_f32("W0", &[RL_ACTION_DIM as i64, RL_OBS_DIM as i64], &vec![0.1; RL_ACTION_DIM * RL_OBS_DIM]),
+                tensor_f32(
+                    "W0",
+                    &[RL_ACTION_DIM as i64, RL_OBS_DIM as i64],
+                    &vec![0.1; RL_ACTION_DIM * RL_OBS_DIM],
+                ),
                 tensor_f32("b0", &[RL_ACTION_DIM as i64], &vec![-1.0; RL_ACTION_DIM]),
             ],
             "obs",
@@ -591,7 +606,11 @@ mod tests {
                 node("Add", &["act", "b0"], &["logits"], &[]),
             ],
             &[
-                tensor_f32("W0", &[RL_OBS_DIM as i64, RL_ACTION_DIM as i64], &vec![0.1; RL_OBS_DIM * RL_ACTION_DIM]),
+                tensor_f32(
+                    "W0",
+                    &[RL_OBS_DIM as i64, RL_ACTION_DIM as i64],
+                    &vec![0.1; RL_OBS_DIM * RL_ACTION_DIM],
+                ),
                 tensor_f32("b0", &[RL_ACTION_DIM as i64], &vec![-5.0; RL_ACTION_DIM]),
             ],
             "obs",
@@ -874,7 +893,10 @@ mod tests {
         let ab = sym_cache.surface_edge_overlap_ratio(0, TransitMode::Metro, 1, TransitMode::Metro);
         let ba = sym_cache.surface_edge_overlap_ratio(1, TransitMode::Metro, 0, TransitMode::Metro);
         assert_eq!(ab, ba, "Metro overlap must be symmetric: {ab} vs {ba}");
-        assert_eq!(ab, 0.0, "single shared interchange must score 0.0, got {ab}");
+        assert_eq!(
+            ab, 0.0,
+            "single shared interchange must score 0.0, got {ab}"
+        );
 
         let city = build_grid_city(8, 500.0);
         let mut net = TransitNetwork::default();
@@ -1085,7 +1107,8 @@ mod tests {
         );
 
         // 1) Column-generation synthesis from unmet OD pairs preserves existing IDs and routes cleanly
-        let fast_ctx = sim_engine::FastEvalContext::build(&city, &demand, SimConfig::default(), None);
+        let fast_ctx =
+            sim_engine::FastEvalContext::build(&city, &demand, SimConfig::default(), None);
         let (base_m, _) = fast_ctx.evaluate_with_unmet(&city, &TransitNetwork::default());
         assert!(!base_m.top_unmet_od.is_empty());
         let dyn_corrs = crate::corridors::synthesize_dynamic_corridors_from_unmet_od(
@@ -1173,13 +1196,8 @@ mod tests {
         net.depots.last_mut().unwrap().is_optimizer_generated = true;
 
         // 3) User-authored depot even if named ending with " Opt Depot" (M1 regression!) -> MUST be kept
-        let authored_yard = net.add_depot(
-            &city,
-            "North Opt Depot".into(),
-            TransitMode::Bus,
-            p2,
-            25,
-        );
+        let authored_yard =
+            net.add_depot(&city, "North Opt Depot".into(), TransitMode::Bus, p2, 25);
 
         // 4) Existing baseline depot -> MUST be kept
         let existing_depot = net.add_depot_raw(
@@ -1208,10 +1226,17 @@ mod tests {
 
         let retained = crate::solver::extract_retained_base(&net);
         let kept_ids: Vec<_> = retained.depots.iter().map(|d| d.id).collect();
-        assert_eq!(retained.depots.len(), 3, "only the orphan optimizer depot should be dropped");
+        assert_eq!(
+            retained.depots.len(),
+            3,
+            "only the orphan optimizer depot should be dropped"
+        );
         assert!(!kept_ids.contains(&orphan_brt));
         assert!(kept_ids.contains(&used_bus));
-        assert!(kept_ids.contains(&authored_yard), "user depot named 'North Opt Depot' must be kept");
+        assert!(
+            kept_ids.contains(&authored_yard),
+            "user depot named 'North Opt Depot' must be kept"
+        );
         assert!(kept_ids.contains(&existing_depot));
     }
 
@@ -1275,9 +1300,12 @@ mod tests {
         let bloated_metro = mk_cand(
             450_000.0, 2_800.0, 2_100.0, 28.9, 130_000, 13.7, 22.0, 1.25, 323_000.0, 22_500.0, 20.0,
         );
-        let front =
-            select_pareto_alternatives(vec![surface, strong_upgrade, bloated_metro], 4);
-        assert_eq!(front.len(), 2, "bloated $460k/rider candidate must be pruned");
+        let front = select_pareto_alternatives(vec![surface, strong_upgrade, bloated_metro], 4);
+        assert_eq!(
+            front.len(),
+            2,
+            "bloated $460k/rider candidate must be pruned"
+        );
         assert!(front.iter().all(|a| a.economics.npv_net_cost_m < 1_000.0));
 
         // 2) Incremental BCR ladder regression (Astra H4 / Opus M1): a tiny negative-NPV anchor A
@@ -1298,7 +1326,9 @@ mod tests {
             "high-value C (best score & strong incremental step over B) must survive alongside A and B"
         );
         assert!(
-            ladder.iter().any(|x| (x.economics.npv_net_cost_m - 530.0).abs() < 1.0),
+            ladder
+                .iter()
+                .any(|x| (x.economics.npv_net_cost_m - 530.0).abs() < 1.0),
             "C must remain on the Pareto front"
         );
     }

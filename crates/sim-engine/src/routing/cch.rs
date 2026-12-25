@@ -837,9 +837,8 @@ impl CarCch {
         }
 
         // Unpack all shortcuts iteratively onto `edges` in exact forward traversal order
-        let mut edges = Vec::with_capacity(
-            (scratch.fwd_shortcuts.len() + scratch.bwd_shortcuts.len()) * 2 + 4,
-        );
+        let mut edges =
+            Vec::with_capacity((scratch.fwd_shortcuts.len() + scratch.bwd_shortcuts.len()) * 2 + 4);
         let mut exact_cost = 0.0f64;
 
         scratch.unpack_stack.clear();

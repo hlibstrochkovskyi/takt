@@ -250,7 +250,8 @@ pub fn select_pareto_alternatives(
     let mut non_dominated: Vec<usize> = Vec::new();
     for i in 0..pool.len() {
         let oi = pool[i].pareto_objectives();
-        let is_dom = (0..pool.len()).any(|j| i != j && dominates(&pool[j].pareto_objectives(), &oi));
+        let is_dom =
+            (0..pool.len()).any(|j| i != j && dominates(&pool[j].pareto_objectives(), &oi));
         if !is_dom {
             non_dominated.push(i);
         }
@@ -305,7 +306,8 @@ pub fn select_pareto_alternatives(
                 let p90_gain = o[3] - obj[3];
                 let co2_gain_t = (-obj[4]) - (-o[4]);
                 let welfare_gain = (pool[idx].fast_metrics.welfare_gain_min
-                    - pool[kept].fast_metrics.welfare_gain_min) as f64;
+                    - pool[kept].fast_metrics.welfare_gain_min)
+                    as f64;
                 if pt_gain < 0.4
                     && time_gain < 0.20
                     && p90_gain < 0.40
@@ -349,10 +351,9 @@ pub fn select_pareto_alternatives(
                     let delta_daily_cs_usd = pool[idx].fast_metrics.daily_welfare_gain_usd
                         - pool[prev].fast_metrics.daily_welfare_gain_usd;
                     let co2_gain_t = (-obj[4]) - (-o[4]);
-                    let cs_pv_m = (delta_daily_cs_usd
-                        * econ_model::ANNUAL_EQUIVALENT_DAYS
-                        * pv_factor)
-                        / 1_000_000.0;
+                    let cs_pv_m =
+                        (delta_daily_cs_usd * econ_model::ANNUAL_EQUIVALENT_DAYS * pv_factor)
+                            / 1_000_000.0;
                     let co2_pv_m = (co2_gain_t * 100.0 * pv_factor) / 1_000_000.0;
                     let mbcr = (cs_pv_m + co2_pv_m) / delta_npv_m;
                     if (marginal_npv_per_rider > 85_000.0 && mbcr < 0.28)
@@ -384,10 +385,12 @@ pub fn select_pareto_alternatives(
         }
         // Anchor 2: Lowest Net NPV cost (if room)
         if picked.len() < k_target {
-            if let Some(&min_npv_idx) = front_indices
-                .iter()
-                .min_by(|&&a, &&b| pool[a].economics.npv_net_cost_m.total_cmp(&pool[b].economics.npv_net_cost_m))
-            {
+            if let Some(&min_npv_idx) = front_indices.iter().min_by(|&&a, &&b| {
+                pool[a]
+                    .economics
+                    .npv_net_cost_m
+                    .total_cmp(&pool[b].economics.npv_net_cost_m)
+            }) {
                 if !picked.contains(&min_npv_idx) {
                     picked.push(min_npv_idx);
                 }
@@ -395,15 +398,12 @@ pub fn select_pareto_alternatives(
         }
         // Anchor 3: Highest Transit Share (if room)
         if picked.len() < k_target {
-            if let Some(&max_pt_idx) = front_indices
-                .iter()
-                .max_by(|&&a, &&b| {
-                    pool[a]
-                        .fast_metrics
-                        .transit_share_pct
-                        .total_cmp(&pool[b].fast_metrics.transit_share_pct)
-                })
-            {
+            if let Some(&max_pt_idx) = front_indices.iter().max_by(|&&a, &&b| {
+                pool[a]
+                    .fast_metrics
+                    .transit_share_pct
+                    .total_cmp(&pool[b].fast_metrics.transit_share_pct)
+            }) {
                 if !picked.contains(&max_pt_idx) {
                     picked.push(max_pt_idx);
                 }
@@ -414,8 +414,14 @@ pub fn select_pareto_alternatives(
         // between Low-Cost Bus and Max-Ridership Metro!
         let log_cap = |idx: usize| (1.0 + pool[idx].economics.capex_total_m.max(0.0) / 50.0).ln();
         let norm_bounds = |f: &dyn Fn(usize) -> f64| -> (f64, f64) {
-            let lo = front_indices.iter().map(|&i| f(i)).fold(f64::INFINITY, f64::min);
-            let hi = front_indices.iter().map(|&i| f(i)).fold(f64::NEG_INFINITY, f64::max);
+            let lo = front_indices
+                .iter()
+                .map(|&i| f(i))
+                .fold(f64::INFINITY, f64::min);
+            let hi = front_indices
+                .iter()
+                .map(|&i| f(i))
+                .fold(f64::NEG_INFINITY, f64::max);
             (lo, (hi - lo).max(1e-6))
         };
         let (lc_lo, lc_sp) = norm_bounds(&log_cap);

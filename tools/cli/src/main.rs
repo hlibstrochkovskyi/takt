@@ -8,7 +8,10 @@ use std::time::Instant;
 use uuid::Uuid;
 
 #[derive(Parser)]
-#[command(name = "takt-cli", about = "Takt — Headless CLI for urban mobility simulation, transit optimization, and benchmarks")]
+#[command(
+    name = "takt-cli",
+    about = "Takt — Headless CLI for urban mobility simulation, transit optimization, and benchmarks"
+)]
 struct Cli {
     /// Custom data directory root (defaults to OS local data dir)
     #[arg(long)]
@@ -268,7 +271,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             opts.include_buildings = !no_buildings;
             let cancel = CancelFlag::new();
             let progress = Arc::new(|p: city_ingest::IngestProgress| {
-                println!("[{:>3.0}%] {:?}: {}", p.fraction * 100.0, p.stage, p.message);
+                println!(
+                    "[{:>3.0}%] {:?}: {}",
+                    p.fraction * 100.0,
+                    p.stage,
+                    p.message
+                );
             });
             let out = ingest_from_overpass(&store, &opts, &cancel, Some(progress))?;
             print_summary(&out.summary, &out.timings);
@@ -287,7 +295,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             opts.fetch_dem = !no_dem;
             let cancel = CancelFlag::new();
             let progress = Arc::new(|p: city_ingest::IngestProgress| {
-                println!("[{:>3.0}%] {:?}: {}", p.fraction * 100.0, p.stage, p.message);
+                println!(
+                    "[{:>3.0}%] {:?}: {}",
+                    p.fraction * 100.0,
+                    p.stage,
+                    p.message
+                );
             });
             let out = ingest_from_pbf(&store, &pbf, &opts, &cancel, Some(progress))?;
             print_summary(&out.summary, &out.timings);
@@ -379,7 +392,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Discovered hubs ({}):", hubs.len());
                 for (hi, h) in hubs.iter().enumerate() {
                     let ll = world.meta.proj.to_lon_lat(*h);
-                    println!("  Hub {hi}: ({:.5}, {:.5})  xy=({:.0}, {:.0})", ll.lat, ll.lon, h.x, h.y);
+                    println!(
+                        "  Hub {hi}: ({:.5}, {:.5})  xy=({:.0}, {:.0})",
+                        ll.lat, ll.lon, h.x, h.y
+                    );
                 }
                 let scc = transit_model::compute_surface_scc_mask(&world);
                 println!("Corridors ({}):", corrs.len());
@@ -389,8 +405,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     transit_model::TransitMode::Tram,
                     transit_model::TransitMode::Metro,
                 ] {
-                    let (mut role_skip, mut none_cnt, mut clean_cnt, mut grade_fail, mut curve_fail) =
-                        (0u32, 0u32, 0u32, 0u32, 0u32);
+                    let (
+                        mut role_skip,
+                        mut none_cnt,
+                        mut clean_cnt,
+                        mut grade_fail,
+                        mut curve_fail,
+                    ) = (0u32, 0u32, 0u32, 0u32, 0u32);
                     let mut min_rs = Vec::new();
                     for c in &corrs {
                         if !transit_opt::corridors::corridor_role_allows_mode(c.role, mode) {
@@ -468,7 +489,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let progress = Arc::new(|p: sim_engine::SimProgress| {
                 println!("[{:>3.0}%] {}", p.fraction * 100.0, p.message);
             });
-            let out = sim_engine::run_meso_simulation(&world, &demand, &s_cfg, None, Some(progress))?;
+            let out =
+                sim_engine::run_meso_simulation(&world, &demand, &s_cfg, None, Some(progress))?;
             let m = &out.metrics;
             println!("\n=== 24h Simulation ===");
             println!(
@@ -571,9 +593,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 seed,
                 ..Default::default()
             };
-            let cache = (verify_iters > 0).then(|| {
-                sim_engine::SimRouterCache::build_for_config(&world, &sim_cfg)
-            });
+            let cache = (verify_iters > 0)
+                .then(|| sim_engine::SimRouterCache::build_for_config(&world, &sim_cfg));
             let simulate = |net| {
                 sim_engine::run_meso_simulation_with_transit_and_cache(
                     &world,
@@ -757,7 +778,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "GEH < 5.0:    {:.1}%  |  GEH < 10.0: {:.1}%  |  DfT 85% Pass: {}",
                 rep.pct_geh_under_5,
                 rep.pct_geh_under_10,
-                if rep.passes_dft_85pct_under_5 { "PASS" } else { "FAIL" }
+                if rep.passes_dft_85pct_under_5 {
+                    "PASS"
+                } else {
+                    "FAIL"
+                }
             );
             println!(
                 "RMSE:         {:.1} vph  |  R²: {:.3}  |  MAPE: {:.1}%",
@@ -955,9 +980,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let iso_ms = t_iso.elapsed().as_secs_f64() * 1000.0;
             println!(
                 "6. Isochrones (Car + PT):     {:>8.1} ms | 30m reach: Car {:.0}%, PT {:.0}%",
-                iso_ms,
-                iso_car.pct_buildings_30m,
-                iso_pt.pct_buildings_30m
+                iso_ms, iso_car.pct_buildings_30m, iso_pt.pct_buildings_30m
             );
 
             // 7. Validation + Economics + Binary GPU Export (URTL + URTR)
@@ -1131,10 +1154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn print_summary(
-    s: &city_store::CachedCitySummary,
-    timings: &[core_types::StageTiming],
-) {
+fn print_summary(s: &city_store::CachedCitySummary, timings: &[core_types::StageTiming]) {
     println!("\n=== Ingested City ===");
     println!("ID:         {}", s.id);
     println!("Name:       {}", s.name);
@@ -1145,7 +1165,11 @@ fn print_summary(
     println!("Water:      {}", s.num_water_bodies);
     println!("Gateways:   {}", s.num_gateways);
     println!("Elevation:  {:.1}m .. {:.1}m", s.min_elev_m, s.max_elev_m);
-    println!("Bundle:     {:.2} MB ({})", (s.file_size_bytes as f64) / (1024.0 * 1024.0), s.bundle_path);
+    println!(
+        "Bundle:     {:.2} MB ({})",
+        (s.file_size_bytes as f64) / (1024.0 * 1024.0),
+        s.bundle_path
+    );
     println!("Timings:");
     for t in timings {
         println!("  - {:<20} {:>8.1} ms", t.stage, t.duration_ms);

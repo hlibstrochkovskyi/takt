@@ -178,8 +178,7 @@ pub fn evaluate_economics(
                         (one_way_len_km * 0.5, one_way_len_km * 0.5, 0.0)
                     };
                     // Shallow cut-and-cover ($145M/km), Deep TBM ($260M/km), Water slurry shield (+$90M/km), Turnbacks ($18M)
-                    let mut infra =
-                        shallow_km * 145.0 + deep_km * 260.0 + water_km * 90.0;
+                    let mut infra = shallow_km * 145.0 + deep_km * 260.0 + water_km * 90.0;
                     if line.has_turnback_sidings {
                         infra += 18.0;
                     }
@@ -258,7 +257,8 @@ pub fn evaluate_economics(
         let (daily_veh_km, daily_veh_hours) = if line.timetable.is_empty() {
             let total_deps = line.service.daily_departures_per_dir() as f64;
             let peak_deps = (line.service.departures_between(23_400, 34_200)
-                + line.service.departures_between(57_600, 68_400)) as f64;
+                + line.service.departures_between(57_600, 68_400))
+                as f64;
             let offpeak_deps = (total_deps - peak_deps).max(0.0);
             let ff_rt_s = line.round_trip_free_flow_time_s(world, &net.stops) as f64;
             let pk_rt_s = (round_trip_s as f64).max(ff_rt_s);
@@ -338,9 +338,8 @@ pub fn evaluate_economics(
         };
         if !depot.is_existing {
             let land_m = depot.land_cost_mult.clamp(0.8, 5.0) as f64;
-            capex_depots_m += (base_capex_m * land_m
-                + (depot.capacity_vehicles as f64) * per_veh_capex_m)
-                * reg;
+            capex_depots_m +=
+                (base_capex_m * land_m + (depot.capacity_vehicles as f64) * per_veh_capex_m) * reg;
         }
         annual_opex_m += annual_maint_m;
     }
@@ -497,10 +496,19 @@ mod tests {
             regional_cost_mult: 1.0,
         };
         let sum = evaluate_economics(&hill, &net, &cfg, 40_000, 120_000.0);
-        assert!(sum.capex_total_m > 350.0, "deep metro + depot must cost > $350M");
+        assert!(
+            sum.capex_total_m > 350.0,
+            "deep metro + depot must cost > $350M"
+        );
         assert!(!sum.within_budget, "must flag capex budget overflow");
-        assert_eq!(sum.lines[1].total_capex_m, 0.0, "existing line must have $0 CAPEX");
-        assert!(sum.lines[1].annual_opex_m > 0.0, "existing line still incurs annual OPEX");
+        assert_eq!(
+            sum.lines[1].total_capex_m, 0.0,
+            "existing line must have $0 CAPEX"
+        );
+        assert!(
+            sum.lines[1].annual_opex_m > 0.0,
+            "existing line still incurs annual OPEX"
+        );
         assert!(sum.annual_farebox_m > 20.0);
         assert!(sum.npv_net_cost_m < sum.npv_gross_cost_m);
         assert!(sum.annual_co2_saved_tons > 0.0);
@@ -526,7 +534,11 @@ mod tests {
             None,
         );
         let bus_sum = evaluate_economics(&grid, &bus_net, &cfg, 12_000, 25_000.0);
-        assert!(bus_sum.within_budget, "bus network should fit under $150M CAPEX: {:?}", bus_sum);
+        assert!(
+            bus_sum.within_budget,
+            "bus network should fit under $150M CAPEX: {:?}",
+            bus_sum
+        );
 
         // Congested peak cycle must increase annual OPEX via vehicle-hours even at identical distance!
         let mut congested_bus = bus_net.clone();

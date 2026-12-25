@@ -301,7 +301,14 @@ pub fn build_dem_grid(
         }
     }
 
-    Ok(DemGrid::new(sw.x, sw.y, cell_size_m, cols, rows, elevations_m)?)
+    Ok(DemGrid::new(
+        sw.x,
+        sw.y,
+        cell_size_m,
+        cols,
+        rows,
+        elevations_m,
+    )?)
 }
 
 #[cfg(test)]

@@ -81,7 +81,10 @@ pub(crate) fn surface_hard_curve_error_radius_m(mode: TransitMode) -> f32 {
     }
 }
 
-pub(crate) fn min_surface_chord_radius_m(pts: &[MetersXY], chord_m: f32) -> (f32, Option<MetersXY>) {
+pub(crate) fn min_surface_chord_radius_m(
+    pts: &[MetersXY],
+    chord_m: f32,
+) -> (f32, Option<MetersXY>) {
     if pts.len() < 3 {
         return (f32::INFINITY, None);
     }
@@ -193,7 +196,10 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
             issues.push(EngineeringIssue {
                 severity: IssueSeverity::Error,
                 code: "DEPOT_IN_WATER".into(),
-                message: format!("Depot '{}' cannot be placed inside a water body", depot.name),
+                message: format!(
+                    "Depot '{}' cannot be placed inside a water body",
+                    depot.name
+                ),
                 line_id: None,
                 xy: Some(depot.xy),
             });
@@ -260,7 +266,10 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
                 code: "MISSING_TURNBACK".into(),
                 message: format!("Rail line '{}' lacks terminal turnback sidings", line.name),
                 line_id: Some(line.id),
-                xy: net.stops.get(line.forward_stops[0].as_usize()).map(|s| s.xy),
+                xy: net
+                    .stops
+                    .get(line.forward_stops[0].as_usize())
+                    .map(|s| s.xy),
             });
         }
 
@@ -360,7 +369,9 @@ pub fn validate_transit_network(world: &CityWorld, net: &TransitNetwork) -> Vali
         } else {
             // Surface mode checks: continuous road connectivity in both directions,
             // DEM street grade, road width/lanes, and tram/BRT turn radii
-            let verify_surface_chain = |stops: &[core_types::StopId], edges: &[core_types::EdgeId]| -> bool {
+            let verify_surface_chain = |stops: &[core_types::StopId],
+                                        edges: &[core_types::EdgeId]|
+             -> bool {
                 let nodes: Vec<core_types::NodeId> = stops
                     .iter()
                     .filter_map(|sid| net.stops.get(sid.as_usize()).map(|s| s.snapped_node))

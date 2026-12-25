@@ -109,8 +109,8 @@ impl PyTransitEnv {
             Some(id_str) => {
                 let uid = Uuid::parse_str(&id_str)
                     .map_err(|e| PyValueError::new_err(format!("invalid city UUID: {e}")))?;
-                let store = CityStore::open_default()
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                let store =
+                    CityStore::open_default().map_err(|e| PyValueError::new_err(e.to_string()))?;
                 store
                     .load_city(uid)
                     .map_err(|e| PyValueError::new_err(e.to_string()))?

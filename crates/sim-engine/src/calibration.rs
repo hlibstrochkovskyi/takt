@@ -31,8 +31,16 @@ pub fn period_duration_hours(p: usize) -> f64 {
 /// Returns `0.0` when both `modeled` and `observed` are non-positive or zero.
 #[inline]
 pub fn geh_statistic(modeled: f64, observed: f64) -> f64 {
-    let m = if modeled.is_finite() { modeled.max(0.0) } else { 0.0 };
-    let c = if observed.is_finite() { observed.max(0.0) } else { 0.0 };
+    let m = if modeled.is_finite() {
+        modeled.max(0.0)
+    } else {
+        0.0
+    };
+    let c = if observed.is_finite() {
+        observed.max(0.0)
+    } else {
+        0.0
+    };
     let denom = m + c;
     if denom <= 1e-9 {
         return 0.0;
@@ -387,16 +395,32 @@ pub fn parse_traffic_counts_csv(csv: &str) -> Result<Vec<TrafficCountObs>, SimEr
         }
         if cols.len() == 5 {
             let lon: f64 = cols[1].parse().map_err(|_| {
-                SimError::InvalidConfig(format!("CSV line {}: invalid lon '{}'", line_no + 1, cols[1]))
+                SimError::InvalidConfig(format!(
+                    "CSV line {}: invalid lon '{}'",
+                    line_no + 1,
+                    cols[1]
+                ))
             })?;
             let lat: f64 = cols[2].parse().map_err(|_| {
-                SimError::InvalidConfig(format!("CSV line {}: invalid lat '{}'", line_no + 1, cols[2]))
+                SimError::InvalidConfig(format!(
+                    "CSV line {}: invalid lat '{}'",
+                    line_no + 1,
+                    cols[2]
+                ))
             })?;
             let period: usize = cols[3].parse().map_err(|_| {
-                SimError::InvalidConfig(format!("CSV line {}: invalid period '{}'", line_no + 1, cols[3]))
+                SimError::InvalidConfig(format!(
+                    "CSV line {}: invalid period '{}'",
+                    line_no + 1,
+                    cols[3]
+                ))
             })?;
             let vph: f64 = cols[4].parse().map_err(|_| {
-                SimError::InvalidConfig(format!("CSV line {}: invalid vph '{}'", line_no + 1, cols[4]))
+                SimError::InvalidConfig(format!(
+                    "CSV line {}: invalid vph '{}'",
+                    line_no + 1,
+                    cols[4]
+                ))
             })?;
             if !lon.is_finite()
                 || !lat.is_finite()
@@ -422,13 +446,25 @@ pub fn parse_traffic_counts_csv(csv: &str) -> Result<Vec<TrafficCountObs>, SimEr
             });
         } else {
             let eid: u32 = cols[1].parse().map_err(|_| {
-                SimError::InvalidConfig(format!("CSV line {}: invalid edge_id '{}'", line_no + 1, cols[1]))
+                SimError::InvalidConfig(format!(
+                    "CSV line {}: invalid edge_id '{}'",
+                    line_no + 1,
+                    cols[1]
+                ))
             })?;
             let period: usize = cols[2].parse().map_err(|_| {
-                SimError::InvalidConfig(format!("CSV line {}: invalid period '{}'", line_no + 1, cols[2]))
+                SimError::InvalidConfig(format!(
+                    "CSV line {}: invalid period '{}'",
+                    line_no + 1,
+                    cols[2]
+                ))
             })?;
             let vph: f64 = cols[3].parse().map_err(|_| {
-                SimError::InvalidConfig(format!("CSV line {}: invalid vph '{}'", line_no + 1, cols[3]))
+                SimError::InvalidConfig(format!(
+                    "CSV line {}: invalid vph '{}'",
+                    line_no + 1,
+                    cols[3]
+                ))
             })?;
             if period >= NUM_ROUTING_PERIODS || !vph.is_finite() || vph < 0.0 {
                 return Err(SimError::InvalidConfig(format!(
@@ -466,8 +502,10 @@ pub fn calibrate_sim_parameters(
     let eval_cfg = |cfg: &SimConfig| -> Result<CalibrationReport, SimError> {
         let ctx = FastEvalContext::build(world, demand, cfg.clone(), measured_period_tt);
         let (_, period_trips) = ctx.evaluate_with_edge_volumes(world, tnet);
-        let period_vph =
-            period_trips_to_vph(&period_trips, crate::meso::road_queues::DEFAULT_CAR_OCCUPANCY);
+        let period_vph = period_trips_to_vph(
+            &period_trips,
+            crate::meso::road_queues::DEFAULT_CAR_OCCUPANCY,
+        );
         Ok(evaluate_traffic_calibration(world, &period_vph, counts))
     };
 
@@ -499,7 +537,8 @@ pub fn calibrate_sim_parameters(
         // 1) Car monetary equivalent (s)
         for dir in [-1.0f32, 1.0f32] {
             let mut cand = best_cfg.clone();
-            cand.car_monetary_equiv_s = (cand.car_monetary_equiv_s + dir * step_car).clamp(30.0, 900.0);
+            cand.car_monetary_equiv_s =
+                (cand.car_monetary_equiv_s + dir * step_car).clamp(30.0, 900.0);
             if (cand.car_monetary_equiv_s - best_cfg.car_monetary_equiv_s).abs() < 1.0 {
                 continue;
             }
@@ -529,7 +568,8 @@ pub fn calibrate_sim_parameters(
         // 3) Bike discomfort multiplier
         for dir in [-1.0f32, 1.0f32] {
             let mut cand = best_cfg.clone();
-            cand.bike_discomfort_mult = (cand.bike_discomfort_mult + dir * step_bike).clamp(0.80, 2.20);
+            cand.bike_discomfort_mult =
+                (cand.bike_discomfort_mult + dir * step_bike).clamp(0.80, 2.20);
             if (cand.bike_discomfort_mult - best_cfg.bike_discomfort_mult).abs() < 1e-3 {
                 continue;
             }

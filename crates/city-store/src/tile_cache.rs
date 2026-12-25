@@ -88,10 +88,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> 
     let pid = std::process::id();
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nonce = Uuid::new_v4().as_u128() as u64;
-    let base = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp_path = parent.join(format!(".{base}.{pid}.{seq}.{nonce:016x}.tmp"));
 
     let write_res = (|| -> Result<(), StoreError> {

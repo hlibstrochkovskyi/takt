@@ -9,8 +9,7 @@ pub use cost::{
     car_generalized_cost_with_parking_vot_min, mnl_choose_3mode, mnl_choose_4mode, mnl_probs_4mode,
     mnl_walk_probability, mode_in_vehicle_comfort_mult, nested_logit_choose_4mode,
     nested_logit_probs_4mode, nested_logit_probs_and_logsum_4mode, routing_period,
-    transit_generalized_cost_min,
-    transit_generalized_cost_vot_min, walk_generalized_cost_min, ParkingDensityGrid, TravelMode,
-    NUM_VOT_CLASSES, VOT_CLASS_MULTS,
+    transit_generalized_cost_min, transit_generalized_cost_vot_min, walk_generalized_cost_min,
+    ParkingDensityGrid, TravelMode, NUM_VOT_CLASSES, VOT_CLASS_MULTS,
 };
 pub use metrics::{LineRidershipSummary, SimMetrics};

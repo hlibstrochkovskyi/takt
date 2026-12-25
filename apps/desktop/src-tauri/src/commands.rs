@@ -201,8 +201,8 @@ pub async fn fetch_city_bbox(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<LoadedCityPayload, String> {
-    let bbox = BBox::new(req.min_lon, req.min_lat, req.max_lon, req.max_lat)
-        .map_err(|e| e.to_string())?;
+    let bbox =
+        BBox::new(req.min_lon, req.min_lat, req.max_lon, req.max_lat).map_err(|e| e.to_string())?;
     let mut opts = IngestOptions::new(req.name, bbox);
     opts.fetch_dem = req.fetch_dem;
     opts.include_buildings = req.include_buildings;
@@ -230,8 +230,8 @@ pub async fn import_city_pbf(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<LoadedCityPayload, String> {
-    let bbox = BBox::new(req.min_lon, req.min_lat, req.max_lon, req.max_lat)
-        .map_err(|e| e.to_string())?;
+    let bbox =
+        BBox::new(req.min_lon, req.min_lat, req.max_lon, req.max_lat).map_err(|e| e.to_string())?;
     let mut opts = IngestOptions::new(req.name, bbox);
     opts.fetch_dem = req.fetch_dem;
     let pbf_path = PathBuf::from(req.pbf_path);
@@ -372,15 +372,11 @@ pub async fn run_simulation(
     let brushes = state.current_demand_brushes();
     let demand_sig = AppState::demand_brushes_signature(&brushes);
     let effective_pop = effective_population_with_brushes(req.population, &brushes);
-    let existing_router_cache = state
-        .active_router_cache
-        .read()
-        .ok()
-        .and_then(|g| {
-            g.as_ref()
-                .filter(|(rev, _)| *rev == city_rev)
-                .map(|(_, c)| Arc::clone(c))
-        });
+    let existing_router_cache = state.active_router_cache.read().ok().and_then(|g| {
+        g.as_ref()
+            .filter(|(rev, _)| *rev == city_rev)
+            .map(|(_, c)| Arc::clone(c))
+    });
     let run_id_init = Arc::clone(&state.active_sim_run_id);
     let city_rev_init = Arc::clone(&state.city_revision);
     let (demand, sim, used_router_cache) = tokio::task::spawn_blocking(move || {
@@ -469,16 +465,16 @@ pub async fn run_simulation(
     let mut timings = demand.timings.clone();
     timings.extend(sim.timings.clone());
 
-    let cordon_sig = if req.cordon_enabled && req.cordon_toll_usd > 0.0 && req.cordon_radius_m >= 100.0
-    {
-        (
-            true,
-            req.cordon_radius_m.round() as i32,
-            (req.cordon_toll_usd * 100.0).round() as i32,
-        )
-    } else {
-        (false, 0, 0)
-    };
+    let cordon_sig =
+        if req.cordon_enabled && req.cordon_toll_usd > 0.0 && req.cordon_radius_m >= 100.0 {
+            (
+                true,
+                req.cordon_radius_m.round() as i32,
+                (req.cordon_toll_usd * 100.0).round() as i32,
+            )
+        } else {
+            (false, 0, 0)
+        };
 
     let (required_fleet, depot_shortfall) =
         verified_net.update_peak_fleet(&world, &sim.period_road_tt);
@@ -486,16 +482,20 @@ pub async fn run_simulation(
         required_fleet,
         depot_shortfall,
         verified_validation: validate_transit_network(&world, &verified_net),
-        verified_fleet: verified_net.lines.iter().map(|line| {
-            let time = line.planning_round_trip_s(&world, &verified_net.stops);
-            let (peak, total) = line.fleet_requirement_from_round_trip(time);
-            let one_way_min = if line.is_loop || line.reverse_stops.is_empty() {
-                time / 60.0
-            } else {
-                time / 120.0
-            };
-            (line.id.0, peak, total, one_way_min)
-        }).collect(),
+        verified_fleet: verified_net
+            .lines
+            .iter()
+            .map(|line| {
+                let time = line.planning_round_trip_s(&world, &verified_net.stops);
+                let (peak, total) = line.fleet_requirement_from_round_trip(time);
+                let one_way_min = if line.is_loop || line.reverse_stops.is_empty() {
+                    time / 60.0
+                } else {
+                    time / 120.0
+                };
+                (line.id.0, peak, total, one_way_min)
+            })
+            .collect(),
         run_id,
         metrics: sim.metrics.clone(),
         patterns: demand.patterns.clone(),
@@ -532,9 +532,10 @@ pub async fn get_edge_loads_bin(
             return Err("simulation snapshot superseded before edge loads fetch".into());
         }
     }
-    let bytes = tokio::task::spawn_blocking(move || encode_edge_loads_binary(&snap.world, &snap.sim))
-        .await
-        .map_err(|e| e.to_string())?;
+    let bytes =
+        tokio::task::spawn_blocking(move || encode_edge_loads_binary(&snap.world, &snap.sim))
+            .await
+            .map_err(|e| e.to_string())?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -869,7 +870,11 @@ fn build_bundled_surface_paths(
                 continue;
             }
             let off_e = edge_offs[idx_e];
-            let prev_off = if idx_e > 0 { edge_offs[idx_e - 1] } else { off_e };
+            let prev_off = if idx_e > 0 {
+                edge_offs[idx_e - 1]
+            } else {
+                off_e
+            };
             let next_off = if idx_e + 1 < n_edges {
                 edge_offs[idx_e + 1]
             } else {
@@ -909,10 +914,7 @@ fn build_bundled_surface_paths(
                     if end_changed {
                         let t = 1.0 - ramp;
                         push_pt(
-                            core_types::MetersXY::new(
-                                a.x + (b.x - a.x) * t,
-                                a.y + (b.y - a.y) * t,
-                            ),
+                            core_types::MetersXY::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t),
                             off_e,
                             &mut raw_xy,
                             &mut raw_off,
@@ -1030,11 +1032,8 @@ fn build_transit_snapshot(world: &CityWorld, net: &TransitNetwork) -> TransitNet
 
             let (path_xy_depth, cut_m, tbm_m, max_depth, max_grade) =
                 if let Some(ref prof) = line.metro_profile {
-                    let pts: Vec<[f32; 3]> = prof
-                        .samples
-                        .iter()
-                        .map(|s| [s.x, s.y, s.depth_m])
-                        .collect();
+                    let pts: Vec<[f32; 3]> =
+                        prof.samples.iter().map(|s| [s.x, s.y, s.depth_m]).collect();
                     (
                         pts,
                         prof.shallow_length_m,
@@ -1530,12 +1529,9 @@ pub async fn import_osm_transit_cmd(state: State<'_, AppState>) -> Result<GtfsIm
 
     let (net, imported_lines, skipped_routes) = tokio::task::spawn_blocking(move || {
         let cancel = city_ingest::CancelFlag::new();
-        let drafts = city_ingest::fetch_osm_transit_routes(
-            &world_bg.meta.bbox,
-            &tile_cache,
-            &cancel,
-        )
-        .map_err(|e| e.to_string())?;
+        let drafts =
+            city_ingest::fetch_osm_transit_routes(&world_bg.meta.bbox, &tile_cache, &cancel)
+                .map_err(|e| e.to_string())?;
 
         build_osm_network(&world_bg, &current_net, drafts)
     })
@@ -1677,10 +1673,7 @@ fn build_line_vertical_profile(
     let mut samples = Vec::new();
     let mut cum_d = 0.0f32;
     let mut max_grade = 0.0f32;
-    let mut prev_z = raw_pts
-        .first()
-        .map(|&p| world.dem.sample(p))
-        .unwrap_or(0.0);
+    let mut prev_z = raw_pts.first().map(|&p| world.dem.sample(p)).unwrap_or(0.0);
 
     for (idx, &pt) in raw_pts.iter().enumerate() {
         let z = world.dem.sample(pt);
@@ -1920,9 +1913,21 @@ pub fn evaluate_transit_economics(
             && s.demand_revision == state.current_demand_revision()
     }) {
         let (journeys, vkt_saved) = current_journeys_and_vkt_saved(&state, &snap);
-        Ok(evaluate_economics(&snap.world, &snap.transit, &cfg, journeys, vkt_saved))
+        Ok(evaluate_economics(
+            &snap.world,
+            &snap.transit,
+            &cfg,
+            journeys,
+            vkt_saved,
+        ))
     } else {
-        Ok(evaluate_economics(&world, &state.current_transit(), &cfg, 0, 0.0))
+        Ok(evaluate_economics(
+            &world,
+            &state.current_transit(),
+            &cfg,
+            0,
+            0.0,
+        ))
     }
 }
 
@@ -1943,16 +1948,16 @@ pub async fn run_optimizer_cmd(
     let world = state
         .current_world()
         .ok_or_else(|| "no active city loaded".to_string())?;
-    let cordon_sig = if req.cordon_enabled && req.cordon_toll_usd > 0.0 && req.cordon_radius_m >= 100.0
-    {
-        (
-            true,
-            req.cordon_radius_m.round() as i32,
-            (req.cordon_toll_usd * 100.0).round() as i32,
-        )
-    } else {
-        (false, 0, 0)
-    };
+    let cordon_sig =
+        if req.cordon_enabled && req.cordon_toll_usd > 0.0 && req.cordon_radius_m >= 100.0 {
+            (
+                true,
+                req.cordon_radius_m.round() as i32,
+                (req.cordon_toll_usd * 100.0).round() as i32,
+            )
+        } else {
+            (false, 0, 0)
+        };
     let brushes = state.current_demand_brushes();
     let effective_pop = effective_population_with_brushes(req.population, &brushes);
     let base_net = state.current_transit();
@@ -2211,7 +2216,9 @@ pub async fn apply_pareto_solution(
         || state.current_demand_revision() != cur_demand_rev
         || state.current_opt_run_id() != opt_run_id
     {
-        return Err("City, demand, or transit network changed while applying Pareto alternative.".into());
+        return Err(
+            "City, demand, or transit network changed while applying Pareto alternative.".into(),
+        );
     }
     let mut archive = state
         .active_pareto
@@ -2479,7 +2486,7 @@ pub struct AddDemandBrushRequest {
     pub lon: f64,
     pub lat: f64,
     pub radius_m: f32,
-    pub kind: String, // "residents" | "jobs" | "mixed"
+    pub kind: String,   // "residents" | "jobs" | "mixed"
     pub intensity: f32, // e.g. 1.0..=5.0
 }
 
@@ -2511,23 +2518,18 @@ pub fn add_demand_brush(
     // Reject brushes placed completely over water or outside the routable street graph so they
     // never inflate population without placing residents/jobs inside the brushed footprint!
     let r2 = radius_m * radius_m;
-    let has_routable_node = world
-        .graph
-        .node_xy
-        .iter()
-        .enumerate()
-        .any(|(u, xy)| {
-            let dx = xy.x - center.x;
-            let dy = xy.y - center.y;
-            dx * dx + dy * dy <= r2
-                && world
-                    .graph
-                    .outgoing_edge_range(core_types::NodeId::new(u as u32))
-                    .any(|e| {
-                        world.graph.edge_access[e]
-                            .intersects(core_types::AccessMask::CAR | core_types::AccessMask::WALK)
-                    })
-        });
+    let has_routable_node = world.graph.node_xy.iter().enumerate().any(|(u, xy)| {
+        let dx = xy.x - center.x;
+        let dy = xy.y - center.y;
+        dx * dx + dy * dy <= r2
+            && world
+                .graph
+                .outgoing_edge_range(core_types::NodeId::new(u as u32))
+                .any(|e| {
+                    world.graph.edge_access[e]
+                        .intersects(core_types::AccessMask::CAR | core_types::AccessMask::WALK)
+                })
+    });
     if !has_routable_node {
         return Err(
             "No routable streets inside brush radius (water or outside city boundary).".to_string(),
@@ -2555,7 +2557,11 @@ pub fn add_demand_brush(
                 1.0,
                 half,
                 half,
-                format!("Mixed (+{:.1}k res / +{:.1}k jobs)", half / 1000.0, half / 1000.0),
+                format!(
+                    "Mixed (+{:.1}k res / +{:.1}k jobs)",
+                    half / 1000.0,
+                    half / 1000.0
+                ),
             )
         }
         _ => (
@@ -2703,7 +2709,9 @@ pub async fn select_link_analysis(
             if !g.edge_access[e].contains(core_types::AccessMask::CAR) {
                 continue;
             }
-            let pts = world.geometry.edge_points(core_types::EdgeId::new(e as u32));
+            let pts = world
+                .geometry
+                .edge_points(core_types::EdgeId::new(e as u32));
             let mut edge_d2 = f32::INFINITY;
             if pts.len() >= 2 {
                 for w in pts.windows(2) {
@@ -2723,7 +2731,8 @@ pub async fn select_link_analysis(
             let mut has_traffic = false;
             let base_idx = e * sim_engine::NUM_TIME_BINS;
             if base_idx + sim_engine::NUM_TIME_BINS <= sim.edge_congestion_x1000.len() {
-                has_traffic = sim.edge_congestion_x1000[base_idx..base_idx + sim_engine::NUM_TIME_BINS]
+                has_traffic = sim.edge_congestion_x1000
+                    [base_idx..base_idx + sim_engine::NUM_TIME_BINS]
                     .iter()
                     .any(|&v| v > 0);
             }
@@ -2773,7 +2782,9 @@ pub async fn select_link_analysis(
             }
             let hits = *range_matches.entry((r0, r1)).or_insert_with(|| {
                 let slice = &xray.car_path_edges[r0 as usize..r1 as usize];
-                slice.iter().any(|&eid| eid == target_a || Some(eid) == target_b)
+                slice
+                    .iter()
+                    .any(|&eid| eid == target_a || Some(eid) == target_b)
             });
             if !hits {
                 continue;
@@ -3117,7 +3128,11 @@ mod e2e_tests {
         )
         .unwrap();
         let val = validate_transit_network(&world, &net);
-        assert!(val.is_valid, "crossing metros should auto-separate cleanly: {:?}", val.issues);
+        assert!(
+            val.is_valid,
+            "crossing metros should auto-separate cleanly: {:?}",
+            val.issues
+        );
         assert!(net.transfers.iter().any(|t| t.is_metro_interchange));
 
         // 5. Lock & Optimize with Congestion Pricing Cordon + Live Evolution preview callback
@@ -3144,7 +3159,11 @@ mod e2e_tests {
             None,
             None,
             Some(Arc::new(move |p: OptimizerProgress| {
-                if p.preview_lines.as_ref().map(|v| !v.is_empty()).unwrap_or(false) {
+                if p.preview_lines
+                    .as_ref()
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false)
+                {
                     preview_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             })),
@@ -3184,8 +3203,14 @@ mod e2e_tests {
         let modes_off = u32::from_le_bytes(urtr_b[28..32].try_into().unwrap()) as usize;
         let tids_off = u32::from_le_bytes(urtr_b[32..36].try_into().unwrap()) as usize;
         let modes = &urtr_b[modes_off..modes_off + num_trips];
-        assert!(modes.iter().any(|&m| m == 0), "URTR must contain car comets");
-        assert!(modes.iter().any(|&m| m == 2), "URTR must contain PT vehicle capsules");
+        assert!(
+            modes.iter().any(|&m| m == 0),
+            "URTR must contain car comets"
+        );
+        assert!(
+            modes.iter().any(|&m| m == 2),
+            "URTR must contain PT vehicle capsules"
+        );
 
         // Extract a real sampled car trip_id and verify its agent tour in demand + xray
         let first_car_slot = modes.iter().position(|&m| m == 0).unwrap();
@@ -3294,7 +3319,10 @@ fn shared_street_lines_offset_side_by_side_even_in_opposite_directions() {
     // Solo line must stay dead-center along the road (y == a.y)
     let solo_snap = build_transit_snapshot(&city, &net);
     for pt in &solo_snap.lines[0].path_xy_depth {
-        assert!((pt[1] - a.y).abs() < 1e-3, "solo line must not offset laterally");
+        assert!(
+            (pt[1] - a.y).abs() < 1e-3,
+            "solo line must not offset laterally"
+        );
     }
 
     // Add a Bus traversing the EXACT SAME street in the OPPOSITE direction (b -> a)
@@ -3320,11 +3348,22 @@ fn shared_street_lines_offset_side_by_side_even_in_opposite_directions() {
     // Verify consistent side along the entire shared street (no spurious mid-corridor crossings!)
     let sign0 = (brt_y - a.y).signum();
     for pt in &shared_snap.lines[0].path_xy_depth {
-        assert_eq!((pt[1] - a.y).signum(), sign0, "BRT must stay on the same side of centerline");
+        assert_eq!(
+            (pt[1] - a.y).signum(),
+            sign0,
+            "BRT must stay on the same side of centerline"
+        );
     }
     let bus_sign0 = (bus_y - a.y).signum();
-    assert_eq!(bus_sign0, -sign0, "Bus must sit on the opposite side of centerline from BRT");
+    assert_eq!(
+        bus_sign0, -sign0,
+        "Bus must sit on the opposite side of centerline from BRT"
+    );
     for pt in &shared_snap.lines[1].path_xy_depth {
-        assert_eq!((pt[1] - a.y).signum(), bus_sign0, "Bus must stay on its side without crossing");
+        assert_eq!(
+            (pt[1] - a.y).signum(),
+            bus_sign0,
+            "Bus must stay on its side without crossing"
+        );
     }
 }

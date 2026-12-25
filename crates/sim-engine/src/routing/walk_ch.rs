@@ -806,7 +806,8 @@ impl WalkCh {
             scratch.unpack_stack.push(e);
         }
 
-        let mut edges = Vec::with_capacity((scratch.fwd_chain.len() + scratch.bwd_chain.len()) * 2 + 4);
+        let mut edges =
+            Vec::with_capacity((scratch.fwd_chain.len() + scratch.bwd_chain.len()) * 2 + 4);
         while let Some(code) = scratch.unpack_stack.pop() {
             if (code & SHORTCUT_BIT) == 0 {
                 edges.push(EdgeId::new(code));

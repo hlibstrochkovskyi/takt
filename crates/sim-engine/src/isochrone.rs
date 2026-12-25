@@ -103,25 +103,24 @@ fn car_isochrone_edge_costs_s(
     e: usize,
     car_junctions: Option<&[bool]>,
 ) -> (f32, f32) {
-    let ff = g.free_flow_time_s(core_types::EdgeId::new(e as u32)).max(0.5);
+    let ff = g
+        .free_flow_time_s(core_types::EdgeId::new(e as u32))
+        .max(0.5);
     let measured = period_road_tt
         .and_then(|pts| pts.get(period))
         .and_then(|v| v.get(e))
         .copied()
         .unwrap_or(ff);
     let junction_s = match car_junctions {
-        Some(flags)
-            if flags[g.edge_targets[e].as_usize()] && measured <= ff * 1.15 =>
-        {
-            3.5
-        }
+        Some(flags) if flags[g.edge_targets[e].as_usize()] && measured <= ff * 1.15 => 3.5,
         _ => 0.0,
     };
     let actual_time_s = measured + junction_s;
     let local_routing_penalty = match g.edge_road_class[e] {
-        RoadClass::Residential | RoadClass::LivingStreet | RoadClass::Service | RoadClass::Track => {
-            ff * 0.35
-        }
+        RoadClass::Residential
+        | RoadClass::LivingStreet
+        | RoadClass::Service
+        | RoadClass::Track => ff * 0.35,
         _ => 0.0,
     };
     (actual_time_s + local_routing_penalty, actual_time_s)
@@ -255,59 +254,56 @@ pub fn compute_isochrone(
                     node: start_node,
                 });
 
-            if let Some(net) = transit_net {
-                if !net.lines.is_empty() {
-                    let dummy_tt: Vec<Vec<f32>> = Vec::new();
-                    let raptor = RaptorNetwork::build(
-                        world,
-                        net,
-                        period_road_tt.unwrap_or(&dummy_tt),
-                    );
-                    let res = raptor.query_one_to_all_with_objective(
-                        origin_xy,
-                        dep_s,
-                        RaptorObjective::Clock,
-                    );
-                    for (si, st) in net.stops.iter().enumerate() {
-                        let arr_raw = res.best_clock_s[si];
-                        if arr_raw.is_finite() {
-                            let exit_vert = station_vertical_egress_s(st.mode, st.depth_m());
-                            let u = st.snapped_node.as_usize();
-                            if u < n {
-                                let snap_walk = st.xy.distance_to(g.node_xy[u]) / walk_mps;
-                                let arr = arr_raw + exit_vert + snap_walk;
-                                if arr <= max_time_s && arr < node_time_s[u] {
-                                    node_time_s[u] = arr;
-                                    heap.push(DijkItem {
-                                        time_s: arr,
-                                        node: u,
-                                    });
+                if let Some(net) = transit_net {
+                    if !net.lines.is_empty() {
+                        let dummy_tt: Vec<Vec<f32>> = Vec::new();
+                        let raptor =
+                            RaptorNetwork::build(world, net, period_road_tt.unwrap_or(&dummy_tt));
+                        let res = raptor.query_one_to_all_with_objective(
+                            origin_xy,
+                            dep_s,
+                            RaptorObjective::Clock,
+                        );
+                        for (si, st) in net.stops.iter().enumerate() {
+                            let arr_raw = res.best_clock_s[si];
+                            if arr_raw.is_finite() {
+                                let exit_vert = station_vertical_egress_s(st.mode, st.depth_m());
+                                let u = st.snapped_node.as_usize();
+                                if u < n {
+                                    let snap_walk = st.xy.distance_to(g.node_xy[u]) / walk_mps;
+                                    let arr = arr_raw + exit_vert + snap_walk;
+                                    if arr <= max_time_s && arr < node_time_s[u] {
+                                        node_time_s[u] = arr;
+                                        heap.push(DijkItem {
+                                            time_s: arr,
+                                            node: u,
+                                        });
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            while let Some(DijkItem { time_s, node: u }) = heap.pop() {
-                if time_s > max_time_s || time_s > node_time_s[u] {
-                    continue;
-                }
-                for e in g.outgoing_edge_range(NodeId::new(u as u32)) {
-                    if !g.edge_access[e].contains(AccessMask::WALK) {
+                while let Some(DijkItem { time_s, node: u }) = heap.pop() {
+                    if time_s > max_time_s || time_s > node_time_s[u] {
                         continue;
                     }
-                    let cand = time_s + walk_edge_time_s(g, e, walk_mps);
-                    let v = g.edge_targets[e].as_usize();
-                    if cand < node_time_s[v] && cand <= max_time_s {
-                        node_time_s[v] = cand;
-                        heap.push(DijkItem {
-                            time_s: cand,
-                            node: v,
-                        });
+                    for e in g.outgoing_edge_range(NodeId::new(u as u32)) {
+                        if !g.edge_access[e].contains(AccessMask::WALK) {
+                            continue;
+                        }
+                        let cand = time_s + walk_edge_time_s(g, e, walk_mps);
+                        let v = g.edge_targets[e].as_usize();
+                        if cand < node_time_s[v] && cand <= max_time_s {
+                            node_time_s[v] = cand;
+                            heap.push(DijkItem {
+                                time_s: cand,
+                                node: v,
+                            });
+                        }
                     }
                 }
-            }
             }
         }
     }
@@ -382,10 +378,8 @@ pub fn compute_isochrone(
                     if ts > max_time_s {
                         break;
                     }
-                    let pt = MetersXY::new(
-                        p0.x + (p1.x - p0.x) * frac,
-                        p0.y + (p1.y - p0.y) * frac,
-                    );
+                    let pt =
+                        MetersXY::new(p0.x + (p1.x - p0.x) * frac, p0.y + (p1.y - p0.y) * frac);
                     record_sample(pt, ts);
                 }
             }

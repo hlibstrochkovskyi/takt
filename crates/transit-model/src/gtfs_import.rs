@@ -144,7 +144,10 @@ fn interpolate_trip_times(
     let len = slice.len();
     let mut cum_dist = vec![0.0f64; len];
     for i in 1..len {
-        let d = match (all_stop_xy.get(&slice[i - 1].1), all_stop_xy.get(&slice[i].1)) {
+        let d = match (
+            all_stop_xy.get(&slice[i - 1].1),
+            all_stop_xy.get(&slice[i].1),
+        ) {
             (Some(&a), Some(&b)) => (a.distance_to(b) as f64).max(1.0),
             _ => 100.0,
         };
@@ -242,7 +245,9 @@ pub fn import_gtfs_zip(
         end_day: i32,
     }
     let mut calendar_rules: Vec<CalendarRule> = Vec::new();
-    if let Some(cal_bytes) = read_bounded_zip_bytes(&mut archive, "calendar.txt", &mut total_bytes_read)? {
+    if let Some(cal_bytes) =
+        read_bounded_zip_bytes(&mut archive, "calendar.txt", &mut total_bytes_read)?
+    {
         let mut rdr = csv::ReaderBuilder::new()
             .flexible(true)
             .from_reader(cal_bytes.as_slice());
@@ -351,7 +356,9 @@ pub fn import_gtfs_zip(
         let i_lat = headers.iter().position(|h| h.trim() == "stop_lat");
         let i_lon = headers.iter().position(|h| h.trim() == "stop_lon");
         let (Some(i_id), Some(i_lat), Some(i_lon)) = (i_id, i_lat, i_lon) else {
-            return Err(TransitError::Gtfs("stops.txt missing required columns".into()));
+            return Err(TransitError::Gtfs(
+                "stops.txt missing required columns".into(),
+            ));
         };
         for rec in rdr.records().flatten() {
             let Some(sid) = rec.get(i_id) else { continue };
@@ -409,7 +416,9 @@ pub fn import_gtfs_zip(
         let i_type = headers.iter().position(|h| h.trim() == "route_type");
         let i_color = headers.iter().position(|h| h.trim() == "route_color");
         let (Some(i_id), Some(i_type)) = (i_id, i_type) else {
-            return Err(TransitError::Gtfs("routes.txt missing required columns".into()));
+            return Err(TransitError::Gtfs(
+                "routes.txt missing required columns".into(),
+            ));
         };
         for rec in rdr.records().flatten() {
             if gtfs_routes.len() >= MAX_IMPORTED_ROUTES {
@@ -458,7 +467,9 @@ pub fn import_gtfs_zip(
         let i_sid = headers.iter().position(|h| h.trim() == "service_id");
         let i_dir = headers.iter().position(|h| h.trim() == "direction_id");
         let (Some(i_rid), Some(i_tid)) = (i_rid, i_tid) else {
-            return Err(TransitError::Gtfs("trips.txt missing required columns".into()));
+            return Err(TransitError::Gtfs(
+                "trips.txt missing required columns".into(),
+            ));
         };
         for rec in rdr.records().flatten() {
             let (Some(rid), Some(tid)) = (rec.get(i_rid), rec.get(i_tid)) else {
@@ -529,10 +540,12 @@ pub fn import_gtfs_zip(
             let dep = i_dep.and_then(|i| rec.get(i)).and_then(parse_gtfs_time_s);
             let arr = i_arr.and_then(|i| rec.get(i)).and_then(parse_gtfs_time_s);
             let time = arr.or(dep).zip(dep.or(arr)).map(|(a, d)| [a, d]);
-            trip_stops
-                .entry(tid.to_string())
-                .or_default()
-                .push((seq, sid_trimmed.to_string(), in_bounds, time));
+            trip_stops.entry(tid.to_string()).or_default().push((
+                seq,
+                sid_trimmed.to_string(),
+                in_bounds,
+                time,
+            ));
         }
     }
 
@@ -546,7 +559,9 @@ pub fn import_gtfs_zip(
         };
         let in_bounds_cnt = stops.iter().filter(|row| row.2).count();
         if in_bounds_cnt >= 2 {
-            *local_service_counts.entry(meta.service_id.clone()).or_insert(0) += 1;
+            *local_service_counts
+                .entry(meta.service_id.clone())
+                .or_insert(0) += 1;
         }
     }
 
@@ -571,7 +586,8 @@ pub fn import_gtfs_zip(
         active
     };
 
-    let selected_services: BTreeSet<String> = if !calendar_rules.is_empty() || !cal_added.is_empty() {
+    let selected_services: BTreeSet<String> = if !calendar_rules.is_empty() || !cal_added.is_empty()
+    {
         let mut candidate_days: BTreeSet<i32> = BTreeSet::new();
         for &d in cal_added.keys().chain(cal_removed.keys()) {
             candidate_days.insert(d);
@@ -602,11 +618,19 @@ pub fn import_gtfs_zip(
                 continue;
             }
             if weekday_from_days(day) < 5 {
-                if best_weekday.as_ref().map(|(c, _, _)| count > *c).unwrap_or(true) {
+                if best_weekday
+                    .as_ref()
+                    .map(|(c, _, _)| count > *c)
+                    .unwrap_or(true)
+                {
                     best_weekday = Some((count, day, active.clone()));
                 }
             }
-            if best_any.as_ref().map(|(c, _, _)| count > *c).unwrap_or(true) {
+            if best_any
+                .as_ref()
+                .map(|(c, _, _)| count > *c)
+                .unwrap_or(true)
+            {
                 best_any = Some((count, day, active));
             }
         }
@@ -846,8 +870,17 @@ fn gtfs_keeps_concurrent_weekday_services_and_interpolates_timepoints() {
     std::fs::remove_file(path).unwrap();
     let net = imported.unwrap();
     // Both weekday operators OP1 & OP2 survive; Sunday-only SUN is excluded!
-    assert_eq!(net.lines.len(), 2, "expected 2 weekday lines, got {}", net.lines.len());
-    let r1 = net.lines.iter().find(|l| l.name == "R1").expect("R1 missing");
+    assert_eq!(
+        net.lines.len(),
+        2,
+        "expected 2 weekday lines, got {}",
+        net.lines.len()
+    );
+    let r1 = net
+        .lines
+        .iter()
+        .find(|l| l.name == "R1")
+        .expect("R1 missing");
     assert_eq!(r1.forward_stops.len(), 3);
     // Midpoint stop 2 is halfway between stop 0 (08:00 = 28800s) and stop 4 (08:10 = 29400s) -> 29100s
     assert_eq!(r1.timetable[0][1], [29100, 29100]);
@@ -879,14 +912,14 @@ fn gtfs_rejects_cancelled_calendar_interpolates_across_bbox_and_clamps_headway()
 
     let s_in1 = city.meta.proj.to_lon_lat(city.graph.node_xy[1]);
     let s_in2 = city.meta.proj.to_lon_lat(city.graph.node_xy[3]);
-    let s_out1 = city
-        .meta
-        .proj
-        .to_lon_lat(MetersXY::new(city.graph.node_xy[0].x - 5000.0, city.graph.node_xy[0].y));
-    let s_out2 = city
-        .meta
-        .proj
-        .to_lon_lat(MetersXY::new(city.graph.node_xy[5].x + 5000.0, city.graph.node_xy[5].y));
+    let s_out1 = city.meta.proj.to_lon_lat(MetersXY::new(
+        city.graph.node_xy[0].x - 5000.0,
+        city.graph.node_xy[0].y,
+    ));
+    let s_out2 = city.meta.proj.to_lon_lat(MetersXY::new(
+        city.graph.node_xy[5].x + 5000.0,
+        city.graph.node_xy[5].y,
+    ));
     let stops_csv = format!(
         "stop_id,stop_name,stop_lat,stop_lon\n\
          O1,Out1,{},{}\nI1,In1,{},{}\nI2,In2,{},{}\nO2,Out2,{},{}\n",
@@ -915,7 +948,10 @@ fn gtfs_rejects_cancelled_calendar_interpolates_across_bbox_and_clamps_headway()
     );
     let cancel_res = import_gtfs_zip(&city, &p_cancel, true);
     std::fs::remove_file(p_cancel).unwrap();
-    assert!(cancel_res.is_err(), "cancelled calendar service must not be imported");
+    assert!(
+        cancel_res.is_err(),
+        "cancelled calendar service must not be imported"
+    );
 
     // 2. Exterior timed anchors + untimed interior stops must survive bbox clipping,
     //    and a 60s Tram median gap must clamp to >= 150s so validate_transit_network passes!
@@ -948,7 +984,9 @@ fn gtfs_rejects_cancelled_calendar_interpolates_across_bbox_and_clamps_headway()
     );
     let val = crate::validate_transit_network(&city, &net);
     assert!(
-        !val.issues.iter().any(|i| i.code == "HEADWAY_BELOW_SIGNAL_LIMIT"),
+        !val.issues
+            .iter()
+            .any(|i| i.code == "HEADWAY_BELOW_SIGNAL_LIMIT"),
         "imported GTFS tram must not trigger HEADWAY_BELOW_SIGNAL_LIMIT: {:?}",
         val.issues
     );

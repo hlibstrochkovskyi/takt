@@ -130,7 +130,12 @@ impl RaptorRoute {
                 .and_then(|v| v.get(pos..))
                 .is_some_and(|tail| tail.iter().any(|&m| m > 1.0 + 1e-4));
             let wait = (t as f32 - ready) + pen;
-            out[count] = Some((wait, routing_period(self.timetable[run][0][1]), Some(run), 0.0));
+            out[count] = Some((
+                wait,
+                routing_period(self.timetable[run][0][1]),
+                Some(run),
+                0.0,
+            ));
             count += 1;
             if pen <= 0.0 && !has_crowding {
                 break;
@@ -214,8 +219,7 @@ impl TransitJourney {
         if self.leg_weights.is_empty() || self.legs.len() <= 1 {
             return (self.legs.clone(), self.total_clock_s);
         }
-        let mut z = seed
-            .wrapping_add((trip_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        let mut z = seed.wrapping_add((trip_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
             ^ 0x5F1E_5501_A3B4_C5D6;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -487,11 +491,7 @@ pub struct RaptorResult {
 }
 
 impl RaptorNetwork {
-    pub fn build(
-        world: &CityWorld,
-        net: &TransitNetwork,
-        period_road_tt: &[Vec<f32>],
-    ) -> Self {
+    pub fn build(world: &CityWorld, net: &TransitNetwork, period_road_tt: &[Vec<f32>]) -> Self {
         Self::build_with_overlay(world, net, period_road_tt, None)
     }
 
@@ -913,7 +913,12 @@ impl RaptorNetwork {
 
         let mut any_marked = false;
         for &(sid, access_gen, access_clock) in access_stops {
-            if is_better(access_gen, access_clock, sc.round_gen[sid], sc.round_clock[sid]) {
+            if is_better(
+                access_gen,
+                access_clock,
+                sc.round_gen[sid],
+                sc.round_clock[sid],
+            ) {
                 sc.round_gen[sid] = access_gen;
                 sc.round_clock[sid] = access_clock;
                 sc.board_round[sid] = 0;
@@ -1096,7 +1101,8 @@ impl RaptorNetwork {
                     if prev_g.is_finite() && prev_c.is_finite() {
                         let ready = dep_s as f32 + prev_c.max(0.);
                         let (cands, cand_cnt) = route.boarding_candidates(pos, ready, objective);
-                        for (wait_clock, bp, run, hw_s) in cands[..cand_cnt].iter().flatten().copied()
+                        for (wait_clock, bp, run, hw_s) in
+                            cands[..cand_cnt].iter().flatten().copied()
                         {
                             let wait_gen =
                                 wait_clock * 1.5 + if round > 1 { transfer_penalty_s } else { 0.0 };
@@ -1158,8 +1164,9 @@ impl RaptorNetwork {
                                     onboard[0] = new_label;
                                     onboard_len = 1;
                                 }
-                            } else if let Some(cur) =
-                                onboard[..onboard_len].iter_mut().find(|b| b.run_index == run)
+                            } else if let Some(cur) = onboard[..onboard_len]
+                                .iter_mut()
+                                .find(|b| b.run_index == run)
                             {
                                 let dwell = run
                                     .filter(|_| pos + 1 < route.stops.len())
@@ -1798,7 +1805,8 @@ impl RaptorNetwork {
                     if prev_g.is_finite() && prev_c.is_finite() {
                         let ready = dep_s as f32 + prev_c.max(0.);
                         let (cands, cand_cnt) = route.boarding_candidates(pos, ready, objective);
-                        for (wait_clock, bp, run, hw_s) in cands[..cand_cnt].iter().flatten().copied()
+                        for (wait_clock, bp, run, hw_s) in
+                            cands[..cand_cnt].iter().flatten().copied()
                         {
                             let wait_gen =
                                 wait_clock * 1.5 + if round > 1 { transfer_penalty_s } else { 0.0 };
@@ -1841,8 +1849,8 @@ impl RaptorNetwork {
                                                         .copied()
                                                 })
                                                 .unwrap_or_else(|| {
-                                                    route.seg_crowd_mult_by_period[cur.service_period]
-                                                        [pos]
+                                                    route.seg_crowd_mult_by_period
+                                                        [cur.service_period][pos]
                                                 });
                                             dwell * mode_comfort * m
                                         } else {
@@ -1897,12 +1905,9 @@ impl RaptorNetwork {
                                     // Keep at most 4 distinct active runs per route scan (pruning worst generalized)
                                     if onboard.len() < 4 {
                                         onboard.push(new_label);
-                                    } else if let Some((wi, _)) = onboard
-                                        .iter()
-                                        .enumerate()
-                                        .max_by(|(_, a), (_, b)| {
-                                            (a.b_gen_w + a.acc_g)
-                                                .total_cmp(&(b.b_gen_w + b.acc_g))
+                                    } else if let Some((wi, _)) =
+                                        onboard.iter().enumerate().max_by(|(_, a), (_, b)| {
+                                            (a.b_gen_w + a.acc_g).total_cmp(&(b.b_gen_w + b.acc_g))
                                         })
                                     {
                                         if cand_b_gen < onboard[wi].b_gen_w + onboard[wi].acc_g {
@@ -2218,7 +2223,11 @@ fn raptor_selects_faster_overtaking_express_over_earlier_local() {
         vec![[25500, 25500], [26100, 26100]],
     ];
     let rn = RaptorNetwork::build(&city, &net, &[]);
-    assert_eq!(rn.routes.len(), 2, "overtaking runs must split into 2 FIFO groups");
+    assert_eq!(
+        rn.routes.len(),
+        2,
+        "overtaking runs must split into 2 FIFO groups"
+    );
     // Ready at 06:59 (25140s): Express arrives at 07:15 (960s total), beating Local at 07:30 (1860s)
     let res = rn.query_one_to_all_with_objective(points[0], 25140, RaptorObjective::Clock);
     assert!(

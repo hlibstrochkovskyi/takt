@@ -6,9 +6,7 @@ use crate::corridors::{
     precompute_depot_sites, synthesize_dynamic_corridors_from_unmet_od, CandidateCorridor,
     CorridorRole, CorridorRouteCache,
 };
-use crate::pareto::{
-    compute_weighted_score, select_pareto_alternatives, EvaluatedCandidate,
-};
+use crate::pareto::{compute_weighted_score, select_pareto_alternatives, EvaluatedCandidate};
 use core_types::{CityWorld, DepotId, LineId, MetersXY, StopId};
 use demand_gen::{DemandModel, SplitMix64};
 use econ_model::evaluate_economics;
@@ -221,7 +219,8 @@ pub(crate) fn materialize_network_cached(
             TransitMode::Bus => "B",
         };
         let name = format!("{prefix}{}", mode_counts[sp.mode as usize]);
-        let ded = sp.mode == TransitMode::Brt || (sp.mode == TransitMode::Tram && sp.dedicated_lane);
+        let ded =
+            sp.mode == TransitMode::Brt || (sp.mode == TransitMode::Tram && sp.dedicated_lane);
         let tsp = matches!(sp.mode, TransitMode::Tram | TransitMode::Brt) && sp.tsp_enabled;
 
         if net
@@ -309,7 +308,8 @@ pub(crate) fn materialize_network_mapped(
             TransitMode::Bus => "B",
         };
         let name = format!("{prefix}{}", mode_counts[sp.mode as usize]);
-        let ded = sp.mode == TransitMode::Brt || (sp.mode == TransitMode::Tram && sp.dedicated_lane);
+        let ded =
+            sp.mode == TransitMode::Brt || (sp.mode == TransitMode::Tram && sp.dedicated_lane);
         let tsp = matches!(sp.mode, TransitMode::Tram | TransitMode::Brt) && sp.tsp_enabled;
 
         if net
@@ -352,7 +352,13 @@ pub(crate) fn materialize_network_mapped(
     for line in &mut net.lines {
         line.planning_cycle_s = Some(line.peak_cycle_s(world, &net.stops, &candidate_tt));
     }
-    finalize_depots_and_transfers(world, &mut net, base_line_count, authored_transfers, depot_sites);
+    finalize_depots_and_transfers(
+        world,
+        &mut net,
+        base_line_count,
+        authored_transfers,
+        depot_sites,
+    );
     (net, spec_line_map)
 }
 
@@ -523,7 +529,9 @@ pub(crate) fn apply_mohring_headways(
             let q_peak_pax_hr = ((lr.daily_boardings as f32) * 0.085).max(12.0);
             let budget_mult = if over_budget { 1.25 } else { 1.0 };
             let low_load_mult = if lr.peak_load_factor < 0.25 {
-                (0.25 / lr.peak_load_factor.max(0.05)).sqrt().clamp(1.0, 1.55)
+                (0.25 / lr.peak_load_factor.max(0.05))
+                    .sqrt()
+                    .clamp(1.0, 1.55)
             } else {
                 1.0
             };
@@ -821,9 +829,9 @@ pub fn optimize_transit_network_with_policy(
         if g.iter().any(|l| l.corridor_idx == cid) {
             return;
         }
-        let too_close = g
-            .iter()
-            .any(|l| route_cache.surface_edge_overlap_ratio(l.corridor_idx, l.mode, cid, mode) > max_ov);
+        let too_close = g.iter().any(|l| {
+            route_cache.surface_edge_overlap_ratio(l.corridor_idx, l.mode, cid, mode) > max_ov
+        });
         if !too_close {
             g.push(UnlockedLineSpec {
                 corridor_idx: cid,
@@ -844,7 +852,10 @@ pub fn optimize_transit_network_with_policy(
                     add_non_overlapping(&mut g, c.id, TransitMode::Bus, false, false, 420, 0.55);
                 }
             }
-            for &fid in feeder_ids.iter().take(max_new.saturating_sub(g.len()).min(3)) {
+            for &fid in feeder_ids
+                .iter()
+                .take(max_new.saturating_sub(g.len()).min(3))
+            {
                 if route_cache.supports(fid, TransitMode::Bus) {
                     add_non_overlapping(&mut g, fid, TransitMode::Bus, false, false, 480, 0.50);
                 }
@@ -1060,7 +1071,15 @@ pub fn optimize_transit_network_with_policy(
                     }
                     if route_cache.supports(c.id, TransitMode::Metro) {
                         let prev = g.len();
-                        add_non_overlapping(&mut g, c.id, TransitMode::Metro, false, false, 300, 0.34);
+                        add_non_overlapping(
+                            &mut g,
+                            c.id,
+                            TransitMode::Metro,
+                            false,
+                            false,
+                            300,
+                            0.34,
+                        );
                         if g.len() > prev {
                             metro_added += 1;
                         }
@@ -1070,7 +1089,8 @@ pub fn optimize_transit_network_with_policy(
                     if g.len() >= max_new {
                         break;
                     }
-                    let pref = if rapid_added < rapid_target && allowed.contains(&TransitMode::Tram) {
+                    let pref = if rapid_added < rapid_target && allowed.contains(&TransitMode::Tram)
+                    {
                         TransitMode::Tram
                     } else if rapid_added < rapid_target && allowed.contains(&TransitMode::Brt) {
                         TransitMode::Brt
@@ -1115,7 +1135,15 @@ pub fn optimize_transit_network_with_policy(
                             break;
                         }
                         if route_cache.supports(fid, TransitMode::Bus) {
-                            add_non_overlapping(&mut g, fid, TransitMode::Bus, false, false, 450, 0.60);
+                            add_non_overlapping(
+                                &mut g,
+                                fid,
+                                TransitMode::Bus,
+                                false,
+                                false,
+                                450,
+                                0.60,
+                            );
                         }
                     }
                 }
@@ -1198,8 +1226,7 @@ pub fn optimize_transit_network_with_policy(
         let mut base_eval_net = base_network.clone();
         let base_tt = fast_ctx.period_tt_for_network(world, &base_eval_net);
         for line in &mut base_eval_net.lines {
-            line.planning_cycle_s =
-                Some(line.peak_cycle_s(world, &base_eval_net.stops, &base_tt));
+            line.planning_cycle_s = Some(line.peak_cycle_s(world, &base_eval_net.stops, &base_tt));
         }
         let ev = eval_network(world, &fast_ctx, config, base_eval_net);
         evaluated_count += 1;
@@ -1271,8 +1298,7 @@ pub fn optimize_transit_network_with_policy(
                 // Mid-tier rapid transit track: rewards high PT share & welfare/time gains across
                 // multi-line Tram/BRT + Bus webs while steering clear of multi-billion mega-rail.
                 let cap = ev.economics.capex_total_m.max(0.0);
-                let mid_cost =
-                    (cap / 180.0).ln_1p() * 4.5 + (cap - 1100.0).max(0.0) * 0.012;
+                let mid_cost = (cap / 180.0).ln_1p() * 4.5 + (cap - 1100.0).max(0.0) * 0.012;
                 let ov_pen = compute_genome_overlap_penalty(genome, rc);
                 let ghost_pen =
                     crate::pareto::ghost_rail_penalty(world, &ev.network, &ev.fast_metrics);
@@ -1305,7 +1331,10 @@ pub fn optimize_transit_network_with_policy(
         evaluated_count,
         0,
         0.0,
-        format!("Evaluating {} pulse-hub seed portfolios...", seed_genomes.len()),
+        format!(
+            "Evaluating {} pulse-hub seed portfolios...",
+            seed_genomes.len()
+        ),
         None,
     );
     let seed_results: Vec<
@@ -1420,7 +1449,11 @@ pub fn optimize_transit_network_with_policy(
     //   8 = Dual-Line Expansion Burst (adds 2 complementary low-overlap lines!)
     // -----------------------------------------------------------------------
     let mut op_weights = [1.4, 1.0, 1.1, 1.0, 1.3, 0.7, 0.9, 1.2, 1.1];
-    let total_iters = if max_new == 0 { 0 } else { config.max_iterations };
+    let total_iters = if max_new == 0 {
+        0
+    } else {
+        config.max_iterations
+    };
     let batch_size: usize = 4;
     let cg_iter = if total_iters >= 5 && max_new >= 2 {
         (total_iters * 2 / 5).max(3)
@@ -1548,7 +1581,12 @@ pub fn optimize_transit_network_with_policy(
                                 .genome
                                 .iter()
                                 .map(|l| {
-                                    route_cache.surface_edge_overlap_ratio(l.corridor_idx, l.mode, cid, m)
+                                    route_cache.surface_edge_overlap_ratio(
+                                        l.corridor_idx,
+                                        l.mode,
+                                        cid,
+                                        m,
+                                    )
                                 })
                                 .fold(0.0f32, f32::max);
                             if max_ov > 0.58 {
@@ -1649,10 +1687,14 @@ pub fn optimize_transit_network_with_policy(
         let unmet_zones = &track_unmet[track];
 
         // Generate a diverse batch of `batch_size` candidate mutations from the current incumbent
-        let mut batch_proposals: Vec<(usize, Vec<UnlockedLineSpec>)> = Vec::with_capacity(batch_size);
+        let mut batch_proposals: Vec<(usize, Vec<UnlockedLineSpec>)> =
+            Vec::with_capacity(batch_size);
         let mut batch_keys: Vec<GenomeKey> = Vec::with_capacity(batch_size);
 
-        let score_unused_corridor = |cid: usize, mode: TransitMode, existing: &[UnlockedLineSpec]| -> f32 {
+        let score_unused_corridor = |cid: usize,
+                                     mode: TransitMode,
+                                     existing: &[UnlockedLineSpec]|
+         -> f32 {
             let demand_sc = if !unmet_zones.is_empty() {
                 route_cache.unmet_demand_score(cid, &unmet_zones)
             } else {
@@ -1797,9 +1839,9 @@ pub fn optimize_transit_network_with_policy(
                         .filter_map(|idx| {
                             let cur_rank = mode_rank(cand[idx].mode);
                             let cid = cand[idx].corridor_idx;
-                            let &new_m = allowed
-                                .iter()
-                                .find(|&&m| mode_rank(m) > cur_rank && route_cache.supports(cid, m))?;
+                            let &new_m = allowed.iter().find(|&&m| {
+                                mode_rank(m) > cur_rank && route_cache.supports(cid, m)
+                            })?;
                             if new_m == TransitMode::Metro {
                                 let dup_metro = cand.iter().enumerate().any(|(j, other)| {
                                     j != idx
@@ -1820,7 +1862,9 @@ pub fn optimize_transit_network_with_policy(
                                 .copied()
                                 .flatten()
                                 .and_then(|li| cur_eval.fast_metrics.line_ridership.get(li))
-                                .map(|r| r.peak_load_factor * 1000.0 + (r.daily_boardings as f32) * 0.1)
+                                .map(|r| {
+                                    r.peak_load_factor * 1000.0 + (r.daily_boardings as f32) * 0.1
+                                })
                                 .unwrap_or(1.0);
                             Some((load_sc, idx, new_m))
                         })
@@ -1846,10 +1890,9 @@ pub fn optimize_transit_network_with_policy(
                         .filter_map(|idx| {
                             let cur_rank = mode_rank(cand[idx].mode);
                             let cid = cand[idx].corridor_idx;
-                            let &new_m = allowed
-                                .iter()
-                                .rev()
-                                .find(|&&m| mode_rank(m) < cur_rank && route_cache.supports(cid, m))?;
+                            let &new_m = allowed.iter().rev().find(|&&m| {
+                                mode_rank(m) < cur_rank && route_cache.supports(cid, m)
+                            })?;
                             let riders = cur_spec_lines
                                 .get(idx)
                                 .copied()
@@ -1872,7 +1915,8 @@ pub fn optimize_transit_network_with_policy(
                             downgradable[rng_index(&mut rng, downgradable.len().min(3))];
                         cand[idx].mode = new_m;
                         cand[idx].dedicated_lane = new_m == TransitMode::Brt;
-                        cand[idx].peak_headway_s = ServiceProfile::default_for(new_m).peak_headway_s;
+                        cand[idx].peak_headway_s =
+                            ServiceProfile::default_for(new_m).peak_headway_s;
                         executed_op = Some(3);
                     }
                 }
@@ -1987,7 +2031,10 @@ pub fn optimize_transit_network_with_policy(
                             cand.push(UnlockedLineSpec {
                                 corridor_idx: pick,
                                 mode,
-                                dedicated_lane: matches!(mode, TransitMode::Tram | TransitMode::Brt),
+                                dedicated_lane: matches!(
+                                    mode,
+                                    TransitMode::Tram | TransitMode::Brt
+                                ),
                                 tsp_enabled: true,
                                 peak_headway_s: ServiceProfile::default_for(mode).peak_headway_s,
                             });
@@ -2018,7 +2065,12 @@ pub fn optimize_transit_network_with_policy(
 
         // Evaluate the entire mutation batch IN PARALLEL across CPU cores using cached templates + 3-period surrogate!
         let batch_results: Vec<
-            Option<(usize, Vec<UnlockedLineSpec>, Vec<Option<usize>>, EvaluatedCandidate)>,
+            Option<(
+                usize,
+                Vec<UnlockedLineSpec>,
+                Vec<Option<usize>>,
+                EvaluatedCandidate,
+            )>,
         > = batch_proposals
             .into_par_iter()
             .map(|(actual_op, cand)| {
@@ -2192,23 +2244,27 @@ pub fn optimize_transit_network_with_policy(
                         !raw_ev.within_budget,
                     );
                     if raw_ev.fast_metrics.total_trips >= 40_000.0 && pol_genome.len() > 1 {
-                        let urban_ramp =
-                            ((raw_ev.fast_metrics.total_trips - 40_000.0) / 210_000.0).clamp(0.0, 1.0);
+                        let urban_ramp = ((raw_ev.fast_metrics.total_trips - 40_000.0) / 210_000.0)
+                            .clamp(0.0, 1.0);
                         let min_bus =
                             (raw_ev.fast_metrics.total_trips * 0.0010).clamp(220.0, 750.0) as u32;
-                        let min_metro =
-                            (raw_ev.fast_metrics.total_trips * 0.028).clamp(2_000.0, 18_000.0) as u32;
+                        let min_metro = (raw_ev.fast_metrics.total_trips * 0.028)
+                            .clamp(2_000.0, 18_000.0)
+                            as u32;
                         let min_metro_per_km = 2_000.0 * urban_ramp;
                         let mut kept = Vec::with_capacity(pol_genome.len());
                         for (i, sp) in pol_genome.iter().enumerate() {
                             let li_opt = spec_lines.get(i).copied().flatten();
-                            let lr_opt = li_opt
-                                .and_then(|li| raw_ev.fast_metrics.line_ridership.get(li));
+                            let lr_opt =
+                                li_opt.and_then(|li| raw_ev.fast_metrics.line_ridership.get(li));
                             let boardings = lr_opt.map(|r| r.daily_boardings).unwrap_or(0);
                             let peak_load = lr_opt.map(|r| r.peak_load_factor).unwrap_or(0.0);
                             let line_len_km = li_opt
                                 .and_then(|li| raw_ev.network.lines.get(li))
-                                .map(|l| (l.one_way_length_m(world, &raw_ev.network.stops) * 0.001).max(1.0) as f64)
+                                .map(|l| {
+                                    (l.one_way_length_m(world, &raw_ev.network.stops) * 0.001)
+                                        .max(1.0) as f64
+                                })
                                 .unwrap_or(0.0);
                             if sp.mode == TransitMode::Bus && boardings < min_bus {
                                 changed = true;
@@ -2248,8 +2304,8 @@ pub fn optimize_transit_network_with_policy(
                             // Downgrade underutilized heavy-rail lines (below physical ridership /
                             // pax-per-km threshold) to Tram/BRT ONLY when a replacement surface mode
                             // can physically carry the line's peak load within its headway limit!
-                            let metro_floor = (min_metro as f64)
-                                .max(min_metro_per_km * line_len_km) as u32;
+                            let metro_floor =
+                                (min_metro as f64).max(min_metro_per_km * line_len_km) as u32;
                             if sp.mode == TransitMode::Metro && boardings < metro_floor {
                                 let metro_cap = TransitMode::Metro.spec().vehicle_capacity as f32;
                                 let cur_hw = sp
@@ -2311,14 +2367,8 @@ pub fn optimize_transit_network_with_policy(
                         );
                         if !pol_map.iter().any(|x| x.is_none()) {
                             let pol_ov = compute_genome_overlap_penalty(&pol_genome, &route_cache);
-                            let pol_ev = eval_network_mode(
-                                world,
-                                &fast_ctx,
-                                config,
-                                pol_net,
-                                false,
-                                pol_ov,
-                            );
+                            let pol_ev =
+                                eval_network_mode(world, &fast_ctx, config, pol_net, false, pol_ov);
                             extra_evals += 1;
                             if pol_ev.is_feasible && pol_ev.within_budget {
                                 out.push(pol_ev);
@@ -2474,8 +2524,14 @@ pub(crate) fn select_verification_indices(
     // always reach exact verification alongside lean Bus and full-scale Metro portfolios.
     if !eligible.is_empty() && selected.len() < LIMIT {
         let log_cap = |idx: usize| (1.0 + pool[idx].1.economics.capex_total_m.max(0.0) / 50.0).ln();
-        let min_lc = eligible.iter().map(|&i| log_cap(i)).fold(f64::INFINITY, f64::min);
-        let max_lc = eligible.iter().map(|&i| log_cap(i)).fold(f64::NEG_INFINITY, f64::max);
+        let min_lc = eligible
+            .iter()
+            .map(|&i| log_cap(i))
+            .fold(f64::INFINITY, f64::min);
+        let max_lc = eligible
+            .iter()
+            .map(|&i| log_cap(i))
+            .fold(f64::NEG_INFINITY, f64::max);
         let span = max_lc - min_lc;
         if span > 1e-6 {
             let mut tier_picks = Vec::new();

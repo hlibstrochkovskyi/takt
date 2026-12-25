@@ -424,7 +424,10 @@ impl QueueWorkspace {
             if !graph.edge_access[e].contains(AccessMask::CAR) {
                 continue;
             }
-            if matches!(graph.edge_road_class[e], RoadClass::Motorway | RoadClass::Trunk) {
+            if matches!(
+                graph.edge_road_class[e],
+                RoadClass::Motorway | RoadClass::Trunk
+            ) {
                 continue;
             }
             let src = graph.edge_sources[e].as_usize();
@@ -498,7 +501,14 @@ fn observe_period(acc: &mut [BinAccum], m: usize, e: usize, enter: u32, exit: u3
 }
 
 #[inline]
-fn observe_bin_or_period(acc: &mut [BinAccum], m: usize, e: usize, enter: u32, exit: u32, bins: bool) {
+fn observe_bin_or_period(
+    acc: &mut [BinAccum],
+    m: usize,
+    e: usize,
+    enter: u32,
+    exit: u32,
+    bins: bool,
+) {
     let slot = if bins {
         (enter / 1000 / BIN_SECONDS) as usize
     } else {
@@ -686,8 +696,8 @@ fn run_point_queue_fast(
                     continue;
                 }
                 ws.node_last_axis[dst] = ax;
-                ws.node_next_clear[dst] = ws.node_next_clear[dst]
-                    .max(now.saturating_add(ws.point_links[e].box_clear_ms));
+                ws.node_next_clear[dst] =
+                    ws.node_next_clear[dst].max(now.saturating_add(ws.point_links[e].box_clear_ms));
             }
 
             let dt_s = (now - car.entered) as f32 * 0.001;
@@ -884,7 +894,8 @@ pub fn run_spatial_fifo_queues_with_workspace(
         // Triangular fundamental-diagram-consistent LTM backward wave travel time `L / w`:
         // Bounded by `(storage - 1) * min_hw - free_ms` so free-flow discharge is never choked!
         l.wave_ms = if l.storage >= 2 {
-            let raw_wave = ((graph.edge_length_m[e] / LTM_BACKWARD_WAVE_MPS) * 1000.0).round() as u32;
+            let raw_wave =
+                ((graph.edge_length_m[e] / LTM_BACKWARD_WAVE_MPS) * 1000.0).round() as u32;
             let max_wave = l
                 .storage
                 .saturating_sub(1)
@@ -1051,8 +1062,8 @@ pub fn run_spatial_fifo_queues_with_workspace(
                     + ws.ltm_holes[e].len() as u32
                     + wave_wakes.len() as u32;
                 if in_use >= ws.spill_links[e].storage || ws.spill_links[e].wait_head != NONE {
-                    let physically_full =
-                        wave_wakes.is_empty() && ws.spill_links[e].occ_len >= ws.spill_links[e].storage;
+                    let physically_full = wave_wakes.is_empty()
+                        && ws.spill_links[e].occ_len >= ws.spill_links[e].storage;
                     if car.edge != NONE && physically_full {
                         let src = car.edge as usize;
                         let mut at = e;
@@ -1571,7 +1582,15 @@ mod tests {
         let mut ws_no_bus = QueueWorkspace::new(g.num_edges());
         ws_no_bus.point_queues = true;
         let q_no_bus = run_spatial_fifo_queues_with_workspace(
-            &g, &ff, &stream, 1, 1, false, false, None, &mut ws_no_bus,
+            &g,
+            &ff,
+            &stream,
+            1,
+            1,
+            false,
+            false,
+            None,
+            &mut ws_no_bus,
         )
         .unwrap();
         let mut ws_with_bus = QueueWorkspace::new(g.num_edges());
@@ -1579,7 +1598,15 @@ mod tests {
         ws_with_bus.transit_bus_pcu_by_period = vec![[0.0; NUM_ROUTING_PERIODS]; g.num_edges()];
         ws_with_bus.transit_bus_pcu_by_period[e_ew.as_usize()] = [0.12; NUM_ROUTING_PERIODS]; // ~170 buses/hr PCU equivalent
         let q_with_bus = run_spatial_fifo_queues_with_workspace(
-            &g, &ff, &stream, 1, 1, false, false, None, &mut ws_with_bus,
+            &g,
+            &ff,
+            &stream,
+            1,
+            1,
+            false,
+            false,
+            None,
+            &mut ws_with_bus,
         )
         .unwrap();
         assert!(

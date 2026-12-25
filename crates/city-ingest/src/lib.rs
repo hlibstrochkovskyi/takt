@@ -55,7 +55,12 @@ pub struct IngestOutput {
     pub timings: Vec<StageTiming>,
 }
 
-fn emit(progress: &Option<ProgressSink>, stage: IngestStage, fraction: f32, msg: impl Into<String>) {
+fn emit(
+    progress: &Option<ProgressSink>,
+    stage: IngestStage,
+    fraction: f32,
+    msg: impl Into<String>,
+) {
     if let Some(cb) = progress {
         cb(IngestProgress {
             stage,
@@ -80,15 +85,31 @@ pub fn ingest_from_overpass(
     progress: Option<ProgressSink>,
 ) -> Result<IngestOutput, IngestError> {
     let mut timings = Vec::new();
-    emit(&progress, IngestStage::Preparing, 0.02, "Computing local projection and buffer");
+    emit(
+        &progress,
+        IngestStage::Preparing,
+        0.02,
+        "Computing local projection and buffer",
+    );
 
     let buffered_bbox = opts.bbox.expand_meters(opts.buffer_meters);
     let proj = LocalProj::from_origin(opts.bbox.center());
 
     // 1. Fetch DEM elevation grid
     let t0 = Instant::now();
-    emit(&progress, IngestStage::FetchingDem, 0.10, "Fetching DEM elevation tiles");
-    let dem = build_dem_grid(&buffered_bbox, &proj, store.tile_cache(), cancel, opts.fetch_dem)?;
+    emit(
+        &progress,
+        IngestStage::FetchingDem,
+        0.10,
+        "Fetching DEM elevation tiles",
+    );
+    let dem = build_dem_grid(
+        &buffered_bbox,
+        &proj,
+        store.tile_cache(),
+        cancel,
+        opts.fetch_dem,
+    )?;
     timings.push(StageTiming {
         stage: "dem_fetch".into(),
         duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -96,14 +117,35 @@ pub fn ingest_from_overpass(
 
     // 2. Fetch OSM layers via Overpass API
     let t1 = Instant::now();
-    emit(&progress, IngestStage::FetchingOsm, 0.30, "Fetching OSM roads, water, POIs, and buildings");
-    let raw = fetch_overpass(&buffered_bbox, store.tile_cache(), cancel, opts.include_buildings)?;
+    emit(
+        &progress,
+        IngestStage::FetchingOsm,
+        0.30,
+        "Fetching OSM roads, water, POIs, and buildings",
+    );
+    let raw = fetch_overpass(
+        &buffered_bbox,
+        store.tile_cache(),
+        cancel,
+        opts.include_buildings,
+    )?;
     timings.push(StageTiming {
         stage: "osm_overpass".into(),
         duration_ms: t1.elapsed().as_secs_f64() * 1000.0,
     });
 
-    compile_and_save(store, opts, buffered_bbox, proj, dem, raw, "overpass", cancel, progress, timings)
+    compile_and_save(
+        store,
+        opts,
+        buffered_bbox,
+        proj,
+        dem,
+        raw,
+        "overpass",
+        cancel,
+        progress,
+        timings,
+    )
 }
 
 /// Runs the local `.osm.pbf` + optional AWS Terrarium DEM ingestion pipeline and persists the `.city` bundle.
@@ -115,15 +157,31 @@ pub fn ingest_from_pbf(
     progress: Option<ProgressSink>,
 ) -> Result<IngestOutput, IngestError> {
     let mut timings = Vec::new();
-    emit(&progress, IngestStage::Preparing, 0.02, "Computing local projection and buffer");
+    emit(
+        &progress,
+        IngestStage::Preparing,
+        0.02,
+        "Computing local projection and buffer",
+    );
 
     let buffered_bbox = opts.bbox.expand_meters(opts.buffer_meters);
     let proj = LocalProj::from_origin(opts.bbox.center());
 
     // 1. Fetch DEM elevation grid
     let t0 = Instant::now();
-    emit(&progress, IngestStage::FetchingDem, 0.10, "Fetching DEM elevation tiles");
-    let dem = build_dem_grid(&buffered_bbox, &proj, store.tile_cache(), cancel, opts.fetch_dem)?;
+    emit(
+        &progress,
+        IngestStage::FetchingDem,
+        0.10,
+        "Fetching DEM elevation tiles",
+    );
+    let dem = build_dem_grid(
+        &buffered_bbox,
+        &proj,
+        store.tile_cache(),
+        cancel,
+        opts.fetch_dem,
+    )?;
     timings.push(StageTiming {
         stage: "dem_fetch".into(),
         duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -131,7 +189,12 @@ pub fn ingest_from_pbf(
 
     // 2. Stream-parse local PBF clipped to buffered_bbox
     let t1 = Instant::now();
-    emit(&progress, IngestStage::ParsingPbf, 0.30, "Streaming local .osm.pbf extract");
+    emit(
+        &progress,
+        IngestStage::ParsingPbf,
+        0.30,
+        "Streaming local .osm.pbf extract",
+    );
     let raw = parse_osm_pbf(pbf_path, &buffered_bbox, cancel)?;
     timings.push(StageTiming {
         stage: "osm_pbf".into(),
@@ -145,7 +208,18 @@ pub fn ingest_from_pbf(
             .and_then(|s| s.to_str())
             .unwrap_or("local")
     );
-    compile_and_save(store, opts, buffered_bbox, proj, dem, raw, &source, cancel, progress, timings)
+    compile_and_save(
+        store,
+        opts,
+        buffered_bbox,
+        proj,
+        dem,
+        raw,
+        &source,
+        cancel,
+        progress,
+        timings,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -166,7 +240,12 @@ fn compile_and_save(
     }
 
     let t_graph = Instant::now();
-    emit(&progress, IngestStage::BuildingGraph, 0.60, "Building directed CSR road graph and gateways");
+    emit(
+        &progress,
+        IngestStage::BuildingGraph,
+        0.60,
+        "Building directed CSR road graph and gateways",
+    );
     let (graph, geometry, gateways) =
         build_road_graph(&raw, &proj, &dem, &opts.bbox, &buffered_bbox)?;
     timings.push(StageTiming {
@@ -179,7 +258,12 @@ fn compile_and_save(
     }
 
     let t_bldg = Instant::now();
-    emit(&progress, IngestStage::ClassifyingBuildings, 0.78, "Classifying buildings and extracting POIs");
+    emit(
+        &progress,
+        IngestStage::ClassifyingBuildings,
+        0.78,
+        "Classifying buildings and extracting POIs",
+    );
     let (buildings, pois) = extract_buildings_and_pois(&raw, &proj);
     timings.push(StageTiming {
         stage: "classify_buildings".into(),
@@ -187,7 +271,12 @@ fn compile_and_save(
     });
 
     let t_water = Instant::now();
-    emit(&progress, IngestStage::ExtractingWater, 0.88, "Extracting rivers and water bodies");
+    emit(
+        &progress,
+        IngestStage::ExtractingWater,
+        0.88,
+        "Extracting rivers and water bodies",
+    );
     let water_bodies = extract_water_bodies(&raw, &proj);
     timings.push(StageTiming {
         stage: "extract_water".into(),
@@ -222,7 +311,12 @@ fn compile_and_save(
     };
 
     let t_save = Instant::now();
-    emit(&progress, IngestStage::SavingBundle, 0.94, "Saving compressed .city bundle");
+    emit(
+        &progress,
+        IngestStage::SavingBundle,
+        0.94,
+        "Saving compressed .city bundle",
+    );
     let summary = store.save_city(&world)?;
     timings.push(StageTiming {
         stage: "save_bundle".into(),
@@ -465,7 +559,10 @@ mod tests {
                     && graph.edge_access[e] == AccessMask::WALK
             })
             .count();
-        assert_eq!(loop_car_edges, 2, "closed loop should split into 2 forward car edges");
+        assert_eq!(
+            loop_car_edges, 2,
+            "closed loop should split into 2 forward car edges"
+        );
         assert_eq!(
             loop_walk_only_edges, 2,
             "one-way residential loop must retain reverse WALK-only edges"

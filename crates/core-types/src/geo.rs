@@ -211,9 +211,8 @@ pub fn min_curve_radius_m(points: &[MetersXY]) -> f32 {
         let a = w[0].distance_to(w[1]);
         let b = w[1].distance_to(w[2]);
         let c = w[0].distance_to(w[2]);
-        let cross = ((w[1].x - w[0].x) * (w[2].y - w[0].y)
-            - (w[1].y - w[0].y) * (w[2].x - w[0].x))
-            .abs();
+        let cross =
+            ((w[1].x - w[0].x) * (w[2].y - w[0].y) - (w[1].y - w[0].y) * (w[2].x - w[0].x)).abs();
         let area2 = cross; // 2 * triangle area
         if area2 > 1e-3 {
             // Circumradius R = (a * b * c) / (4 * area) = (a * b * c) / (2 * area2)
@@ -257,7 +256,10 @@ pub fn polygon_area_and_centroid(ring: &[MetersXY]) -> (f32, MetersXY) {
     }
     let area = (0.5 * area2.abs()) as f32;
     let factor = 1.0 / (3.0 * area2);
-    (area, MetersXY::new((cx * factor) as f32, (cy * factor) as f32))
+    (
+        area,
+        MetersXY::new((cx * factor) as f32, (cy * factor) as f32),
+    )
 }
 
 /// Ray-casting point-in-polygon check in local meters.

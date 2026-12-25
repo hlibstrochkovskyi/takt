@@ -85,7 +85,9 @@ mod tests {
         );
         let rep = validate_transit_network(&hill, &net);
         assert!(
-            rep.issues.iter().any(|i| i.code == "SURFACE_GRADE_EXCEEDED"),
+            rep.issues
+                .iter()
+                .any(|i| i.code == "SURFACE_GRADE_EXCEEDED"),
             "expected SURFACE_GRADE_EXCEEDED on 12% hill tram, got {:?}",
             rep.issues
         );
@@ -93,7 +95,13 @@ mod tests {
         // Two intersecting Metro lines auto-separate vertically by >= 8m so no METRO_VERTICAL_CLASH!
         let grid = build_grid_city(8, 300.0);
         let mut mnet = TransitNetwork::default();
-        mnet.add_depot(&grid, "North Yard".into(), TransitMode::Metro, MetersXY::new(-900.0, 900.0), 30);
+        mnet.add_depot(
+            &grid,
+            "North Yard".into(),
+            TransitMode::Metro,
+            MetersXY::new(-900.0, 900.0),
+            30,
+        );
         mnet.add_line_from_waypoints(
             &grid,
             "M1".into(),
@@ -440,8 +448,10 @@ mod tests {
         for ei in 0..g.num_edges() {
             let u = g.edge_sources[ei].as_usize();
             let v = g.edge_targets[ei].as_usize();
-            let same_eb = (g.node_xy[u].y - y_eb).abs() < 1.0 && (g.node_xy[v].y - y_eb).abs() < 1.0;
-            let same_wb = (g.node_xy[u].y - y_wb).abs() < 1.0 && (g.node_xy[v].y - y_wb).abs() < 1.0;
+            let same_eb =
+                (g.node_xy[u].y - y_eb).abs() < 1.0 && (g.node_xy[v].y - y_eb).abs() < 1.0;
+            let same_wb =
+                (g.node_xy[u].y - y_wb).abs() < 1.0 && (g.node_xy[v].y - y_wb).abs() < 1.0;
             if (same_eb && g.node_xy[v].x < g.node_xy[u].x)
                 || (same_wb && g.node_xy[v].x > g.node_xy[u].x)
             {
@@ -456,7 +466,11 @@ mod tests {
             }
         }
         let min_x = g.node_xy.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
-        let max_x = g.node_xy.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+        let max_x = g
+            .node_xy
+            .iter()
+            .map(|p| p.x)
+            .fold(f32::NEG_INFINITY, f32::max);
         let anchors = [MetersXY::new(min_x, y_eb), MetersXY::new(max_x, y_eb)];
         let tpl = precompute_auto_spaced_line(&city, TransitMode::Bus, &anchors, None, None)
             .expect("120m divided boulevard couplet must route cleanly");
@@ -478,18 +492,30 @@ mod tests {
         net.lines[lid.as_usize()].depot_id = Some(depot);
         let report = validate_transit_network(&city, &net);
         assert!(
-            !report.issues.iter().any(|i| i.code == "SURFACE_DISCONNECTED_ROUTE"),
+            !report
+                .issues
+                .iter()
+                .any(|i| i.code == "SURFACE_DISCONNECTED_ROUTE"),
             "paired inbound platforms must satisfy strict surface chain validation: {:?}",
             report.issues
         );
-        assert_eq!(report.error_count, 0, "expected 0 errors, got {:?}", report.issues);
+        assert_eq!(
+            report.error_count, 0,
+            "expected 0 errors, got {:?}",
+            report.issues
+        );
     }
 
     #[test]
     fn manual_snapping_stays_local_and_malformed_timetable_does_not_panic() {
         let mut city = build_grid_city(6, 100.0);
         // Mark row 0 as Primary arterial and rows 1..5 as Residential
-        let min_y = city.graph.node_xy.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        let min_y = city
+            .graph
+            .node_xy
+            .iter()
+            .map(|p| p.y)
+            .fold(f32::INFINITY, f32::min);
         for ei in 0..city.graph.num_edges() {
             let u = city.graph.edge_sources[ei].as_usize();
             let v = city.graph.edge_targets[ei].as_usize();
@@ -503,7 +529,12 @@ mod tests {
         }
         // Place manual bus stops on row 2 (200m away from row 0 arterial)
         let target_y = min_y + 200.0;
-        let min_x = city.graph.node_xy.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let min_x = city
+            .graph
+            .node_xy
+            .iter()
+            .map(|p| p.x)
+            .fold(f32::INFINITY, f32::min);
         let mut net = TransitNetwork::default();
         let lid = net
             .add_line_from_waypoints(
@@ -530,7 +561,9 @@ mod tests {
             );
         }
         // Inject a malformed longer timetable run; direction_times_s must not panic!
-        net.lines[lid.as_usize()].timetable.push(vec![[100, 100], [200, 200], [300, 300]]);
+        net.lines[lid.as_usize()]
+            .timetable
+            .push(vec![[100, 100], [200, 200], [300, 300]]);
         let times = net.lines[lid.as_usize()].direction_times_s(&city, &net.stops, false, |_| 0.0);
         assert_eq!(times.len(), 2);
     }
@@ -670,7 +703,10 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(net.lines.last().unwrap().color, TransitMode::Brt.default_color());
+        assert_eq!(
+            net.lines.last().unwrap().color,
+            TransitMode::Brt.default_color()
+        );
     }
 
     trait Helper {

@@ -1,7 +1,5 @@
 use crate::config::{OptError, OptimizerConfig};
-use crate::corridors::{
-    discover_candidate_corridors, precompute_depot_sites, CandidateCorridor,
-};
+use crate::corridors::{discover_candidate_corridors, precompute_depot_sites, CandidateCorridor};
 use crate::pareto::EvaluatedCandidate;
 use crate::solver::{
     corridor_supports_mode, eval_network, extract_retained_base, materialize_network_mapped,
@@ -238,14 +236,8 @@ impl<'a> TransitDesignEnv<'a> {
             })
             .collect();
 
-        let (init_net, _) = materialize_network_mapped(
-            w,
-            &fast_ctx,
-            &retained_base,
-            &corridors,
-            &depot_sites,
-            &[],
-        );
+        let (init_net, _) =
+            materialize_network_mapped(w, &fast_ctx, &retained_base, &corridors, &depot_sites, &[]);
         let base_eval = eval_network(w, &fast_ctx, &config, init_net);
         let init_score = base_eval.score;
 
@@ -393,15 +385,21 @@ impl<'a> TransitDesignEnv<'a> {
             (0..self.genome.len()).max_by(|&a, &b| {
                 self.line_capex_m(a)
                     .total_cmp(&self.line_capex_m(b))
-                    .then_with(|| self.genome[b].corridor_idx.cmp(&self.genome[a].corridor_idx))
+                    .then_with(|| {
+                        self.genome[b]
+                            .corridor_idx
+                            .cmp(&self.genome[a].corridor_idx)
+                    })
             })
         } else {
             (0..self.genome.len()).min_by(|&a, &b| {
                 let roi_a = self.line_boardings(a) / self.line_annualized_cost_m(a);
                 let roi_b = self.line_boardings(b) / self.line_annualized_cost_m(b);
-                roi_a
-                    .total_cmp(&roi_b)
-                    .then_with(|| self.genome[a].corridor_idx.cmp(&self.genome[b].corridor_idx))
+                roi_a.total_cmp(&roi_b).then_with(|| {
+                    self.genome[a]
+                        .corridor_idx
+                        .cmp(&self.genome[b].corridor_idx)
+                })
             })
         }
     }

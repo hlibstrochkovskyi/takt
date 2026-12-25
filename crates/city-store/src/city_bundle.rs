@@ -49,10 +49,7 @@ fn encode_chunk<T: Serialize>(
     Ok((tag, compressed, checksum))
 }
 
-fn decode_chunk<T: DeserializeOwned>(
-    file: &mut File,
-    entry: &ChunkEntry,
-) -> Result<T, StoreError> {
+fn decode_chunk<T: DeserializeOwned>(file: &mut File, entry: &ChunkEntry) -> Result<T, StoreError> {
     if entry.compressed_len > MAX_CHUNK_COMPRESSED_BYTES {
         return Err(StoreError::CorruptBundle(format!(
             "chunk {:?} compressed length {} exceeds cap",

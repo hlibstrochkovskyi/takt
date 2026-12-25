@@ -75,8 +75,8 @@ struct OverpassElement {
 }
 
 fn validate_overpass_json(bytes: &[u8], label: &str) -> Result<OverpassResponse, String> {
-    let resp: OverpassResponse = serde_json::from_slice(bytes)
-        .map_err(|e| format!("invalid JSON ({label}): {e}"))?;
+    let resp: OverpassResponse =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid JSON ({label}): {e}"))?;
     if let Some(ref remark) = resp.remark {
         let lower = remark.to_ascii_lowercase();
         if lower.contains("error") || lower.contains("timeout") || lower.contains("memory") {
@@ -133,7 +133,10 @@ fn query_overpass_cached(
             if cancel.is_cancelled() {
                 return Err(IngestError::Cancelled);
             }
-            tracing::info!("querying Overpass ({label}) via {mirror} (pass {})", pass + 1);
+            tracing::info!(
+                "querying Overpass ({label}) via {mirror} (pass {})",
+                pass + 1
+            );
             match client.post(mirror).form(&[("data", query)]).send() {
                 Ok(resp) if resp.status().is_success() => match resp.bytes() {
                     Ok(b) if !b.is_empty() => match validate_overpass_json(&b, label) {
@@ -339,7 +342,9 @@ fn ingest_elements(
                     continue;
                 }
                 if el.nodes.len() >= 2 {
-                    all_way_nodes.entry(el.id).or_insert_with(|| el.nodes.clone());
+                    all_way_nodes
+                        .entry(el.id)
+                        .or_insert_with(|| el.nodes.clone());
                 }
 
                 if let Some(hw) = el.tags.get("highway") {
@@ -457,9 +462,9 @@ fn ingest_elements(
                     || el.tags.get("waterway").map(String::as_str) == Some("riverbank")
                 {
                     if el.nodes.len() >= 3 && seen_water_ways.insert(el.id) {
-                        let is_river =
-                            el.tags.get("waterway").map(String::as_str) == Some("riverbank")
-                                || el.tags.get("water").map(String::as_str) == Some("river");
+                        let is_river = el.tags.get("waterway").map(String::as_str)
+                            == Some("riverbank")
+                            || el.tags.get("water").map(String::as_str) == Some("river");
                         raw.water_polys.push(OsmWaterPoly {
                             osm_id: el.id,
                             node_ids: el.nodes,

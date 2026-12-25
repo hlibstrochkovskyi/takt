@@ -1,7 +1,5 @@
 use crate::geo::{BBox, LocalProj, LonLat, MetersXY};
-use crate::graph::{
-    build_csr_graph, AccessMask, EdgeFlags, NodeFlags, RawDirectedEdge, RoadClass,
-};
+use crate::graph::{build_csr_graph, AccessMask, EdgeFlags, NodeFlags, RawDirectedEdge, RoadClass};
 use crate::ids::{BuildingId, GatewayId, NodeId, WaterId};
 use crate::world::{
     BuildingRecord, BuildingUse, CityMeta, CityWorld, DemGrid, GatewayPortal, InferenceTier,
@@ -57,7 +55,8 @@ pub fn build_grid_city(grid_n: usize, block_m: f32) -> CityWorld {
                 let lanes = road_class.default_lanes_per_dir();
                 let speed = road_class.default_speed_kmh() / 3.6;
                 let width = road_class.default_width_m(lanes);
-                let access = AccessMask::CAR | AccessMask::BUS | AccessMask::TRAM | AccessMask::WALK;
+                let access =
+                    AccessMask::CAR | AccessMask::BUS | AccessMask::TRAM | AccessMask::WALK;
                 let pid = pair_seq;
                 pair_seq += 1;
 
@@ -193,7 +192,13 @@ pub fn build_grid_city(grid_n: usize, block_m: f32) -> CityWorld {
     let sw = proj.to_lon_lat(MetersXY::new(-half, -half));
     let ne = proj.to_lon_lat(MetersXY::new(half, half));
     let bbox = BBox::new(sw.lon, sw.lat, ne.lon, ne.lat).expect("valid synthetic bbox");
-    let dem = DemGrid::flat(-half - 50.0, -half - 50.0, half * 2.0 + 100.0, half * 2.0 + 100.0, 100.0);
+    let dem = DemGrid::flat(
+        -half - 50.0,
+        -half - 50.0,
+        half * 2.0 + 100.0,
+        half * 2.0 + 100.0,
+        100.0,
+    );
 
     CityWorld {
         meta: CityMeta {

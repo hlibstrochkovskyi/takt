@@ -199,8 +199,7 @@ pub fn parse_osm_pbf(
                                 lanes_forward = v.parse::<u8>().ok().filter(|&x| x > 0 && x <= 12);
                             }
                             "lanes:backward" => {
-                                lanes_backward =
-                                    v.parse::<u8>().ok().filter(|&x| x > 0 && x <= 12);
+                                lanes_backward = v.parse::<u8>().ok().filter(|&x| x > 0 && x <= 12);
                             }
                             "maxspeed" => maxspeed_kmh = parse_maxspeed_kmh(v),
                             "width" => width_m = parse_meters(v),
@@ -226,9 +225,8 @@ pub fn parse_osm_pbf(
                     }
 
                     if let Some(hw) = highway {
-                        let runs = split_contiguous_runs(&raw_refs, |id| {
-                            in_bbox_nodes.contains_key(&id)
-                        });
+                        let runs =
+                            split_contiguous_runs(&raw_refs, |id| in_bbox_nodes.contains_key(&id));
                         for (run_idx, run) in runs.into_iter().enumerate() {
                             raw.road_ways.push(OsmRoadWay {
                                 osm_id: w.id(),

@@ -94,10 +94,10 @@ impl DemGrid {
         if self.cols < 2 || self.rows < 2 || self.elevations_m.is_empty() {
             return 0.0;
         }
-        let gx = ((xy.x - self.origin_x) / self.cell_size_m)
-            .clamp(0.0, (self.cols - 1) as f32 - 1e-4);
-        let gy = ((xy.y - self.origin_y) / self.cell_size_m)
-            .clamp(0.0, (self.rows - 1) as f32 - 1e-4);
+        let gx =
+            ((xy.x - self.origin_x) / self.cell_size_m).clamp(0.0, (self.cols - 1) as f32 - 1e-4);
+        let gy =
+            ((xy.y - self.origin_y) / self.cell_size_m).clamp(0.0, (self.rows - 1) as f32 - 1e-4);
 
         let x0 = gx.floor() as usize;
         let y0 = gy.floor() as usize;

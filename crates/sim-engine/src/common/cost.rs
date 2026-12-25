@@ -165,8 +165,7 @@ pub const VOT_CLASS_MULTS: [f32; NUM_VOT_CLASSES] = [0.68, 1.05, 1.72];
 /// Deterministic socio-economic VOT class (`0..NUM_VOT_CLASSES`) shared identically by Meso & FastEval.
 #[inline]
 pub fn agent_vot_class(seed: u64, agent_id: usize) -> usize {
-    let mut z = seed
-        .wrapping_add((agent_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    let mut z = seed.wrapping_add((agent_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
         ^ 0x707C_0001_55AA_33CC;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -256,11 +255,7 @@ pub fn bike_generalized_cost_min(bike_s: f32, cfg: &SimConfig) -> f32 {
 
 /// Computes generalized cost in equivalent minutes for Transit travel with agent-specific VOT multiplier.
 #[inline]
-pub fn transit_generalized_cost_vot_min(
-    generalized_s: f32,
-    vot_mult: f32,
-    cfg: &SimConfig,
-) -> f32 {
+pub fn transit_generalized_cost_vot_min(generalized_s: f32, vot_mult: f32, cfg: &SimConfig) -> f32 {
     let vot = (cfg.value_of_time_usd_per_hr.max(5.0)) * vot_mult.max(0.25);
     let fare_equiv_min = (cfg.transit_fare_usd.max(0.0) / vot) * 60.0;
     generalized_s / 60.0 + fare_equiv_min
@@ -289,7 +284,14 @@ pub fn mnl_choose_3mode(
     theta: f32,
     u: f32,
 ) -> Option<TravelMode> {
-    mnl_choose_4mode(car_cost_min, walk_cost_min, transit_cost_min, None, theta, u)
+    mnl_choose_4mode(
+        car_cost_min,
+        walk_cost_min,
+        transit_cost_min,
+        None,
+        theta,
+        u,
+    )
 }
 
 /// Computes the Active nest `{Walk, Bike}` inclusive value (expected minimum generalized cost)
@@ -476,7 +478,14 @@ pub fn mnl_probs_4mode(
     bike_cost_min: Option<f32>,
     theta: f32,
 ) -> (f32, f32, f32, f32) {
-    nested_logit_probs_4mode(car_cost_min, walk_cost_min, transit_cost_min, bike_cost_min, theta, 1.0)
+    nested_logit_probs_4mode(
+        car_cost_min,
+        walk_cost_min,
+        transit_cost_min,
+        bike_cost_min,
+        theta,
+        1.0,
+    )
 }
 
 /// 4-mode Multinomial Logit choice (`active_mu = 1.0` special case of Nested Logit).

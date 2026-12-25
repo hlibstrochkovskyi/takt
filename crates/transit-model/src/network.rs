@@ -1066,8 +1066,8 @@ pub fn precompute_auto_spaced_line(
                         let cos_t = ((v1x * v2x + v1y * v2y) / (l1 * l2)).clamp(-1.0, 1.0);
                         if cos_t < 0.9999 {
                             let chord = 0.5 * l1.min(l2);
-                            let r = chord
-                                * ((1.0 + cos_t).max(0.0) / (1.0 - cos_t).max(1e-6)).sqrt();
+                            let r =
+                                chord * ((1.0 + cos_t).max(0.0) / (1.0 - cos_t).max(1e-6)).sqrt();
                             if r < spec.min_curve_radius_m {
                                 adjusted[i] = MetersXY::new(
                                     0.25 * stop_xy[i - 1].x
@@ -1321,12 +1321,7 @@ pub fn precompute_auto_spaced_line(
         if rev_anchors.len() < 2 {
             return None;
         }
-        route_surface_edges_with_preference(
-            world,
-            mode,
-            &rev_anchors,
-            Some(&preferred_twins),
-        )?
+        route_surface_edges_with_preference(world, mode, &rev_anchors, Some(&preferred_twins))?
     };
     if reverse_edges.is_empty() {
         return None;
@@ -1918,35 +1913,34 @@ impl TransitNetwork {
             });
             forward_stops.push(stop_id);
         }
-        let reverse_stops: Vec<StopId> = if tpl.reverse_stop_nodes.is_empty()
-            || mode == TransitMode::Metro
-        {
-            forward_stops.iter().rev().copied().collect()
-        } else {
-            let mut rev_ids = Vec::with_capacity(tpl.reverse_stop_nodes.len());
-            for (r_idx, &rev_nid) in tpl.reverse_stop_nodes.iter().enumerate() {
-                if let Some(pos) = tpl.stop_nodes.iter().position(|&fnid| fnid == rev_nid) {
-                    rev_ids.push(forward_stops[pos]);
-                } else {
-                    let stop_id = StopId::new(self.stops.len() as u32);
-                    let xy = world.graph.node_xy[rev_nid.as_usize()];
-                    let surface_elev_m = world.dem.sample(xy);
-                    self.stops.push(Station {
-                        id: stop_id,
-                        name: format!("{name} #R{}", r_idx + 1),
-                        xy,
-                        surface_elev_m,
-                        platform_elev_m: surface_elev_m,
-                        snapped_node: rev_nid,
-                        mode,
-                        vertical_access_s: station_vertical_access_s(mode, 0.0),
-                        is_park_and_ride: false,
-                    });
-                    rev_ids.push(stop_id);
+        let reverse_stops: Vec<StopId> =
+            if tpl.reverse_stop_nodes.is_empty() || mode == TransitMode::Metro {
+                forward_stops.iter().rev().copied().collect()
+            } else {
+                let mut rev_ids = Vec::with_capacity(tpl.reverse_stop_nodes.len());
+                for (r_idx, &rev_nid) in tpl.reverse_stop_nodes.iter().enumerate() {
+                    if let Some(pos) = tpl.stop_nodes.iter().position(|&fnid| fnid == rev_nid) {
+                        rev_ids.push(forward_stops[pos]);
+                    } else {
+                        let stop_id = StopId::new(self.stops.len() as u32);
+                        let xy = world.graph.node_xy[rev_nid.as_usize()];
+                        let surface_elev_m = world.dem.sample(xy);
+                        self.stops.push(Station {
+                            id: stop_id,
+                            name: format!("{name} #R{}", r_idx + 1),
+                            xy,
+                            surface_elev_m,
+                            platform_elev_m: surface_elev_m,
+                            snapped_node: rev_nid,
+                            mode,
+                            vertical_access_s: station_vertical_access_s(mode, 0.0),
+                            is_park_and_ride: false,
+                        });
+                        rev_ids.push(stop_id);
+                    }
                 }
-            }
-            rev_ids
-        };
+                rev_ids
+            };
 
         let assigned_color = color.unwrap_or_else(|| self.next_color_for_mode(mode));
         self.lines.push(TransitLine {

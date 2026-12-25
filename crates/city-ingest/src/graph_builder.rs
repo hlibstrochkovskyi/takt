@@ -44,7 +44,11 @@ fn classify_highway(hw: &str) -> Option<(RoadClass, AccessMask, bool)> {
             AccessMask::CAR | AccessMask::WALK,
             false,
         )),
-        "service" => Some((RoadClass::Service, AccessMask::CAR | AccessMask::WALK, false)),
+        "service" => Some((
+            RoadClass::Service,
+            AccessMask::CAR | AccessMask::WALK,
+            false,
+        )),
         "footway" | "pedestrian" | "path" | "cycleway" => {
             Some((RoadClass::Footway, AccessMask::WALK, false))
         }
@@ -69,8 +73,7 @@ fn parse_oneway(way: &OsmRoadWay, default_oneway: bool) -> OnewayDir {
         Some("no") | Some("false") | Some("0") => return OnewayDir::Both,
         _ => {}
     }
-    if way.junction.as_deref() == Some("roundabout")
-        || way.junction.as_deref() == Some("circular")
+    if way.junction.as_deref() == Some("roundabout") || way.junction.as_deref() == Some("circular")
     {
         return OnewayDir::Forward;
     }
@@ -253,14 +256,20 @@ pub fn build_road_graph(
         let (fwd_lanes, bwd_lanes) = match pw.oneway {
             OnewayDir::Both => {
                 let total = pw.way.lanes.unwrap_or(default_per_dir.saturating_mul(2));
-                let fl = pw
-                    .way
-                    .lanes_forward
-                    .unwrap_or_else(|| (total / 2).max(if pw.access.contains(AccessMask::CAR) { 1 } else { 0 }));
-                let bl = pw
-                    .way
-                    .lanes_backward
-                    .unwrap_or_else(|| (total.saturating_sub(fl)).max(if pw.access.contains(AccessMask::CAR) { 1 } else { 0 }));
+                let fl = pw.way.lanes_forward.unwrap_or_else(|| {
+                    (total / 2).max(if pw.access.contains(AccessMask::CAR) {
+                        1
+                    } else {
+                        0
+                    })
+                });
+                let bl = pw.way.lanes_backward.unwrap_or_else(|| {
+                    (total.saturating_sub(fl)).max(if pw.access.contains(AccessMask::CAR) {
+                        1
+                    } else {
+                        0
+                    })
+                });
                 (fl, bl)
             }
             OnewayDir::Forward => {
@@ -269,7 +278,11 @@ pub fn build_road_graph(
                     .lanes_forward
                     .or(pw.way.lanes)
                     .unwrap_or(default_per_dir)
-                    .max(if pw.access.contains(AccessMask::CAR) { 1 } else { 0 });
+                    .max(if pw.access.contains(AccessMask::CAR) {
+                        1
+                    } else {
+                        0
+                    });
                 (fl, 0)
             }
             OnewayDir::Reverse => {
@@ -278,7 +291,11 @@ pub fn build_road_graph(
                     .lanes_backward
                     .or(pw.way.lanes)
                     .unwrap_or(default_per_dir)
-                    .max(if pw.access.contains(AccessMask::CAR) { 1 } else { 0 });
+                    .max(if pw.access.contains(AccessMask::CAR) {
+                        1
+                    } else {
+                        0
+                    });
                 (0, bl)
             }
         };
@@ -435,7 +452,11 @@ pub fn build_road_graph(
                             pts_xy: rev_xy,
                             pts_elev: rev_elev,
                             lanes: if pw.way.oneway_bus_no { 1 } else { 0 },
-                            speed_mps: if pw.way.oneway_bus_no { speed_mps } else { 5.0 / 3.6 },
+                            speed_mps: if pw.way.oneway_bus_no {
+                                speed_mps
+                            } else {
+                                5.0 / 3.6
+                            },
                             road_class: if pw.way.oneway_bus_no {
                                 pw.road_class
                             } else {
@@ -482,7 +503,11 @@ pub fn build_road_graph(
                             pts_xy,
                             pts_elev,
                             lanes: if pw.way.oneway_bus_no { 1 } else { 0 },
-                            speed_mps: if pw.way.oneway_bus_no { speed_mps } else { 5.0 / 3.6 },
+                            speed_mps: if pw.way.oneway_bus_no {
+                                speed_mps
+                            } else {
+                                5.0 / 3.6
+                            },
                             road_class: if pw.way.oneway_bus_no {
                                 pw.road_class
                             } else {
@@ -503,7 +528,9 @@ pub fn build_road_graph(
     }
 
     if proto_edges.is_empty() {
-        return Err(IngestError::Empty("no directed road edges constructed".into()));
+        return Err(IngestError::Empty(
+            "no directed road edges constructed".into(),
+        ));
     }
 
     // Step 3: Canonical node ordering by OSM node ID

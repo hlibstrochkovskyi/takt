@@ -141,7 +141,9 @@ fn near_building_foundation(world: &CityWorld, xy: MetersXY) -> bool {
         if b.levels < 3.0 && b.footprint_area_m2 < 250.0 {
             continue;
         }
-        let r = (b.footprint_area_m2 / std::f32::consts::PI).sqrt().clamp(8.0, 45.0);
+        let r = (b.footprint_area_m2 / std::f32::consts::PI)
+            .sqrt()
+            .clamp(8.0, 45.0);
         if xy.distance_sq(b.centroid) <= r * r {
             return true;
         }

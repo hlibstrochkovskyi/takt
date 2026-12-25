@@ -48,9 +48,10 @@ impl DenseLayer {
                 self.in_dim, self.out_dim
             )));
         }
-        let expected_w = self.in_dim.checked_mul(self.out_dim).ok_or_else(|| {
-            OptError::InvalidConfig("MLP layer weight count overflow".into())
-        })?;
+        let expected_w = self
+            .in_dim
+            .checked_mul(self.out_dim)
+            .ok_or_else(|| OptError::InvalidConfig("MLP layer weight count overflow".into()))?;
         if self.weights.len() != expected_w || self.bias.len() != self.out_dim {
             return Err(OptError::InvalidConfig(format!(
                 "MLP weight/bias length mismatch for {}x{} layer",
@@ -73,9 +74,10 @@ impl DenseLayer {
                 input.len()
             )));
         }
-        let expected_w = self.in_dim.checked_mul(self.out_dim).ok_or_else(|| {
-            OptError::InvalidConfig("MLP layer dimension overflow".into())
-        })?;
+        let expected_w = self
+            .in_dim
+            .checked_mul(self.out_dim)
+            .ok_or_else(|| OptError::InvalidConfig("MLP layer dimension overflow".into()))?;
         if self.weights.len() != expected_w || self.bias.len() != self.out_dim {
             return Err(OptError::InvalidConfig(
                 "MLP layer weight/bias storage corrupted".into(),
@@ -367,7 +369,11 @@ impl MlpPolicy {
             if is_cancelled() {
                 return Err(OptError::Cancelled);
             }
-            let temp = if r == 0 { 0.0 } else { 0.55 + 0.25 * (r as f32) };
+            let temp = if r == 0 {
+                0.0
+            } else {
+                0.55 + 0.25 * (r as f32)
+            };
             let reset = env.reset();
             let mut obs = reset.obs;
             let mut mask = reset.action_mask;
@@ -471,7 +477,9 @@ impl<'a> WireReader<'a> {
             if shift == 63 {
                 // 10th byte of a 64-bit varint may only carry bit 0 (value 0 or 1)
                 if b > 1 {
-                    return Err(OptError::InvalidConfig("ONNX varint 64-bit overflow".into()));
+                    return Err(OptError::InvalidConfig(
+                        "ONNX varint 64-bit overflow".into(),
+                    ));
                 }
                 val |= (b as u64) << 63;
                 return Ok(val);
@@ -482,7 +490,9 @@ impl<'a> WireReader<'a> {
             }
             shift += 7;
         }
-        Err(OptError::InvalidConfig("unexpected EOF in ONNX varint".into()))
+        Err(OptError::InvalidConfig(
+            "unexpected EOF in ONNX varint".into(),
+        ))
     }
     fn read_bytes(&mut self) -> Result<&'a [u8], OptError> {
         let raw_len = self.read_varint()?;
@@ -682,13 +692,16 @@ fn parse_tensor_proto(bytes: &[u8]) -> Result<OnnxTensor, OptError> {
             }
             (2, 0) => {
                 let raw_dt = r.read_varint()?;
-                t.data_type = i32::try_from(raw_dt as i64)
-                    .map_err(|_| OptError::InvalidConfig("ONNX tensor data_type out of range".into()))?;
+                t.data_type = i32::try_from(raw_dt as i64).map_err(|_| {
+                    OptError::InvalidConfig("ONNX tensor data_type out of range".into())
+                })?;
             }
             (4, 5) => {
                 saw_float_data = true;
                 if t.values.len() >= MAX_TOTAL_PARAMS {
-                    return Err(OptError::InvalidConfig("ONNX tensor float_data too large".into()));
+                    return Err(OptError::InvalidConfig(
+                        "ONNX tensor float_data too large".into(),
+                    ));
                 }
                 t.values.push(r.read_f32()?);
             }
@@ -696,11 +709,15 @@ fn parse_tensor_proto(bytes: &[u8]) -> Result<OnnxTensor, OptError> {
                 saw_float_data = true;
                 let packed = r.read_bytes()?;
                 if packed.len() % 4 != 0 {
-                    return Err(OptError::InvalidConfig("ONNX packed float_data misaligned".into()));
+                    return Err(OptError::InvalidConfig(
+                        "ONNX packed float_data misaligned".into(),
+                    ));
                 }
                 let count = packed.len() / 4;
                 if t.values.len().saturating_add(count) > MAX_TOTAL_PARAMS {
-                    return Err(OptError::InvalidConfig("ONNX tensor float_data too large".into()));
+                    return Err(OptError::InvalidConfig(
+                        "ONNX tensor float_data too large".into(),
+                    ));
                 }
                 t.values.reserve(count);
                 for ch in packed.chunks_exact(4) {
@@ -741,7 +758,9 @@ fn parse_tensor_proto(bytes: &[u8]) -> Result<OnnxTensor, OptError> {
         }
         let count = raw.len() / 4;
         if count > MAX_TOTAL_PARAMS {
-            return Err(OptError::InvalidConfig("ONNX tensor raw_data too large".into()));
+            return Err(OptError::InvalidConfig(
+                "ONNX tensor raw_data too large".into(),
+            ));
         }
         t.values = raw
             .chunks_exact(4)
@@ -796,13 +815,17 @@ fn parse_node_proto(bytes: &[u8]) -> Result<OnnxNode, OptError> {
         match (field, wt) {
             (1, 2) => {
                 if node.inputs.len() >= 8 {
-                    return Err(OptError::InvalidConfig("ONNX node has too many inputs".into()));
+                    return Err(OptError::InvalidConfig(
+                        "ONNX node has too many inputs".into(),
+                    ));
                 }
                 node.inputs.push(r.read_string()?);
             }
             (2, 2) => {
                 if node.outputs.len() >= 4 {
-                    return Err(OptError::InvalidConfig("ONNX node has too many outputs".into()));
+                    return Err(OptError::InvalidConfig(
+                        "ONNX node has too many outputs".into(),
+                    ));
                 }
                 node.outputs.push(r.read_string()?);
             }
@@ -810,7 +833,9 @@ fn parse_node_proto(bytes: &[u8]) -> Result<OnnxNode, OptError> {
             (5, 2) => {
                 attr_count += 1;
                 if attr_count > MAX_ONNX_ATTRS {
-                    return Err(OptError::InvalidConfig("ONNX node has too many attributes".into()));
+                    return Err(OptError::InvalidConfig(
+                        "ONNX node has too many attributes".into(),
+                    ));
                 }
                 let attr = parse_attr_proto(r.read_bytes()?)?;
                 match attr.name.as_str() {
@@ -918,9 +943,12 @@ pub fn parse_onnx_mlp(bytes: &[u8], name: String) -> Result<MlpPolicy, OptError>
                         "ONNX initializer tensor has empty name".into(),
                     ));
                 }
-                total_init_params = total_init_params
-                    .checked_add(t.values.len())
-                    .ok_or_else(|| OptError::InvalidConfig("ONNX parameter count overflow".into()))?;
+                total_init_params =
+                    total_init_params
+                        .checked_add(t.values.len())
+                        .ok_or_else(|| {
+                            OptError::InvalidConfig("ONNX parameter count overflow".into())
+                        })?;
                 if total_init_params > MAX_TOTAL_PARAMS {
                     return Err(OptError::InvalidConfig(format!(
                         "ONNX initializer parameters exceed {MAX_TOTAL_PARAMS} limit"
@@ -1057,11 +1085,16 @@ pub fn parse_onnx_mlp(bytes: &[u8], name: String) -> Result<MlpPolicy, OptError>
                 }
 
                 let w_t = tensors.get(&node.inputs[1]).ok_or_else(|| {
-                    OptError::InvalidConfig(format!("ONNX missing Gemm weight '{}'", node.inputs[1]))
+                    OptError::InvalidConfig(format!(
+                        "ONNX missing Gemm weight '{}'",
+                        node.inputs[1]
+                    ))
                 })?;
                 w_t.validate_float()?;
                 if w_t.dims.len() != 2 {
-                    return Err(OptError::InvalidConfig("ONNX Gemm weight must be 2D".into()));
+                    return Err(OptError::InvalidConfig(
+                        "ONNX Gemm weight must be 2D".into(),
+                    ));
                 }
 
                 let (in_dim, out_dim, mut weights) = if node.trans_b != 0 {
@@ -1146,7 +1179,9 @@ pub fn parse_onnx_mlp(bytes: &[u8], name: String) -> Result<MlpPolicy, OptError>
                 })?;
                 w_t.validate_float()?;
                 if w_t.dims.len() != 2 {
-                    return Err(OptError::InvalidConfig("ONNX MatMul weight must be 2D".into()));
+                    return Err(OptError::InvalidConfig(
+                        "ONNX MatMul weight must be 2D".into(),
+                    ));
                 }
                 let id = w_t.dims[0];
                 let od = w_t.dims[1];
@@ -1170,7 +1205,9 @@ pub fn parse_onnx_mlp(bytes: &[u8], name: String) -> Result<MlpPolicy, OptError>
             }
             "Add" => {
                 if node.inputs.len() != 2 {
-                    return Err(OptError::InvalidConfig("ONNX Add must have 2 inputs".into()));
+                    return Err(OptError::InvalidConfig(
+                        "ONNX Add must have 2 inputs".into(),
+                    ));
                 }
                 let last = states.last_mut().ok_or_else(|| {
                     OptError::InvalidConfig("ONNX Add must follow a MatMul or biasless Gemm".into())

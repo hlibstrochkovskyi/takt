@@ -161,8 +161,10 @@ fn build_corridor_cache_entry(
         if !length_valid_for_mode(tpl.length_m, mode, city_span_m) {
             continue;
         }
-        if matches!(mode, TransitMode::Brt | TransitMode::Tram | TransitMode::Metro)
-            && !tpl.geometry_clean
+        if matches!(
+            mode,
+            TransitMode::Brt | TransitMode::Tram | TransitMode::Metro
+        ) && !tpl.geometry_clean
         {
             continue;
         }
@@ -262,7 +264,11 @@ pub fn synthesize_dynamic_corridors_from_unmet_od(
             let Some(hub) = primary_hub else {
                 continue;
             };
-            let outer = if s.distance_to(hub) >= e.distance_to(hub) { s } else { e };
+            let outer = if s.distance_to(hub) >= e.distance_to(hub) {
+                s
+            } else {
+                e
+            };
             let fd = outer.distance_to(hub);
             if fd < min_feeder_m {
                 continue;
@@ -274,21 +280,21 @@ pub fn synthesize_dynamic_corridors_from_unmet_od(
         } else if let Some(hub) = primary_hub {
             let hub_d = point_to_segment_dist(hub, s, e);
             let detour = (s.distance_to(hub) + hub.distance_to(e)) / dist.max(1.0);
-            if hub_d <= 1500.0 && detour <= 1.28 && s.distance_to(hub) >= 700.0 && e.distance_to(hub) >= 700.0 {
+            if hub_d <= 1500.0
+                && detour <= 1.28
+                && s.distance_to(hub) >= 700.0
+                && e.distance_to(hub) >= 700.0
+            {
                 role = CorridorRole::Trunk;
                 hub_points.push(hub);
             } else {
                 // Check secondary hubs along the orbital chord for natural interchange anchoring
-                if let Some(&mid_hub) = hubs
-                    .iter()
-                    .skip(1)
-                    .find(|&&h| {
-                        point_to_segment_dist(h, s, e) <= 900.0
-                            && (s.distance_to(h) + h.distance_to(e)) <= dist * 1.22
-                            && s.distance_to(h) >= 700.0
-                            && e.distance_to(h) >= 700.0
-                    })
-                {
+                if let Some(&mid_hub) = hubs.iter().skip(1).find(|&&h| {
+                    point_to_segment_dist(h, s, e) <= 900.0
+                        && (s.distance_to(h) + h.distance_to(e)) <= dist * 1.22
+                        && s.distance_to(h) >= 700.0
+                        && e.distance_to(h) >= 700.0
+                }) {
                     hub_points.push(mid_hub);
                 }
                 role = CorridorRole::Ring;
@@ -458,7 +464,8 @@ impl CorridorRouteCache {
         // Reuse an already-cached trimmed corridor ONLY when it satisfies the exact same
         // shortening (>= 12%) and stop-count (>= 4) invariants as newly synthesized templates!
         for c in corridors.iter() {
-            let same_ends = (c.start_xy.distance_to(s_xy) < 350.0 && c.end_xy.distance_to(e_xy) < 350.0)
+            let same_ends = (c.start_xy.distance_to(s_xy) < 350.0
+                && c.end_xy.distance_to(e_xy) < 350.0)
                 || (c.start_xy.distance_to(e_xy) < 350.0 && c.end_xy.distance_to(s_xy) < 350.0);
             if same_ends && c.id != base_cid {
                 if let Some(tpl) = self.get(c.id, mode) {
@@ -556,7 +563,11 @@ impl CorridorRouteCache {
                     }
                 }
             }
-            pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+            pairs.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
             let mut used_a = vec![false; ta.stop_xy.len()];
             let mut used_b = vec![false; tb.stop_xy.len()];
             let mut matched = 0usize;
@@ -568,7 +579,12 @@ impl CorridorRouteCache {
                 }
             }
             let excess = matched.saturating_sub(1);
-            let denom = ta.stop_xy.len().min(tb.stop_xy.len()).saturating_sub(1).max(1);
+            let denom = ta
+                .stop_xy
+                .len()
+                .min(tb.stop_xy.len())
+                .saturating_sub(1)
+                .max(1);
             return ((excess as f32) / (denom as f32)).clamp(0.0, 1.0);
         }
         if m1 == TransitMode::Metro || m2 == TransitMode::Metro {
@@ -1203,7 +1219,11 @@ pub fn discover_candidate_corridors_with_flows(
                     estimate_corridor_grade(world, a, m).max(estimate_corridor_grade(world, m, b)),
                     vec![m],
                 ),
-                _ => (a.distance_to(b), estimate_corridor_grade(world, a, b), Vec::new()),
+                _ => (
+                    a.distance_to(b),
+                    estimate_corridor_grade(world, a, b),
+                    Vec::new(),
+                ),
             };
             if len < min_corridor_len {
                 continue;
@@ -1547,7 +1567,10 @@ fn extract_flow_driven_spines(
             continue;
         }
         let twin_f = if g.edge_twins[e].is_valid() {
-            flows.get(g.edge_twins[e].as_usize()).copied().unwrap_or(0.0)
+            flows
+                .get(g.edge_twins[e].as_usize())
+                .copied()
+                .unwrap_or(0.0)
         } else {
             0.0
         };

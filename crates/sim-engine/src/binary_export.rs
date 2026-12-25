@@ -140,8 +140,8 @@ pub fn encode_trajectories_binary(world: &CityWorld, sim: &SimOutput) -> Vec<u8>
                         let ay = end_pt.y - last_emitted.y;
                         let chord_len2 = ax * ax + ay * ay;
                         let dev2 = if chord_len2 > 1e-3 {
-                            let cross = (pts[i].x - last_emitted.x) * ay
-                                - (pts[i].y - last_emitted.y) * ax;
+                            let cross =
+                                (pts[i].x - last_emitted.x) * ay - (pts[i].y - last_emitted.y) * ax;
                             (cross * cross) / chord_len2
                         } else {
                             pts[i].distance_sq(last_emitted)

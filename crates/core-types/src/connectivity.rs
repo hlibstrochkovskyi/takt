@@ -62,4 +62,3 @@ pub fn compute_car_sccs(num_nodes: usize, adj: &[Vec<usize>]) -> (Vec<u32>, Vec<
 
     (comp_id, comp_sizes)
 }
-

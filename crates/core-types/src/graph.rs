@@ -614,7 +614,11 @@ pub fn build_csr_graph(
         let len = polyline_length(&pts).max(0.5);
         let dz = elevs[elevs.len() - 1] - elevs[0];
         // Attenuate sub-pixel (~30m) DEM building/DSM noise on short intersection segments (< 30m)
-        let eff_grade_span = if dz.abs() < 1.2 { len.max(30.0) } else { len.max(15.0) };
+        let eff_grade_span = if dz.abs() < 1.2 {
+            len.max(30.0)
+        } else {
+            len.max(15.0)
+        };
         let avg_grade = ((dz / eff_grade_span) * 100.0).clamp(-35.0, 35.0);
         let max_grade = compute_symmetric_max_grade(&pts, &elevs, avg_grade).clamp(0.0, 35.0);
 
@@ -645,8 +649,9 @@ pub fn build_csr_graph(
             _ => u32::MAX,
         };
 
-        let pt_off = u32::try_from(points_xy.len())
-            .map_err(|_| CoreError::GraphInvariant("points_xy exceeds u32 index capacity".into()))?;
+        let pt_off = u32::try_from(points_xy.len()).map_err(|_| {
+            CoreError::GraphInvariant("points_xy exceeds u32 index capacity".into())
+        })?;
         point_offsets.push(pt_off);
         points_xy.extend_from_slice(&pts);
         points_elev_m.extend_from_slice(&elevs);

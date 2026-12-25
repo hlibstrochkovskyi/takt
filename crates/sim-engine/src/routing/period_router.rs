@@ -290,8 +290,8 @@ impl CarAltRouter {
         let mut landmarks: Vec<usize> = Vec::with_capacity(NUM_LANDMARKS);
         let mut lm_tables: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(NUM_LANDMARKS);
 
-        let first_car_node =
-            (0..n).find(|&u| fwd_offsets[u + 1] > fwd_offsets[u] && rev_offsets[u + 1] > rev_offsets[u]);
+        let first_car_node = (0..n)
+            .find(|&u| fwd_offsets[u + 1] > fwd_offsets[u] && rev_offsets[u + 1] > rev_offsets[u]);
 
         if let Some(seed_node) = first_car_node {
             let (fwd0, bwd0) = rayon::join(
@@ -329,7 +329,9 @@ impl CarAltRouter {
 
             while landmarks.len() < NUM_LANDMARKS {
                 let next_lm = (0..n)
-                    .filter(|&i| mutual[i] && min_dist_to_any[i].is_finite() && !landmarks.contains(&i))
+                    .filter(|&i| {
+                        mutual[i] && min_dist_to_any[i].is_finite() && !landmarks.contains(&i)
+                    })
                     .max_by(|&a, &b| {
                         min_dist_to_any[a]
                             .total_cmp(&min_dist_to_any[b])
@@ -507,7 +509,14 @@ impl CarAltRouter {
         target: NodeId,
         scratch: &mut SearchScratch,
     ) -> Option<(f32, Vec<EdgeId>)> {
-        self.route_with_tables(graph, edge_weights_s, &self.base_tables, origin, target, scratch)
+        self.route_with_tables(
+            graph,
+            edge_weights_s,
+            &self.base_tables,
+            origin,
+            target,
+            scratch,
+        )
     }
 
     /// Finds the exact shortest directed CAR path using precomputed `AltLandmarkTables`
@@ -949,7 +958,8 @@ impl WalkRouter {
             let mut best_seed = 0usize;
             let mut best_d2 = f32::INFINITY;
             for u in 0..n {
-                let deg = (fwd_offsets[u + 1] - fwd_offsets[u]) + (rev_offsets[u + 1] - rev_offsets[u]);
+                let deg =
+                    (fwd_offsets[u + 1] - fwd_offsets[u]) + (rev_offsets[u + 1] - rev_offsets[u]);
                 if deg >= 4 {
                     let dx = graph.node_xy[u].x - mx;
                     let dy = graph.node_xy[u].y - my;
@@ -960,24 +970,25 @@ impl WalkRouter {
                     }
                 }
             }
-            let bfs_reach = |seed: usize, offsets: &[u32], edges: &[(u32, u32, f32)]| -> Vec<bool> {
-                let mut vis = vec![false; n];
-                let mut q = std::collections::VecDeque::with_capacity(n / 4);
-                vis[seed] = true;
-                q.push_back(seed);
-                while let Some(u) = q.pop_front() {
-                    let e0 = offsets[u] as usize;
-                    let e1 = offsets[u + 1] as usize;
-                    for &(v_raw, _, _) in &edges[e0..e1] {
-                        let v = v_raw as usize;
-                        if !vis[v] {
-                            vis[v] = true;
-                            q.push_back(v);
+            let bfs_reach =
+                |seed: usize, offsets: &[u32], edges: &[(u32, u32, f32)]| -> Vec<bool> {
+                    let mut vis = vec![false; n];
+                    let mut q = std::collections::VecDeque::with_capacity(n / 4);
+                    vis[seed] = true;
+                    q.push_back(seed);
+                    while let Some(u) = q.pop_front() {
+                        let e0 = offsets[u] as usize;
+                        let e1 = offsets[u + 1] as usize;
+                        for &(v_raw, _, _) in &edges[e0..e1] {
+                            let v = v_raw as usize;
+                            if !vis[v] {
+                                vis[v] = true;
+                                q.push_back(v);
+                            }
                         }
                     }
-                }
-                vis
-            };
+                    vis
+                };
             let reach_f = bfs_reach(best_seed, &fwd_offsets, &fwd_edges);
             let reach_b = bfs_reach(best_seed, &rev_offsets, &rev_edges);
             let mut in_main = vec![false; n];
@@ -1173,17 +1184,25 @@ impl WalkRouter {
             return Some((0.0, Vec::new()));
         }
         if self.fwd_offsets.is_empty() {
-            return self.route(graph, origin, target, scratch).map(|(c, edges)| {
-                let p = if reconstruct_path {
-                    edges
-                        .into_iter()
-                        .map(|e| (e, walk_edge_time_s(graph, e.as_usize(), self.walk_speed_mps).max(1.0)))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                (c, p)
-            });
+            return self
+                .route(graph, origin, target, scratch)
+                .map(|(c, edges)| {
+                    let p = if reconstruct_path {
+                        edges
+                            .into_iter()
+                            .map(|e| {
+                                (
+                                    e,
+                                    walk_edge_time_s(graph, e.as_usize(), self.walk_speed_mps)
+                                        .max(1.0),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (c, p)
+                });
         }
         let node_xy = &graph.node_xy;
         let s_xy = node_xy[s];
@@ -1541,7 +1560,8 @@ impl WalkRouter {
                             path.clear();
                             break;
                         }
-                        let dt = walk_edge_time_s(graph, e.as_usize(), self.walk_speed_mps).max(1.0);
+                        let dt =
+                            walk_edge_time_s(graph, e.as_usize(), self.walk_speed_mps).max(1.0);
                         path.push((e, dt));
                         cur = graph.edge_sources[e.as_usize()].as_usize();
                     }
@@ -1905,11 +1925,7 @@ fn full_csr_dijkstra(
 }
 
 #[cfg(test)]
-pub(crate) fn full_forward_dijkstra(
-    graph: &RoadGraph,
-    weights: &[f32],
-    origin: usize,
-) -> Vec<f32> {
+pub(crate) fn full_forward_dijkstra(graph: &RoadGraph, weights: &[f32], origin: usize) -> Vec<f32> {
     let n = graph.num_nodes();
     let mut dist = vec![f32::INFINITY; n];
     let mut heap = std::collections::BinaryHeap::new();

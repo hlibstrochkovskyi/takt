@@ -12,17 +12,17 @@ pub use binary_export::{
     encode_edge_loads_binary, encode_trajectories_binary, LOADS_BIN_MAGIC, LOADS_BIN_VERSION,
     TRIPS_BIN_MAGIC, TRIPS_BIN_VERSION,
 };
-pub use common::{
-    bpr_travel_time_s, car_cordon_toll_min, car_generalized_cost_min, mnl_choose_3mode,
-    mnl_walk_probability, routing_period, transit_generalized_cost_min, walk_generalized_cost_min,
-    LineRidershipSummary, SimConfig, SimMetrics, TravelMode, BIN_SECONDS, NUM_ROUTING_PERIODS,
-    NUM_TIME_BINS, SECONDS_PER_DAY,
-};
 pub use calibration::{
     calibrate_sim_parameters, evaluate_ridership_calibration, evaluate_traffic_calibration,
     geh_statistic, parse_traffic_counts_csv, period_duration_hours, period_trips_to_vph,
     snap_lonlat_to_car_edge, CalibrationItemResult, CalibrationReport, ParameterCalibrationResult,
     RidershipObs, TrafficCountObs, PERIOD_DURATION_HOURS,
+};
+pub use common::{
+    bpr_travel_time_s, car_cordon_toll_min, car_generalized_cost_min, mnl_choose_3mode,
+    mnl_walk_probability, routing_period, transit_generalized_cost_min, walk_generalized_cost_min,
+    LineRidershipSummary, SimConfig, SimMetrics, TravelMode, BIN_SECONDS, NUM_ROUTING_PERIODS,
+    NUM_TIME_BINS, SECONDS_PER_DAY,
 };
 pub use error::SimError;
 pub use fast::{FastEvalContext, FastEvalMetrics};
@@ -121,8 +121,14 @@ mod tests {
 
         assert_eq!(out1.metrics.car_trips, out2.metrics.car_trips);
         assert_eq!(out1.metrics.walk_trips, out2.metrics.walk_trips);
-        assert_eq!(out1.metrics.completed_car_trips, out2.metrics.completed_car_trips);
-        assert_eq!(out1.metrics.gridlock_releases, out2.metrics.gridlock_releases);
+        assert_eq!(
+            out1.metrics.completed_car_trips,
+            out2.metrics.completed_car_trips
+        );
+        assert_eq!(
+            out1.metrics.gridlock_releases,
+            out2.metrics.gridlock_releases
+        );
         assert_eq!(out1.edge_congestion_x1000, out2.edge_congestion_x1000);
 
         let loads = encode_edge_loads_binary(&city, &out1);
@@ -148,11 +154,7 @@ mod tests {
         let (_, path) = router
             .route(g, &ff, NodeId::new(0), NodeId::new(15), &mut scratch)
             .unwrap();
-        let expected_s = path
-            .iter()
-            .map(|e| ff[e.as_usize()])
-            .sum::<f32>()
-            .round() as u32;
+        let expected_s = path.iter().map(|e| ff[e.as_usize()]).sum::<f32>().round() as u32;
 
         let dep = 28_800u32;
         let batch = RoutedCarBatch {
@@ -453,7 +455,12 @@ mod tests {
             let metric = if i % 2 == 0 { &m_ff } else { &m_cong };
 
             let ref_dist = full_forward_dijkstra(g, weights, s)[t];
-            let cch_dist = cch.query_dist(metric, NodeId::new(s as u32), NodeId::new(t as u32), &mut scratch);
+            let cch_dist = cch.query_dist(
+                metric,
+                NodeId::new(s as u32),
+                NodeId::new(t as u32),
+                &mut scratch,
+            );
             let cch_path = cch.query_path(
                 metric,
                 weights,
@@ -491,7 +498,14 @@ mod tests {
         let ref0 = full_forward_dijkstra(g, &congested, 0);
         let targets: Vec<NodeId> = (0..n).map(|u| NodeId::new(u as u32)).collect();
         let mut out_all = vec![None; n];
-        cch.query_dist_batch_from_origin(&m_cong, s0, &targets, f32::INFINITY, &mut scratch, &mut out_all);
+        cch.query_dist_batch_from_origin(
+            &m_cong,
+            s0,
+            &targets,
+            f32::INFINITY,
+            &mut scratch,
+            &mut out_all,
+        );
         for t in 0..n {
             if ref0[t].is_finite() {
                 let d = out_all[t].expect("batched CCH must find reachable node");
@@ -529,7 +543,10 @@ mod tests {
         assert!(r1.metrics.car_trips >= 2000, "must exercise a large batch");
         assert_eq!(r1.metrics.car_trips, r2.metrics.car_trips);
         assert_eq!(r1.metrics.walk_trips, r2.metrics.walk_trips);
-        assert_eq!(r1.metrics.completed_car_trips, r2.metrics.completed_car_trips);
+        assert_eq!(
+            r1.metrics.completed_car_trips,
+            r2.metrics.completed_car_trips
+        );
         assert_eq!(r1.metrics.active_at_midnight, r2.metrics.active_at_midnight);
         assert_eq!(r1.metrics.gridlock_releases, r2.metrics.gridlock_releases);
         assert_eq!(
@@ -591,7 +608,10 @@ mod tests {
                     (None, None) => {
                         assert!(alt_p.is_none());
                     }
-                    (r, a) => panic!("walk reachability mismatch ({s} -> {}): ref={r:?} alt={a:?}", tn.0),
+                    (r, a) => panic!(
+                        "walk reachability mismatch ({s} -> {}): ref={r:?} alt={a:?}",
+                        tn.0
+                    ),
                 }
                 checked += 1;
             }
@@ -632,7 +652,12 @@ mod tests {
                 &mut ref_paths,
             );
             let mut ch_times = vec![None; targets.len()];
-            ch.query_dist_batch_pair_slice(NodeId::new(s as u32), &pairs, &mut ch_scratch, &mut ch_times);
+            ch.query_dist_batch_pair_slice(
+                NodeId::new(s as u32),
+                &pairs,
+                &mut ch_scratch,
+                &mut ch_times,
+            );
             for (idx, &tn) in targets.iter().enumerate() {
                 match (ref_times[idx], ch_times[idx]) {
                     (Some(rt), Some(ct)) => {
@@ -653,9 +678,14 @@ mod tests {
                         assert_eq!(cur, tn);
                     }
                     (None, None) => {
-                        assert!(ch.query_path(NodeId::new(s as u32), tn, &mut ch_scratch).is_none());
+                        assert!(ch
+                            .query_path(NodeId::new(s as u32), tn, &mut ch_scratch)
+                            .is_none());
                     }
-                    (r, c) => panic!("walk CH reachability mismatch ({s} -> {}): ref={r:?} ch={c:?}", tn.0),
+                    (r, c) => panic!(
+                        "walk CH reachability mismatch ({s} -> {}): ref={r:?} ch={c:?}",
+                        tn.0
+                    ),
                 }
                 checked += 1;
             }
@@ -824,7 +854,9 @@ mod tests {
             .outgoing_edge_range(NodeId::new(0))
             .find(|&e| city.graph.edge_targets[e] == NodeId::new(1))
             .unwrap();
-        let ff = city.graph.free_flow_time_s(core_types::EdgeId::new(e01 as u32));
+        let ff = city
+            .graph
+            .free_flow_time_s(core_types::EdgeId::new(e01 as u32));
 
         // Two cars simultaneously enter storage=1 edge (0 -> 1) at 08:00 (period 1).
         // Car 1 traverses in 10s; Car 2 waits 10s in origin admission queue, then traverses in 10s.
@@ -885,13 +917,11 @@ mod tests {
             let car = (rng.next_f32() < 0.92).then(|| 4.0 + rng.next_f32() * 60.0);
             let tr = (rng.next_f32() < 0.85).then(|| 6.0 + rng.next_f32() * 60.0);
             let walk_lb = (rng.next_f32() < 0.65).then(|| 2.0 + rng.next_f32() * 45.0);
-            let walk_real = walk_lb.and_then(|lb| {
-                (rng.next_f32() < 0.80).then(|| lb + rng.next_f32() * 35.0)
-            });
+            let walk_real =
+                walk_lb.and_then(|lb| (rng.next_f32() < 0.80).then(|| lb + rng.next_f32() * 35.0));
             let bike_lb = (rng.next_f32() < 0.75).then(|| 3.0 + rng.next_f32() * 40.0);
-            let bike_real = bike_lb.and_then(|lb| {
-                (rng.next_f32() < 0.80).then(|| lb + rng.next_f32() * 35.0)
-            });
+            let bike_real =
+                bike_lb.and_then(|lb| (rng.next_f32() < 0.80).then(|| lb + rng.next_f32() * 35.0));
             let u = rng.next_f32();
             let opt = mnl_choose_4mode(car, walk_lb, tr, bike_lb, theta, u);
             if matches!(opt, Some(TravelMode::Car) | Some(TravelMode::Transit)) {
@@ -933,7 +963,10 @@ mod tests {
             );
         }
         let ff: Vec<f32> = (0..city.graph.num_edges())
-            .map(|e| city.graph.free_flow_time_s(core_types::EdgeId::new(e as u32)))
+            .map(|e| {
+                city.graph
+                    .free_flow_time_s(core_types::EdgeId::new(e as u32))
+            })
             .collect();
         let period_tt = vec![ff; crate::common::NUM_ROUTING_PERIODS];
         let rnet = RaptorNetwork::build(&city, &net, &period_tt);
@@ -953,7 +986,11 @@ mod tests {
                 for (di, &dxy) in pts.iter().enumerate() {
                     let j_ref = rnet.evaluate_destination(&ref_res, dxy);
                     let j_sc = rnet.evaluate_destination_from_scratch(&sc, &egr_all[di]);
-                    assert_eq!(j_ref.is_some(), j_sc.is_some(), "obj={obj:?} ({oi}->{di}) reach mismatch");
+                    assert_eq!(
+                        j_ref.is_some(),
+                        j_sc.is_some(),
+                        "obj={obj:?} ({oi}->{di}) reach mismatch"
+                    );
                     if let (Some(a), Some(b)) = (j_ref, j_sc) {
                         assert!(
                             (a.total_generalized_s - b.total_generalized_s).abs() < 1e-2
@@ -1017,7 +1054,10 @@ mod tests {
             if !city.graph.edge_access[e].contains(core_types::AccessMask::CAR) {
                 continue;
             }
-            let ff = city.graph.free_flow_time_s(core_types::EdgeId::new(e as u32)).max(0.5);
+            let ff = city
+                .graph
+                .free_flow_time_s(core_types::EdgeId::new(e as u32))
+                .max(0.5);
             let r = ctx.baseline_period_tt[1][e] / ff;
             min_ratio = min_ratio.min(r);
             max_ratio = max_ratio.max(r);
@@ -1031,12 +1071,11 @@ mod tests {
 
     #[test]
     fn nested_logit_eliminates_iia_and_pruning_is_exact() {
-        use crate::common::{
-            mnl_probs_4mode, nested_logit_choose_4mode, nested_logit_probs_4mode,
-        };
+        use crate::common::{mnl_probs_4mode, nested_logit_choose_4mode, nested_logit_probs_4mode};
         // 1) mu = 1.0 collapses identically to flat 4-mode MNL
         let flat = mnl_probs_4mode(Some(22.0), Some(18.0), Some(20.0), Some(16.0), 0.18);
-        let nl_1 = nested_logit_probs_4mode(Some(22.0), Some(18.0), Some(20.0), Some(16.0), 0.18, 1.0);
+        let nl_1 =
+            nested_logit_probs_4mode(Some(22.0), Some(18.0), Some(20.0), Some(16.0), 0.18, 1.0);
         assert!(
             (flat.0 - nl_1.0).abs() < 1e-5
                 && (flat.1 - nl_1.1).abs() < 1e-5
@@ -1057,8 +1096,7 @@ mod tests {
             nested_logit_probs_4mode(Some(20.0), Some(16.0), Some(19.0), Some(15.0), 0.18, 0.65);
         let walk_share_of_bike_flat =
             (no_bike_flat.1 - with_bike_flat.1) / with_bike_flat.3.max(1e-6);
-        let walk_share_of_bike_nl =
-            (no_bike_nl.1 - with_bike_nl.1) / with_bike_nl.3.max(1e-6);
+        let walk_share_of_bike_nl = (no_bike_nl.1 - with_bike_nl.1) / with_bike_nl.3.max(1e-6);
         let tr_drop_flat = no_bike_flat.2 - with_bike_flat.2;
         let tr_drop_nl = no_bike_nl.2 - with_bike_nl.2;
         assert!(
@@ -1074,8 +1112,10 @@ mod tests {
             let tr = (rng.next_f32() < 0.75).then(|| 5.0 + rng.next_f32() * 40.0);
             let w_lb = (rng.next_f32() < 0.7).then(|| 2.0 + rng.next_f32() * 25.0);
             let b_lb = (rng.next_f32() < 0.7).then(|| 2.0 + rng.next_f32() * 25.0);
-            let w_real = w_lb.and_then(|v| (rng.next_f32() < 0.85).then(|| v + rng.next_f32() * 20.0));
-            let b_real = b_lb.and_then(|v| (rng.next_f32() < 0.85).then(|| v + rng.next_f32() * 20.0));
+            let w_real =
+                w_lb.and_then(|v| (rng.next_f32() < 0.85).then(|| v + rng.next_f32() * 20.0));
+            let b_real =
+                b_lb.and_then(|v| (rng.next_f32() < 0.85).then(|| v + rng.next_f32() * 20.0));
             let theta = 0.08 + rng.next_f32() * 0.25;
             let mu = 0.35 + rng.next_f32() * 0.65;
             let u = rng.next_f32();
@@ -1107,8 +1147,24 @@ mod tests {
             let c0 = car_generalized_cost_with_parking_vot_min(900.0, 240.0, vot, &cfg);
             let c1 = c0 + toll_min / vot;
             let t = transit_generalized_cost_vot_min(1400.0, vot, &cfg);
-            let p0 = nested_logit_probs_4mode(Some(c0), None, Some(t), None, cfg.mnl_theta_per_min, cfg.active_nest_mu).0;
-            let p1 = nested_logit_probs_4mode(Some(c1), None, Some(t), None, cfg.mnl_theta_per_min, cfg.active_nest_mu).0;
+            let p0 = nested_logit_probs_4mode(
+                Some(c0),
+                None,
+                Some(t),
+                None,
+                cfg.mnl_theta_per_min,
+                cfg.active_nest_mu,
+            )
+            .0;
+            let p1 = nested_logit_probs_4mode(
+                Some(c1),
+                None,
+                Some(t),
+                None,
+                cfg.mnl_theta_per_min,
+                cfg.active_nest_mu,
+            )
+            .0;
             ((p0 - p1) / p0.max(1e-6), p1)
         };
         let (low_vot_rel_drop, low_p1) = car_shift(VOT_CLASS_MULTS[0]);
@@ -1127,11 +1183,29 @@ mod tests {
         let b = MetersXY::new(800.0, 0.0);
         // Parallel frequent lines B1 (300s headway) & B2 (600s headway) + slow detour B3
         let l1 = net
-            .add_line_from_waypoints(&city, "B1".into(), TransitMode::Bus, &[a, b], false, false, LockState::Proposed, None)
+            .add_line_from_waypoints(
+                &city,
+                "B1".into(),
+                TransitMode::Bus,
+                &[a, b],
+                false,
+                false,
+                LockState::Proposed,
+                None,
+            )
             .unwrap();
         net.lines[l1.as_usize()].service.peak_headway_s = 300;
         let l2 = net
-            .add_line_from_waypoints(&city, "B2".into(), TransitMode::Bus, &[a, b], false, false, LockState::Proposed, None)
+            .add_line_from_waypoints(
+                &city,
+                "B2".into(),
+                TransitMode::Bus,
+                &[a, b],
+                false,
+                false,
+                LockState::Proposed,
+                None,
+            )
             .unwrap();
         net.lines[l2.as_usize()].service.peak_headway_s = 600;
         let l3 = net
@@ -1154,8 +1228,15 @@ mod tests {
         let j_gen = rn.evaluate_destination(&res_gen, b).expect("hyperpath gen");
         let j_clk = rn.evaluate_destination(&res_clk, b).expect("hyperpath clk");
 
-        assert_eq!(j_gen.legs.len(), 2, "must include B1 and B2 and exclude slow detour B3");
-        assert_eq!(j_gen.num_transfers, 0, "common-lines hyperpath is a 0-transfer direct strategy");
+        assert_eq!(
+            j_gen.legs.len(),
+            2,
+            "must include B1 and B2 and exclude slow detour B3"
+        );
+        assert_eq!(
+            j_gen.num_transfers, 0,
+            "common-lines hyperpath is a 0-transfer direct strategy"
+        );
         assert_eq!(j_gen.leg_weights.len(), 2);
         let mut weights = j_gen.leg_weights.clone();
         weights.sort_by(|x, y| y.total_cmp(x));
@@ -1214,7 +1295,10 @@ mod tests {
         .unwrap();
         let ctx = FastEvalContext::build(&city, &demand, SimConfig::default(), None);
         let (_, period_trips) = ctx.evaluate_with_edge_volumes(&city, &TransitNetwork::default());
-        let vph = period_trips_to_vph(&period_trips, crate::meso::road_queues::DEFAULT_CAR_OCCUPANCY);
+        let vph = period_trips_to_vph(
+            &period_trips,
+            crate::meso::road_queues::DEFAULT_CAR_OCCUPANCY,
+        );
         // Self-calibration against exact modeled flows must yield GEH == 0.0 and DfT 100% pass!
         let synth_obs: Vec<TrafficCountObs> = (0..city.graph.num_edges())
             .filter(|&e| vph[1][e] > 5.0)
@@ -1282,9 +1366,17 @@ mod tests {
         let rn4 = RaptorNetwork::build(&city, &net4, &[]);
         let r4 = rn4.query_one_to_all_with_objective(a, 8 * 3600, RaptorObjective::Clock);
         let j4 = rn4.evaluate_destination(&r4, b).expect("4-line hyperpath");
-        assert_eq!(j4.legs.len(), 4, "all 4 identical parallel lines must join hyperpath");
+        assert_eq!(
+            j4.legs.len(),
+            4,
+            "all 4 identical parallel lines must join hyperpath"
+        );
         for &w in &j4.leg_weights {
-            assert!((w - 0.25).abs() < 0.01, "expected 0.25 weight per line, got {:?}", j4.leg_weights);
+            assert!(
+                (w - 0.25).abs() < 0.01,
+                "expected 0.25 weight per line, got {:?}",
+                j4.leg_weights
+            );
         }
 
         // 2) Monotonicity (H5 regression): adding a 3rd line at a stop ~300m away must NEVER worsen
@@ -1354,7 +1446,10 @@ mod tests {
             0.18,
             0.70,
         );
-        assert!(p_pt > 0.35, "attractive transit must win significant share, got {p_pt}");
+        assert!(
+            p_pt > 0.35,
+            "attractive transit must win significant share, got {p_pt}"
+        );
         assert!(
             ls_with_pt < ls_no_pt - 1.0,
             "adding attractive transit must strictly lower logsum cost: no_pt={ls_no_pt:.3}, with_pt={ls_with_pt:.3}"
@@ -1457,10 +1552,18 @@ mod tests {
         .unwrap();
         // Force trips across the severed river between left-most and right-most nodes
         let left_node = (0..island_city.graph.num_nodes())
-            .min_by(|&a, &b| island_city.graph.node_xy[a].x.total_cmp(&island_city.graph.node_xy[b].x))
+            .min_by(|&a, &b| {
+                island_city.graph.node_xy[a]
+                    .x
+                    .total_cmp(&island_city.graph.node_xy[b].x)
+            })
             .unwrap();
         let right_node = (0..island_city.graph.num_nodes())
-            .max_by(|&a, &b| island_city.graph.node_xy[a].x.total_cmp(&island_city.graph.node_xy[b].x))
+            .max_by(|&a, &b| {
+                island_city.graph.node_xy[a]
+                    .x
+                    .total_cmp(&island_city.graph.node_xy[b].x)
+            })
             .unwrap();
         let n_tr = isl_demand.trips.len();
         for i in 0..n_tr {

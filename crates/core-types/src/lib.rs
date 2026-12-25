@@ -108,7 +108,10 @@ mod tests {
             .iter()
             .copied()
             .fold(0.0f32, f32::max);
-        assert!(max_g > 8.0, "steep hill should exceed tram 8% grade: {max_g}");
+        assert!(
+            max_g > 8.0,
+            "steep hill should exceed tram 8% grade: {max_g}"
+        );
 
         let river = build_river_city();
         river.validate().unwrap();

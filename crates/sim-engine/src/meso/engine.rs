@@ -268,7 +268,10 @@ impl SimRouterCache {
             },
             || {
                 let cch = CarCch::build_for_access(graph, AccessMask::WALK);
-                let (wm, bm) = rayon::join(|| cch.customize(&walk_edge_s), || cch.customize(&bike_edge_s));
+                let (wm, bm) = rayon::join(
+                    || cch.customize(&walk_edge_s),
+                    || cch.customize(&bike_edge_s),
+                );
                 (cch, wm, bm)
             },
         );
@@ -847,7 +850,8 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     let mut best_cost = f32::INFINITY;
                     let mut cached_p_tt = [f32::NAN; NUM_ROUTING_PERIODS];
                     for off in [-1800i32, 0i32, 1800i32] {
-                        let t_cand = (t_star as i32 + off).clamp(0, (SECONDS_PER_DAY - 60) as i32) as u32;
+                        let t_cand =
+                            (t_star as i32 + off).clamp(0, (SECONDS_PER_DAY - 60) as i32) as u32;
                         let p_c = routing_period(t_cand);
                         // Stay out of the empty 00:00-06:00 night period and only evaluate cross-shoulder shifts.
                         if off != 0 && (p_c == p_star || p_c == 0) {
@@ -891,8 +895,8 @@ pub fn run_meso_simulation_with_transit_and_cache(
             let aid = demand.trips.agent_id[ti].as_usize();
             let base = demand.trips.departure_s[ti];
             if ti == primary_trip_of_agent[aid] as usize && agent_dep_offset_s[aid] != 0 {
-                (base as i32 + agent_dep_offset_s[aid])
-                    .clamp(0, (SECONDS_PER_DAY - 60) as i32) as u32
+                (base as i32 + agent_dep_offset_s[aid]).clamp(0, (SECONDS_PER_DAY - 60) as i32)
+                    as u32
             } else {
                 base
             }
@@ -1003,10 +1007,9 @@ pub fn run_meso_simulation_with_transit_and_cache(
                             + extra_car_min
                             + agent_sched_pen_min[aid]
                     });
-                let transit_cost = transit_opts_ref
-                    .get(ti)
-                    .and_then(|o| o.as_ref())
-                    .map(|j| transit_generalized_cost_vot_min(j.total_generalized_s, vot_mult, config));
+                let transit_cost = transit_opts_ref.get(ti).and_then(|o| o.as_ref()).map(|j| {
+                    transit_generalized_cost_vot_min(j.total_generalized_s, vot_mult, config)
+                });
                 let mut mode_rng =
                     SplitMix64::derived(config.seed, aid as u64, 0xABCD_0000u64 ^ (iter as u64));
                 let u = mode_rng.next_f32();
@@ -1023,18 +1026,18 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 let walk_resolved = !can_walk || !cached_w.is_nan();
                 let bike_resolved = !can_bike || !cached_b.is_nan();
                 if walk_resolved && bike_resolved {
-                    let walk_cost = if can_walk && cached_w.is_finite() && cached_w <= max_walk_time_s
-                    {
-                        Some(walk_generalized_cost_min(cached_w, config))
-                    } else {
-                        None
-                    };
-                    let bike_cost = if can_bike && cached_b.is_finite() && cached_b <= max_bike_time_s
-                    {
-                        Some(bike_generalized_cost_min(cached_b, config))
-                    } else {
-                        None
-                    };
+                    let walk_cost =
+                        if can_walk && cached_w.is_finite() && cached_w <= max_walk_time_s {
+                            Some(walk_generalized_cost_min(cached_w, config))
+                        } else {
+                            None
+                        };
+                    let bike_cost =
+                        if can_bike && cached_b.is_finite() && cached_b <= max_bike_time_s {
+                            Some(bike_generalized_cost_min(cached_b, config))
+                        } else {
+                            None
+                        };
                     let chosen = nested_logit_choose_4mode(
                         car_cost,
                         walk_cost,
@@ -1108,7 +1111,8 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 let on = demand.trips.origin_node[ti];
                 let dn = demand.trips.dest_node[ti];
                 let key = (on.0, dn.0);
-                let straight = graph.node_xy[on.as_usize()].distance_to(graph.node_xy[dn.as_usize()]);
+                let straight =
+                    graph.node_xy[on.as_usize()].distance_to(graph.node_xy[dn.as_usize()]);
                 if straight <= config.max_walk_dist_m
                     && primary_walk_cache[aid].is_nan()
                     && !walk_pair_cache.contains_key(&key)
@@ -1204,10 +1208,9 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 let bike_cost = bt
                     .filter(|&bs| bs <= max_bike_time_s)
                     .map(|bs| bike_generalized_cost_min(bs, config));
-                let transit_cost = transit_opts_ref
-                    .get(ti)
-                    .and_then(|o| o.as_ref())
-                    .map(|j| transit_generalized_cost_vot_min(j.total_generalized_s, vot_mult, config));
+                let transit_cost = transit_opts_ref.get(ti).and_then(|o| o.as_ref()).map(|j| {
+                    transit_generalized_cost_vot_min(j.total_generalized_s, vot_mult, config)
+                });
                 let mut mode_rng =
                     SplitMix64::derived(config.seed, aid as u64, 0xABCD_0000u64 ^ (iter as u64));
                 tour_mode[aid] = nested_logit_choose_4mode(
@@ -1897,10 +1900,8 @@ pub fn run_meso_simulation_with_transit_and_cache(
                     agent_has_bike[a],
                     agent_has_car[a],
                 );
-                let Some(j) = rn.evaluate_destination(
-                    &result,
-                    graph.node_xy[dest.as_usize()],
-                ) else {
+                let Some(j) = rn.evaluate_destination(&result, graph.node_xy[dest.as_usize()])
+                else {
                     plan.reachable = false;
                     continue;
                 };
@@ -2026,8 +2027,11 @@ pub fn run_meso_simulation_with_transit_and_cache(
                 .collect();
             let mut next_run_crowd_mult: Vec<Vec<Vec<f32>>> =
                 rn.routes.iter().map(|r| r.run_crowd_mult.clone()).collect();
-            let mut next_run_denied_wait: Vec<Vec<Vec<f32>>> =
-                rn.routes.iter().map(|r| r.run_denied_wait.clone()).collect();
+            let mut next_run_denied_wait: Vec<Vec<Vec<f32>>> = rn
+                .routes
+                .iter()
+                .map(|r| r.run_denied_wait.clone())
+                .collect();
             let mut total_denied = 0u32;
             let mut global_peak_load = 0.0f32;
             let mut line_peak_load = vec![0.0f32; tnet.lines.len()];

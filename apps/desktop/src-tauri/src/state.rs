@@ -169,7 +169,11 @@ impl AppState {
                 h = h.wrapping_mul(0x100000001b3);
             }
         }
-        if h == 0 { 1 } else { h }
+        if h == 0 {
+            1
+        } else {
+            h
+        }
     }
 
     pub fn current_revisions(&self) -> (u64, u64) {

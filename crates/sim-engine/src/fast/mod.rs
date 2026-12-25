@@ -292,12 +292,7 @@ fn eval_12seg_probs(
             let tr = transit_gen_s_by_seg[2]
                 .map(|gs| transit_generalized_cost_vot_min(gs, vot_mult, cfg));
             let (pc, pw, pt, pb, ls) = nested_logit_probs_and_logsum_4mode(
-                car_no_own,
-                walk_min,
-                tr,
-                bike_min,
-                theta,
-                active_mu,
+                car_no_own, walk_min, tr, bike_min, theta, active_mu,
             );
             n_car += w * pc as f64;
             n_walk += w * pw as f64;
@@ -316,12 +311,7 @@ fn eval_12seg_probs(
             let tr = transit_gen_s_by_seg[3]
                 .map(|gs| transit_generalized_cost_vot_min(gs, vot_mult, cfg));
             let (pc, pw, pt, _, ls) = nested_logit_probs_and_logsum_4mode(
-                car_no_own,
-                walk_min,
-                tr,
-                None,
-                theta,
-                active_mu,
+                car_no_own, walk_min, tr, None, theta, active_mu,
             );
             n_car += w * pc as f64;
             n_walk += w * pw as f64;
@@ -392,7 +382,10 @@ fn single_source_active_tree(
                 let v = g.edge_targets[e].as_usize();
                 if cand < dist[v] {
                     dist[v] = cand;
-                    heap.push(DijkItem { cost: cand, node: v });
+                    heap.push(DijkItem {
+                        cost: cand,
+                        node: v,
+                    });
                 }
             }
         }
@@ -448,7 +441,10 @@ fn single_source_car_tree(
             if cand < dist[v] {
                 dist[v] = cand;
                 parent_e[v] = EdgeId::new(e as u32);
-                heap.push(DijkItem { cost: cand, node: v });
+                heap.push(DijkItem {
+                    cost: cand,
+                    node: v,
+                });
             }
         }
     }
@@ -465,8 +461,15 @@ impl FastEvalContext {
         measured_period_tt: Option<&[Vec<f32>]>,
     ) -> Self {
         let fare_usd = sim_config.transit_fare_usd as f64;
-        Self::build_with_options(world, demand, sim_config, measured_period_tt, fare_usd, None)
-            .expect("uncancellable fast context build cannot fail")
+        Self::build_with_options(
+            world,
+            demand,
+            sim_config,
+            measured_period_tt,
+            fare_usd,
+            None,
+        )
+        .expect("uncancellable fast context build cannot fail")
     }
 
     pub fn build_with_options(
@@ -625,7 +628,8 @@ impl FastEvalContext {
                 if kind0 == TripKind::ExternalInbound || kind0 == TripKind::ExternalOutbound {
                     (true, false)
                 } else {
-                    let home_xy = world.graph.node_xy[demand.trips.origin_node[ti0 as usize].as_usize()];
+                    let home_xy =
+                        world.graph.node_xy[demand.trips.origin_node[ti0 as usize].as_usize()];
                     let p_car = parking_grid.car_availability(home_xy);
                     let u_car =
                         SplitMix64::derived(sim_config.seed, aid as u64, 0xCA40_0001).next_f32();
@@ -671,7 +675,9 @@ impl FastEvalContext {
                 parking_grid.overhead_s(d_xy, sim_config.car_parking_overhead_s)
             });
             let seg = agent_seg[demand.trips.agent_id[ti].as_usize()] as usize;
-            let entry = od_counts.entry((oz, dz, p, tolled)).or_insert(([0.0; 12], 0.0));
+            let entry = od_counts
+                .entry((oz, dz, p, tolled))
+                .or_insert(([0.0; 12], 0.0));
             entry.0[seg] += scale;
             entry.1 += (trip_park_s as f64) * (scale as f64);
             origin_dests.entry(oz).or_default().push(dz);
@@ -714,7 +720,8 @@ impl FastEvalContext {
                     .iter()
                     .map(|&dz| zone_car_nodes[dz as usize])
                     .collect();
-                let (dist, parent_e) = single_source_car_tree(world, &free_flow_s, on, &target_nodes);
+                let (dist, parent_e) =
+                    single_source_car_tree(world, &free_flow_s, on, &target_nodes);
                 let mut pairs = Vec::with_capacity(dests.len());
                 for &dz in dests {
                     let dn = zone_car_nodes[dz as usize];
@@ -877,7 +884,8 @@ impl FastEvalContext {
                     if edges.is_empty() {
                         continue;
                     }
-                    let (walk_s, bike_s) = pair_active.get(&(oz, dz)).copied().unwrap_or((None, None));
+                    let (walk_s, bike_s) =
+                        pair_active.get(&(oz, dz)).copied().unwrap_or((None, None));
                     let walk_min = walk_s.map(|ws| walk_generalized_cost_min(ws, &sim_config));
                     let bike_min = bike_s.map(|bs| bike_generalized_cost_min(bs, &sim_config));
                     let park_s = (park_sum_s / (reps as f64)) as f32;
@@ -1110,7 +1118,8 @@ impl FastEvalContext {
     /// full-strength crowding & denied-boarding feedback, link-level dedicated-lane car capacity impact,
     /// density-scaled CBD parking, empirical mode comfort weights, and exact f64 weighted P90!
     pub fn evaluate(&self, world: &CityWorld, transit: &TransitNetwork) -> FastEvalMetrics {
-        self.evaluate_internal(world, transit, false, false, false).0
+        self.evaluate_internal(world, transit, false, false, false)
+            .0
     }
 
     /// Fast 3-period (AM Peak + Midday + PM Peak) surrogate evaluation for high-throughput batch-parallel ALNS!
@@ -1230,7 +1239,9 @@ impl FastEvalContext {
             } else {
                 raw_lanes
             };
-            let base_vps = g.edge_outflow_capacity_vps(EdgeId::new(ei as u32)).max(0.01);
+            let base_vps = g
+                .edge_outflow_capacity_vps(EdgeId::new(ei as u32))
+                .max(0.01);
             let lane_vps = base_vps * (eff_lanes / raw_lanes);
             let ff = g.free_flow_time_s(EdgeId::new(ei as u32)).max(0.5);
             for p in 0..NUM_ROUTING_PERIODS {
@@ -1243,8 +1254,8 @@ impl FastEvalContext {
                 let ratio_eff = 1.0 + 0.45 * (ratio - 1.0);
                 let bpr_mult = (ratio_eff.powi(4) - 1.0).min(3.5);
                 let base_delay = (self.baseline_period_tt[p][ei] - ff).max(0.0);
-                overlay[ei][p] = base_delay * bpr_mult
-                    + ff * 0.14 * (ratio - 1.0) * period_ded_scale[p];
+                overlay[ei][p] =
+                    base_delay * bpr_mult + ff * 0.14 * (ratio - 1.0) * period_ded_scale[p];
             }
         }
         Some(overlay)
@@ -1358,33 +1369,34 @@ impl FastEvalContext {
 
         // Precompute per-active-bucket dedicated-lane car penalties ONCE from the exact same
         // per-period overlay supplied to RAPTOR!
-        let bucket_ded_penalties: Vec<Vec<f32>> = if let Some(ref ded_ref) = edge_ded_penalty_by_period {
-            active_indices
-                .par_iter()
-                .map(|&bi| {
-                    let b = &self.buckets[bi];
-                    let p = b.period;
-                    b.entries
-                        .iter()
-                        .map(|e| {
-                            if e.car_period_s.is_none() || e.car_edges.is_empty() {
-                                return 0.0;
-                            }
-                            let mut extra = 0.0f32;
-                            for &eid in e.car_edges.iter() {
-                                let ei = eid.as_usize();
-                                if ei < num_edges {
-                                    extra += ded_ref[ei][p];
+        let bucket_ded_penalties: Vec<Vec<f32>> =
+            if let Some(ref ded_ref) = edge_ded_penalty_by_period {
+                active_indices
+                    .par_iter()
+                    .map(|&bi| {
+                        let b = &self.buckets[bi];
+                        let p = b.period;
+                        b.entries
+                            .iter()
+                            .map(|e| {
+                                if e.car_period_s.is_none() || e.car_edges.is_empty() {
+                                    return 0.0;
                                 }
-                            }
-                            extra
-                        })
-                        .collect()
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+                                let mut extra = 0.0f32;
+                                for &eid in e.car_edges.iter() {
+                                    let ei = eid.as_usize();
+                                    if ei < num_edges {
+                                        extra += ded_ref[ei][p];
+                                    }
+                                }
+                                extra
+                            })
+                            .collect()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
         let passes = if has_transit { 2usize } else { 1usize };
         let mut period_car_relief = [1.0f32; NUM_ROUTING_PERIODS];
@@ -1416,7 +1428,8 @@ impl FastEvalContext {
             let ded_buckets_ref = &bucket_ded_penalties;
             let ded_overlay_ref = edge_ded_penalty_by_period.as_deref();
             let local_bpr_ref = edge_local_bpr_scale.as_deref();
-            let reuse_cached = pass == 1 && !needs_raptor_pass2 && !cached_pass0_journeys.is_empty();
+            let reuse_cached =
+                pass == 1 && !needs_raptor_pass2 && !cached_pass0_journeys.is_empty();
             let cache_ref = &cached_pass0_journeys;
             let save_cache = pass == 0 && passes > 1;
 
@@ -1568,7 +1581,8 @@ impl FastEvalContext {
                             b_vkt_m += n_car * (e.car_dist_m as f64);
 
                             if is_last_pass && collect_unmet && n_car > 0.1 {
-                                let vkt_km = (n_car as f32) * (e.car_dist_m * 0.001).clamp(0.4, 8.0);
+                                let vkt_km =
+                                    (n_car as f32) * (e.car_dist_m * 0.001).clamp(0.4, 8.0);
                                 unmet_pairs.push((b.origin_zone, e.dest_zone, vkt_km));
                             }
 
@@ -1615,7 +1629,9 @@ impl FastEvalContext {
                                                 time_samples.push((j.total_clock_s, scaled_pax));
                                             }
                                             if j.is_hyperpath {
-                                                for (leg, &prob) in j.leg_slice().iter().zip(j.weight_slice()) {
+                                                for (leg, &prob) in
+                                                    j.leg_slice().iter().zip(j.weight_slice())
+                                                {
                                                     let w_pax = (mask_pax as f32) * prob;
                                                     if w_pax > 0.0 {
                                                         leg_flows.push((
