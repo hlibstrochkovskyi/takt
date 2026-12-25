@@ -110,7 +110,6 @@ mod tests {
 
         let sim_cfg = SimConfig {
             equilibrium_iters: 4,
-            stuck_time_s: 20,
             max_visual_trips: 500,
             seed: 77,
             ..Default::default()
@@ -165,7 +164,7 @@ mod tests {
             path_edges: path,
             record_visual: vec![false],
         };
-        let res = run_spatial_fifo_queues(g, &ff, &batch, 4, 25, false, None).unwrap();
+        let res = run_spatial_fifo_queues(g, &ff, &batch, 4, false, None).unwrap();
         assert_eq!(res.completed_count, 1);
         assert_eq!(res.arrival_s[0] - dep, expected_s);
     }
@@ -840,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn exported_period_road_tt_excludes_origin_admission_queue_across_iters() {
+    fn exported_period_road_tt_is_the_time_on_the_link() {
         use core_types::{AgentId, NodeId};
         use demand_gen::{DemandConfig, DemandModel, TripKind, TripTable};
 
@@ -858,8 +857,9 @@ mod tests {
             .graph
             .free_flow_time_s(core_types::EdgeId::new(e01 as u32));
 
-        // Two cars simultaneously enter storage=1 edge (0 -> 1) at 08:00 (period 1).
-        // Car 1 traverses in 10s; Car 2 waits 10s in origin admission queue, then traverses in 10s.
+        // Two cars enter the edge (0 -> 1) at 08:00 (period 1). Both fit, because a link holds all
+        // cars that it discharges during one traversal. The second one crosses the stop line one
+        // headway of about 2 s after the first.
         let demand = DemandModel {
             config: DemandConfig {
                 population: 2,
@@ -894,12 +894,12 @@ mod tests {
             let out = run_meso_simulation(&city, &demand, &cfg, None, None).unwrap();
             assert_eq!(
                 out.metrics.car_trips, 2,
-                "iters={iters}: both agents must choose Car to exercise origin admission queueing"
+                "iters={iters}: both agents must choose Car"
             );
             let exported = out.period_road_tt[1][e01];
             assert!(
-                (exported - ff).abs() < 0.25,
-                "iters={iters}: exported link time must remain pure in-link {ff:.2}s without origin queue leak, got {exported:.2}s"
+                (0.0..1.25).contains(&(exported - ff)),
+                "iters={iters}: the mean time must be {ff:.2}s plus half a headway, got {exported:.2}s"
             );
         }
     }

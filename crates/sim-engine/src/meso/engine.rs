@@ -579,7 +579,7 @@ pub fn run_meso_simulation_with_transit_and_cache(
     let mut final_denied_boardings = 0u32;
     let mut final_peak_crowding = 0.0f32;
     let mut final_line_ridership: Vec<LineRidershipSummary> = Vec::new();
-    let mut queue_ws = QueueWorkspace::new(num_edges);
+    let mut queue_ws = QueueWorkspace::new(graph);
     queue_ws.point_queues = config.point_queues;
     queue_ws.car_occupancy = super::road_queues::DEFAULT_CAR_OCCUPANCY;
     // Physical time-of-day mixed-traffic transit bus/tram road occupancy (HCM PCU: Bus=2.5, mixed Tram=3.5):
@@ -2250,7 +2250,6 @@ pub fn run_meso_simulation_with_transit_and_cache(
             free_flow_s,
             &car_batch,
             iter_scale as u16,
-            config.stuck_time_s,
             is_last,
             is_last,
             dedicated_lane_mask.as_deref(),

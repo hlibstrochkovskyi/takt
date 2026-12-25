@@ -12,8 +12,6 @@ pub struct SimConfig {
     /// Use unlimited upstream storage but retain every link's discharge capacity.
     #[serde(default)]
     pub point_queues: bool,
-    /// Legacy input. FIFO events never bypass capacity after a timeout.
-    pub stuck_time_s: u32,
     /// Maximum number of individual trips exported into GPU `TripsLayer` binary buffer.
     pub max_visual_trips: usize,
     /// Deterministic PRNG seed for mode choice and replanning selection.
@@ -113,7 +111,6 @@ impl Default for SimConfig {
         Self {
             equilibrium_iters: 6,
             point_queues: false,
-            stuck_time_s: 25,
             max_visual_trips: 24_000,
             seed: 42,
             walk_speed_mps: 1.28,
