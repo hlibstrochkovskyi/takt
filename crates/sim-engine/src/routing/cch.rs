@@ -176,6 +176,79 @@ fn expand_turns(graph: &RoadGraph, access: AccessMask) -> TurnExpandedGraph {
     }
 }
 
+/// Sorted neighbours of each node regardless of the direction.
+fn neighbours(search: &TurnExpandedGraph) -> Vec<Vec<u32>> {
+    let mut neighbours: Vec<Vec<u32>> = vec![Vec::new(); search.num_nodes];
+    for &(a, b, _) in &search.arcs {
+        neighbours[a as usize].push(b);
+        neighbours[b as usize].push(a);
+    }
+    for list in &mut neighbours {
+        list.sort_unstable();
+        list.dedup();
+    }
+    neighbours
+}
+
+/// Removes the nodes one after the other, always one with the fewest neighbours, and connects its
+/// neighbours with each other. Returns the position of every node in this order, and for every
+/// position the sorted positions of the neighbours at the time of the removal.
+fn contract(mut neighbours: Vec<Vec<u32>>) -> (Vec<u32>, Vec<Vec<u32>>) {
+    let n = neighbours.len();
+    // Nodes by their number of neighbours. Entries become outdated when that number changes, then
+    // there is a newer one.
+    let mut by_degree: Vec<Vec<u32>> = Vec::new();
+    let mut enqueue = |by_degree: &mut Vec<Vec<u32>>, degree: usize, node: u32| {
+        if degree >= by_degree.len() {
+            by_degree.resize_with(degree + 1, Vec::new);
+        }
+        by_degree[degree].push(node);
+    };
+    for node in (0..n).rev() {
+        enqueue(&mut by_degree, neighbours[node].len(), node as u32);
+    }
+
+    let mut rank = vec![NONE; n];
+    let mut up: Vec<Vec<u32>> = Vec::with_capacity(n);
+    let mut degree = 0;
+    while up.len() < n {
+        let Some(node) = by_degree[degree].pop() else {
+            degree += 1;
+            continue;
+        };
+        let v = node as usize;
+        if rank[v] != NONE || neighbours[v].len() != degree {
+            continue;
+        }
+        rank[v] = up.len() as u32;
+        let around = std::mem::take(&mut neighbours[v]);
+        for &a in &around {
+            let list = &mut neighbours[a as usize];
+            if let Ok(at) = list.binary_search(&node) {
+                list.remove(at);
+            }
+            for &b in around.iter().filter(|&&b| b != a) {
+                if let Err(at) = list.binary_search(&b) {
+                    list.insert(at, b);
+                }
+            }
+        }
+        for &a in &around {
+            let new_degree = neighbours[a as usize].len();
+            degree = degree.min(new_degree);
+            enqueue(&mut by_degree, new_degree, a);
+        }
+        up.push(around);
+    }
+    for targets in &mut up {
+        targets
+            .iter_mut()
+            .for_each(|target| *target = rank[*target as usize]);
+        targets.sort_unstable();
+    }
+    (rank, up)
+}
+
 impl CarCch {
     /// Hierarchy over all car edges.
     pub fn build(graph: &RoadGraph) -> Self {
@@ -185,143 +258,37 @@ impl CarCch {
     pub fn build_for_access(graph: &RoadGraph, access: AccessMask) -> Self {
         let search = expand_turns(graph, access);
         let n = search.num_nodes;
+        let (rank, up) = contract(neighbours(&search));
 
-        // 1. Undirected skeleton, deduplicated and sorted.
-        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
-        for &(a, b, _) in &search.arcs {
-            adj[a as usize].push(b);
-            adj[b as usize].push(a);
+        let mut up_offsets = vec![0u32];
+        let mut up_sources = Vec::new();
+        for (r, targets) in up.iter().enumerate() {
+            up_sources.extend(std::iter::repeat_n(r as u32, targets.len()));
+            up_offsets.push(up_sources.len() as u32);
         }
-        for nb in &mut adj {
-            nb.sort_unstable();
-            nb.dedup();
-        }
+        let etree = up
+            .iter()
+            .map(|targets| targets.first().copied().unwrap_or(NONE))
+            .collect();
+        let up_targets: Vec<u32> = up.into_iter().flatten().collect();
 
-        // 2. Greedy minimum-degree contraction using a deterministic bucket queue
-        //    (peels planar degree-1/2/3/4 leaves first for minimal fill-in on OSM road graphs!)
-        let mut buckets: Vec<Vec<u32>> = Vec::with_capacity(64);
-        let push_bucket = |buckets: &mut Vec<Vec<u32>>, deg: usize, u: u32| {
-            if deg >= buckets.len() {
-                buckets.resize_with(deg + 1, Vec::new);
-            }
-            buckets[deg].push(u);
-        };
-        for u in (0..n).rev() {
-            push_bucket(&mut buckets, adj[u].len(), u as u32);
-        }
-
-        let mut contracted = vec![false; n];
-        let mut rank = vec![0u32; n];
-        let mut up_raw_orig: Vec<Vec<u32>> = vec![Vec::new(); n];
-        let mut min_deg_hint = 0usize;
-        let mut next_rank = 0usize;
-
-        while next_rank < n {
-            let mut chosen = NONE;
-            while min_deg_hint < buckets.len() {
-                while let Some(cand) = buckets[min_deg_hint].pop() {
-                    let cu = cand as usize;
-                    if !contracted[cu] && adj[cu].len() == min_deg_hint {
-                        chosen = cand;
-                        break;
-                    }
-                }
-                if chosen != NONE {
-                    break;
-                }
-                min_deg_hint += 1;
-            }
-            if chosen == NONE {
-                if let Some(u) = (0..n).find(|&i| !contracted[i]) {
-                    chosen = u as u32;
-                } else {
-                    break;
-                }
-            }
-
-            let v = chosen as usize;
-            contracted[v] = true;
-            rank[v] = next_rank as u32;
-
-            let nb = std::mem::take(&mut adj[v]);
-            for &x_raw in &nb {
-                let x = x_raw as usize;
-                if let Ok(pos) = adj[x].binary_search(&chosen) {
-                    adj[x].remove(pos);
-                }
-            }
-            let k = nb.len();
-            for i in 0..k {
-                let a = nb[i] as usize;
-                let a_raw = nb[i];
-                for j in (i + 1)..k {
-                    let b_raw = nb[j];
-                    let b = b_raw as usize;
-                    if let Err(pos) = adj[a].binary_search(&b_raw) {
-                        adj[a].insert(pos, b_raw);
-                        if let Err(pos_b) = adj[b].binary_search(&a_raw) {
-                            adj[b].insert(pos_b, a_raw);
-                        }
-                    }
-                }
-            }
-            for &x_raw in &nb {
-                let x = x_raw as usize;
-                let d = adj[x].len();
-                if d < min_deg_hint {
-                    min_deg_hint = d;
-                }
-                push_bucket(&mut buckets, d, x_raw);
-            }
-
-            up_raw_orig[next_rank] = nb;
-            next_rank += 1;
-        }
-
-        // 3. Translate upward chordal edges into rank space & sort ascending per rank
-        let mut up_offsets = vec![0u32; n + 1];
-        let mut total_up = 0usize;
-        for r in 0..n {
-            for target_orig in &mut up_raw_orig[r] {
-                *target_orig = rank[*target_orig as usize];
-            }
-            up_raw_orig[r].sort_unstable();
-            total_up += up_raw_orig[r].len();
-            up_offsets[r + 1] = total_up as u32;
-        }
-
-        let mut up_sources = Vec::with_capacity(total_up);
-        let mut up_targets = Vec::with_capacity(total_up);
-        let mut etree = vec![NONE; n];
-        for r in 0..n {
-            if let Some(&first_parent) = up_raw_orig[r].first() {
-                etree[r] = first_parent;
-            }
-            for &t_rank in &up_raw_orig[r] {
-                up_sources.push(r as u32);
-                up_targets.push(t_rank);
-            }
-        }
-
-        // 4. Attach every original arc to its chordal edge.
         let mut orig_up_edges = Vec::with_capacity(search.arcs.len() / 2);
         let mut orig_down_edges = Vec::with_capacity(search.arcs.len() / 2);
-        for &(a, b, id) in &search.arcs {
-            let (ra, rb) = (rank[a as usize], rank[b as usize]);
-            let (low, high) = (ra.min(rb) as usize, ra.max(rb));
-            let start = up_offsets[low] as usize;
-            let end = up_offsets[low + 1] as usize;
-            let Ok(rel) = up_targets[start..end].binary_search(&high) else {
-                continue;
-            };
-            let list = if ra < rb {
+        for &(from, to, id) in &search.arcs {
+            let (from, to) = (rank[from as usize], rank[to as usize]);
+            let low = from.min(to) as usize;
+            let (start, end) = (up_offsets[low] as usize, up_offsets[low + 1] as usize);
+            let at = up_targets[start..end].binary_search(&from.max(to));
+            let chordal = (start + at.expect("every arc is in the hierarchy")) as u32;
+            let list = if from < to {
                 &mut orig_up_edges
             } else {
                 &mut orig_down_edges
             };
-            list.push(((start + rel) as u32, id));
+            list.push((chordal, id));
         }
 
+        debug_assert_eq!(up_offsets.len(), n + 1);
         Self {
             source_rank: rank[..graph.num_nodes()].to_vec(),
             target_rank: search.target_of.iter().map(|&v| rank[v as usize]).collect(),
@@ -668,7 +635,7 @@ mod tests {
                 let mut turns = Vec::new();
                 for e in 0..graph.num_edges() {
                     for next in graph.outgoing_edge_range(graph.edge_targets[e]) {
-                        if rng.next_u64() % 4 == 0 {
+                        if rng.next_u64().is_multiple_of(4) {
                             turns.push(TurnRestriction {
                                 from_edge: EdgeId::new(e as u32),
                                 to_edge: EdgeId::new(next as u32),
