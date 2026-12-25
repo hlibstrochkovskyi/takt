@@ -1,7 +1,7 @@
 use super::{RaptorNetwork, RaptorObjective, RaptorRoute, VehicleAccess};
-use crate::common::mode_in_vehicle_comfort_mult;
 use core_types::{LineId, MetersXY, StopId};
 use rstar::AABB;
+use transit_model::TransitMode;
 
 /// Boardings per journey, i.e. up to two transfers.
 pub(super) const MAX_RIDES: usize = 3;
@@ -15,6 +15,17 @@ const WALK_MPS: f32 = 1.25;
 const WALK_REACH_M: f32 = 1200.0;
 /// Detour of the street network relative to the straight line.
 const DETOUR: f32 = 1.18;
+
+/// Perceived in-vehicle time relative to a bus. Travellers value the smoother and more reliable
+/// ride on rails (TCRP Report 118).
+const fn ride_comfort(mode: TransitMode) -> f32 {
+    match mode {
+        TransitMode::Bus => 1.00,
+        TransitMode::Brt => 0.96,
+        TransitMode::Tram => 0.92,
+        TransitMode::Metro => 0.88,
+    }
+}
 
 /// Cost of reaching a stop from a point, or a point from a stop.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -321,7 +332,7 @@ impl RaptorRoute {
         };
         let [arrive, depart] = self.timetable[run][pos];
         let dwell = depart.saturating_sub(arrive) as f32;
-        let comfort = mode_in_vehicle_comfort_mult(self.mode);
+        let comfort = ride_comfort(self.mode);
         (dwell * comfort * self.run_crowd_mult[run][pos], dwell)
     }
 }
@@ -471,7 +482,7 @@ impl RaptorNetwork {
     ) -> bool {
         let objective = sc.objective;
         let route = &self.routes[route_idx as usize];
-        let comfort = mode_in_vehicle_comfort_mult(route.mode);
+        let comfort = ride_comfort(route.mode);
         let single_label = route.timetable.is_empty() || objective == RaptorObjective::Clock;
         let mut riders = OnBoardList::default();
         let mut improved = false;

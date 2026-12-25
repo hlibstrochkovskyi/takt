@@ -11,12 +11,12 @@ mod sample;
 mod tests;
 
 use crate::common::{
-    nested_logit_probs_and_logsum_4mode, LineRidershipSummary, ParkingDensityGrid, SimConfig,
-    TravelMode, NUM_ROUTING_PERIODS,
+    LineRidershipSummary, ModeShares, ParkingDensityGrid, SimConfig, TravelMode,
+    NUM_ROUTING_PERIODS,
 };
 use crate::crowding::{ride, TimetableLoads, TransitFeedback, TransitLoads};
 use crate::meso::car_routing::CarRouter;
-use crate::meso::mode_choice::{transit_leg_cost_min, LegOptions, TourCosts};
+use crate::meso::mode_choice::{tour_costs, transit_leg_cost_min, LegOptions};
 use crate::meso::road_queues::DEFAULT_CAR_OCCUPANCY;
 use crate::meso::tours::Schedule;
 use crate::meso::{estimate_road_times, SimRouterCache};
@@ -329,26 +329,16 @@ impl FastEvalContext {
             .tours
             .par_iter()
             .map(|tour| {
-                let cost = TourCosts::of(&sample.schedule, config, tour, &options);
-                let (car, walk, transit, bike, logsum) = nested_logit_probs_and_logsum_4mode(
-                    cost.car,
-                    cost.walk,
-                    cost.transit,
-                    cost.bike,
-                    config.mnl_theta_per_min,
-                    config.active_nest_mu,
-                );
+                let costs = tour_costs(&sample.schedule, config, tour, &options);
                 let mut shares = [0.0; 4];
-                shares[TravelMode::Car as usize] = car;
-                shares[TravelMode::Walk as usize] = walk;
-                shares[TravelMode::Transit as usize] = transit;
-                shares[TravelMode::Bike as usize] = bike;
-                let logsum = if logsum.is_finite() {
-                    logsum
-                } else {
-                    UNREACHABLE_COST_MIN
+                let Some(s) = ModeShares::of(&costs, config) else {
+                    return (shares, UNREACHABLE_COST_MIN);
                 };
-                (shares, logsum)
+                shares[TravelMode::Car as usize] = s.car;
+                shares[TravelMode::Walk as usize] = s.walk;
+                shares[TravelMode::Transit as usize] = s.transit;
+                shares[TravelMode::Bike as usize] = s.bike;
+                (shares, s.logsum_min)
             })
             .unzip();
         Choices { shares, logsum_min }

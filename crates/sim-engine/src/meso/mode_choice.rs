@@ -1,8 +1,7 @@
 use super::tours::{Leg, Schedule, Tour};
 use crate::common::{
-    bike_generalized_cost_min, car_generalized_cost_with_parking_vot_min,
-    nested_logit_choose_4mode, transit_generalized_cost_vot_min, walk_generalized_cost_min,
-    AgentTraits, SimConfig, TravelMode,
+    bike_cost_min, car_cost_min, transit_cost_min, walk_cost_min, AgentTraits, ModeCosts,
+    ModeShares, SimConfig, TravelMode,
 };
 use demand_gen::SplitMix64;
 use rayon::prelude::*;
@@ -16,16 +15,6 @@ pub(crate) struct LegOptions<'a> {
     pub transit_s: &'a (dyn Fn(usize) -> Option<f32> + Sync),
 }
 
-/// Mean cost per leg of a complete tour by main mode in minutes. `None` if the mode cannot
-/// serve every leg.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct TourCosts {
-    pub car: Option<f32>,
-    pub walk: Option<f32>,
-    pub transit: Option<f32>,
-    pub bike: Option<f32>,
-}
-
 /// Perceived cost of a leg by transit, or on foot where that is better or the only way.
 /// Travellers on a transit tour have no private vehicle with them.
 pub(crate) fn transit_leg_cost_min(
@@ -35,69 +24,67 @@ pub(crate) fn transit_leg_cost_min(
     config: &SimConfig,
 ) -> Option<(f32, TravelMode)> {
     let transit = transit_s.map(|s| {
-        let cost = transit_generalized_cost_vot_min(s, agent.vot_mult(), config);
+        let cost = transit_cost_min(s, agent.vot_mult(), config);
         (cost, TravelMode::Transit)
     });
     let walk = leg
         .walk_s
-        .map(|s| (walk_generalized_cost_min(s, config), TravelMode::Walk));
+        .map(|s| (walk_cost_min(s, config), TravelMode::Walk));
     match (transit, walk) {
         (Some(t), Some(w)) => Some(if w.0 < t.0 { w } else { t }),
         (t, w) => t.or(w),
     }
 }
 
-impl TourCosts {
-    /// Costs are averaged per leg, so the logit scale, which is calibrated on trips, applies to
-    /// tours of any length.
-    pub fn of(schedule: &Schedule, config: &SimConfig, tour: &Tour, options: &LegOptions) -> Self {
-        let agent = &schedule.traits[tour.agent as usize];
-        let vot = agent.vot_mult();
-        let no_car_min = if agent.has_car {
-            0.0
-        } else {
-            config.car_unavailable_penalty_s.max(0.0) / 60.0
-        };
-        let mut sum = Self {
-            car: Some(0.0),
-            walk: Some(0.0),
-            transit: Some(0.0),
-            bike: Some(0.0),
-        };
-        let mut rides = false;
-        let add = |sum: &mut Option<f32>, cost: Option<f32>| {
-            *sum = sum.zip(cost).map(|(sum, cost)| sum + cost);
-        };
-        for i in tour.range() {
-            let leg = &schedule.legs[i];
-            let delay_min = options.schedule_delay_min.get(i).copied().unwrap_or(0.0);
-            let drive = options.car_s[i].map(|s| {
-                car_generalized_cost_with_parking_vot_min(s, leg.parking_s, vot, config)
-                    + leg.cordon_min / vot
-                    + no_car_min
-                    + delay_min
-            });
-            add(&mut sum.car, drive);
-            add(
-                &mut sum.walk,
-                leg.walk_s.map(|s| walk_generalized_cost_min(s, config)),
-            );
-            add(
-                &mut sum.bike,
-                leg.bike_s.map(|s| bike_generalized_cost_min(s, config)),
-            );
-            let transit = transit_leg_cost_min(leg, (options.transit_s)(i), agent, config);
-            rides |= transit.is_some_and(|(_, mode)| mode == TravelMode::Transit);
-            add(&mut sum.transit, transit.map(|(cost, _)| cost));
-        }
-        let mean = |sum: Option<f32>| sum.map(|s| s / tour.legs.len() as f32);
-        Self {
-            car: mean(sum.car),
-            walk: mean(sum.walk),
-            // Walking all legs is not a transit tour.
-            transit: mean(sum.transit).filter(|_| rides),
-            bike: mean(sum.bike),
-        }
+/// Mean cost per leg of a complete tour by main mode. A mode is only available if it can serve
+/// every leg. Costs are averaged, so the logit scale, which is calibrated on trips, applies to
+/// tours of any length.
+pub(crate) fn tour_costs(
+    schedule: &Schedule,
+    config: &SimConfig,
+    tour: &Tour,
+    options: &LegOptions,
+) -> ModeCosts {
+    let agent = &schedule.traits[tour.agent as usize];
+    let vot = agent.vot_mult();
+    let no_car_min = if agent.has_car {
+        0.0
+    } else {
+        config.car_unavailable_penalty_s.max(0.0) / 60.0
+    };
+    let mut sum = ModeCosts {
+        car: Some(0.0),
+        walk: Some(0.0),
+        transit: Some(0.0),
+        bike: Some(0.0),
+    };
+    let mut rides = false;
+    let add = |sum: &mut Option<f32>, cost: Option<f32>| {
+        *sum = sum.zip(cost).map(|(sum, cost)| sum + cost);
+    };
+    for i in tour.range() {
+        let leg = &schedule.legs[i];
+        let delay_min = options.schedule_delay_min.get(i).copied().unwrap_or(0.0);
+        let drive = options.car_s[i].map(|s| {
+            car_cost_min(s, leg.parking_s, vot, config)
+                + leg.cordon_min / vot
+                + no_car_min
+                + delay_min
+        });
+        add(&mut sum.car, drive);
+        add(&mut sum.walk, leg.walk_s.map(|s| walk_cost_min(s, config)));
+        add(&mut sum.bike, leg.bike_s.map(|s| bike_cost_min(s, config)));
+        let transit = transit_leg_cost_min(leg, (options.transit_s)(i), agent, config);
+        rides |= transit.is_some_and(|(_, mode)| mode == TravelMode::Transit);
+        add(&mut sum.transit, transit.map(|(cost, _)| cost));
+    }
+    let mean = |sum: Option<f32>| sum.map(|s| s / tour.legs.len() as f32);
+    ModeCosts {
+        car: mean(sum.car),
+        walk: mean(sum.walk),
+        // Walking all legs is not a transit tour.
+        transit: mean(sum.transit).filter(|_| rides),
+        bike: mean(sum.bike),
     }
 }
 
@@ -118,16 +105,9 @@ pub(super) fn choose_modes(
             if !replan[t] {
                 return None;
             }
-            let cost = TourCosts::of(schedule, config, tour, options);
-            nested_logit_choose_4mode(
-                cost.car,
-                cost.walk,
-                cost.transit,
-                cost.bike,
-                config.mnl_theta_per_min,
-                config.active_nest_mu,
-                SplitMix64::derived(config.seed, t as u64, 0xABCD_0000).next_f32(),
-            )
+            let draw = SplitMix64::derived(config.seed, t as u64, 0xABCD_0000).next_f32();
+            let costs = tour_costs(schedule, config, tour, options);
+            Some(ModeShares::of(&costs, config)?.choose(draw))
         })
         .collect()
 }

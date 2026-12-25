@@ -1,4 +1,4 @@
-use crate::common::cost::{agent_vot_class, ParkingDensityGrid, VOT_CLASS_MULTS};
+use super::{ParkingDensityGrid, VOT_CLASS_MULTS};
 use core_types::CityWorld;
 use demand_gen::{DemandModel, SplitMix64, TripKind};
 use rayon::prelude::*;
@@ -38,7 +38,8 @@ impl AgentTraits {
             .into_par_iter()
             .enumerate()
             .map(|(agent, first)| {
-                let vot_class = agent_vot_class(seed, agent) as u8;
+                let draw = |stream| SplitMix64::derived(seed, agent as u64, stream).next_f32();
+                let vot_class = (draw(0x707C_0001) * VOT_CLASS_MULTS.len() as f32) as u8;
                 let external = first.is_some_and(|ti| {
                     matches!(
                         trips.kind[ti],
@@ -54,7 +55,6 @@ impl AgentTraits {
                     };
                 };
                 let home = world.graph.node_xy[trips.origin_node[ti].as_usize()];
-                let draw = |stream| SplitMix64::derived(seed, agent as u64, stream).next_f32();
                 Self {
                     external,
                     has_car: draw(0xCA40_0001) < parking.car_availability(home),
