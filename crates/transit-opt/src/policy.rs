@@ -1,6 +1,6 @@
 use crate::config::OptError;
+use crate::design::Genome;
 use crate::rl_env::{TransitDesignEnv, RL_ACTION_DIM, RL_OBS_DIM};
-use crate::solver::UnlockedLineSpec;
 use demand_gen::SplitMix64;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -332,101 +332,52 @@ impl MlpPolicy {
         Ok(best_a)
     }
 
-    /// Executes deterministic + stochastic policy rollouts in `env` to generate distinct feasible
-    /// neural seed genomes for hybrid RL + ALNS Pareto optimization.
-    pub(crate) fn generate_seed_genomes(
+    /// Lets the policy design networks and returns the best and the most used valid one of each
+    /// episode. The first episode always takes the preferred action, the others explore.
+    pub(crate) fn design_networks(
         &self,
         env: &mut TransitDesignEnv<'_>,
-        num_rollouts: usize,
+        episodes: usize,
         seed: u64,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Vec<Vec<UnlockedLineSpec>>, OptError> {
-        self.validate()?;
-        let mut rng = SplitMix64::new(seed ^ 0x524C_504F);
-        let mut out: Vec<Vec<UnlockedLineSpec>> = Vec::with_capacity(num_rollouts * 2);
-        let mut seen: BTreeSet<Vec<(usize, u8, bool, bool, u32)>> = BTreeSet::new();
-        let max_steps = env.max_steps() as usize;
-
-        // Preserve spec order & TSP flag because materialization order affects Metro crossing depth
-        // and depot residual capacity assignment!
-        let signature = |g: &[UnlockedLineSpec]| -> Vec<(usize, u8, bool, bool, u32)> {
-            g.iter()
-                .map(|l| {
-                    (
-                        l.corridor_idx,
-                        l.mode as u8,
-                        l.dedicated_lane,
-                        l.tsp_enabled,
-                        l.peak_headway_s,
-                    )
-                })
-                .collect()
-        };
-
-        let is_cancelled = || cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false);
-
-        for r in 0..num_rollouts {
-            if is_cancelled() {
-                return Err(OptError::Cancelled);
-            }
-            let temp = if r == 0 {
+    ) -> Result<Vec<Genome>, OptError> {
+        let mut rng = SplitMix64::new(seed);
+        let mut designs = Vec::new();
+        for episode in 0..episodes {
+            let temperature = if episode == 0 {
                 0.0
             } else {
-                0.55 + 0.25 * (r as f32)
+                0.55 + 0.25 * episode as f32
             };
             let reset = env.reset();
-            let mut obs = reset.obs;
-            let mut mask = reset.action_mask;
-            let mut best_feasible: Option<(f64, Vec<UnlockedLineSpec>)> = None;
-            let mut highest_ridership_feasible: Option<(f32, Vec<UnlockedLineSpec>)> = None;
-
-            for _ in 0..max_steps {
-                if is_cancelled() {
+            let (mut obs, mut mask) = (reset.obs, reset.action_mask);
+            let mut best: Option<(f64, Genome)> = None;
+            let mut most_used: Option<(f32, Genome)> = None;
+            for _ in 0..env.max_steps() {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return Err(OptError::Cancelled);
                 }
-                let action = self.select_action(&obs, &mask, temp, &mut rng)?;
+                let action = self.select_action(&obs, &mask, temperature, &mut rng)?;
                 let step = env.step(action);
                 if step.is_feasible && step.within_budget {
-                    let cur_g = env.current_genome();
-                    if !cur_g.is_empty() {
-                        if best_feasible
-                            .as_ref()
-                            .map(|(sc, _)| step.score > *sc)
-                            .unwrap_or(true)
-                        {
-                            best_feasible = Some((step.score, cur_g.clone()));
-                        }
-                        let share = step.metrics.transit_share_pct;
-                        if highest_ridership_feasible
-                            .as_ref()
-                            .map(|(sh, _)| share > *sh)
-                            .unwrap_or(true)
-                        {
-                            highest_ridership_feasible = Some((share, cur_g));
-                        }
+                    let genome = env.current_genome();
+                    if best.as_ref().is_none_or(|(score, _)| step.score > *score) {
+                        best = Some((step.score, genome.clone()));
+                    }
+                    let share = step.metrics.transit_share_pct;
+                    if most_used.as_ref().is_none_or(|(most, _)| share > *most) {
+                        most_used = Some((share, genome.clone()));
                     }
                 }
-                obs = step.obs;
-                mask = step.action_mask;
+                (obs, mask) = (step.obs, step.action_mask);
                 if step.terminated || step.truncated {
                     break;
                 }
             }
-
-            for cand in [
-                best_feasible.map(|(_, g)| g),
-                highest_ridership_feasible.map(|(_, g)| g),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let sig = signature(&cand);
-                if seen.insert(sig) {
-                    out.push(cand);
-                }
-            }
+            designs.extend(best.map(|(_, genome)| genome));
+            designs.extend(most_used.map(|(_, genome)| genome));
         }
-        Ok(out)
+        Ok(designs)
     }
 }
 

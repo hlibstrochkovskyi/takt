@@ -1,35 +1,46 @@
+//! Network design as a sequential decision problem for reinforcement learning. It builds and
+//! scores networks exactly like the search, so what a policy learns applies there.
+
 use crate::config::{OptError, OptimizerConfig};
-use crate::corridors::{discover_candidate_corridors, precompute_depot_sites, CandidateCorridor};
-use crate::pareto::EvaluatedCandidate;
-use crate::solver::{
-    corridor_supports_mode, eval_network, extract_retained_base, materialize_network_mapped,
-    UnlockedLineSpec,
-};
-use core_types::{AccessMask, CityWorld, MetersXY, NodeId};
+use crate::corridors::CorridorRole;
+use crate::design::{Candidate, DesignSpace, Genome, LineSpec, Precision, MAX_PEAK_HEADWAY_S};
+use core_types::CityWorld;
 use demand_gen::DemandModel;
 use econ_model::EconomicsSummary;
 use serde::{Deserialize, Serialize};
-use sim_engine::{FastEvalContext, FastEvalMetrics, SimConfig};
-use std::sync::Arc;
-use transit_model::{
-    route_surface_edges, snap_to_road_node, ServiceProfile, TransitMode, TransitNetwork,
-    ValidationReport,
-};
+use sim_engine::{FastEvalMetrics, SimConfig};
+use std::borrow::Cow;
+use transit_model::TransitMode::{self, Brt, Bus, Metro, Tram};
+use transit_model::{TransitNetwork, ValidationReport};
 
-/// Top-K corridors exposed to the RL observation and action spaces.
+/// The most important corridors, the only ones that observations and actions refer to.
 pub const RL_TOP_CORRIDORS: usize = 6;
-/// Fixed observation vector dimension: 12 global state features + 6 corridors * 6 features = 48.
-pub const RL_OBS_DIM: usize = 12 + RL_TOP_CORRIDORS * 6;
-/// Fixed discrete action space dimension:
-///   0        : Finalize / Stop episode
-///   1..=24   : Set/Add corridor `c in 0..6` with mode `m in [Bus, Brt, Tram, Metro]`
-///   25       : Tighten headway on most crowded unlocked line (below mode max frequency)
-///   26       : Relax headway on least loaded unlocked line (below 1200s ceiling)
-///   27       : Toggle dedicated lane on highest-load unlocked Tram line
-///   28       : Prune lowest-ROI (or highest-CAPEX over-budget) unlocked line
-pub const RL_ACTION_DIM: usize = 1 + RL_TOP_CORRIDORS * 4 + 4;
+const CITY_FEATURES: usize = 12;
+const CORRIDOR_FEATURES: usize = 6;
+/// Values of an observation: the city as a whole, then each corridor.
+pub const RL_OBS_DIM: usize = CITY_FEATURES + RL_TOP_CORRIDORS * CORRIDOR_FEATURES;
 
-const MAX_NEW_LINES_NORM: f32 = 12.0;
+const MODES: [TransitMode; 4] = [Bus, Brt, Tram, Metro];
+
+/// Action 0 ends the episode. The following ones build or convert a line, four per corridor in
+/// the order of `MODES`. The last four change the present network.
+const FINISH: usize = 0;
+const FIRST_EDIT: usize = 1 + RL_TOP_CORRIDORS * MODES.len();
+/// Run the most crowded line more often.
+const MORE_SERVICE: usize = FIRST_EDIT;
+/// Run the emptiest line less often.
+const LESS_SERVICE: usize = FIRST_EDIT + 1;
+/// Separate the tracks of the busiest tram from the cars or give them back.
+const TOGGLE_LANE: usize = FIRST_EDIT + 2;
+/// Remove the line with the fewest passengers for its cost.
+const REMOVE: usize = FIRST_EDIT + 3;
+pub const RL_ACTION_DIM: usize = FIRST_EDIT + 4;
+
+const HEADWAY_STEP_S: u32 = 60;
+const INVALID_ACTION_REWARD: f64 = -0.5;
+/// Largest distance of a score from that of the empty network. Networks that break a rule would
+/// otherwise outweigh everything else that a policy learns.
+const MAX_GAIN: f64 = 10.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RlResetResponse {
@@ -56,210 +67,78 @@ pub struct RlStepResponse {
     pub validation: ValidationReport,
 }
 
-enum WorldRef<'a> {
-    Borrowed(&'a CityWorld),
-    Owned(Arc<CityWorld>),
-}
-
-impl<'a> WorldRef<'a> {
-    #[inline]
-    fn as_world(&self) -> &CityWorld {
-        match self {
-            WorldRef::Borrowed(w) => w,
-            WorldRef::Owned(w) => w.as_ref(),
-        }
-    }
-}
-
-/// Deterministic, Gymnasium-compatible MDP environment wrapping our Fast BPR + Batched RAPTOR
-/// evaluator, `econ-model`, and `Lock & Optimize` invariants.
+/// Deterministic environment with the interface of Gymnasium.
 pub struct TransitDesignEnv<'a> {
-    world: WorldRef<'a>,
-    retained_base: TransitNetwork,
-    corridors: Vec<CandidateCorridor>,
-    /// Precomputed feasibility `[Bus, Brt, Tram, Metro]` for each corridor (terrain + bidirectional road routing).
-    corridor_mode_routable: Vec<[bool; 4]>,
-    depot_sites: Vec<(f32, MetersXY)>,
-    fast_ctx: Arc<FastEvalContext>,
-    config: OptimizerConfig,
+    world: Cow<'a, CityWorld>,
+    space: Cow<'a, DesignSpace>,
+    /// Trips in reach of the first corridors relative to the largest value.
+    importance: Vec<f32>,
+    /// Network without new lines.
+    empty: Candidate,
+    present: Candidate,
     max_steps: u32,
-    /// Discount factor used for potential-based reward telescoping (default 1.0 = exact undiscounted episodic return).
+    /// Discount factor of the learning algorithm.
     gamma: f64,
-
-    // Cached baseline evaluation so `reset()` is O(1) without redundant RAPTOR runs!
-    base_eval: EvaluatedCandidate,
-
-    // Mutable episode state
-    step_idx: u32,
-    done: bool,
+    steps: u32,
     terminated: bool,
     truncated: bool,
-    genome: Vec<UnlockedLineSpec>,
-    spec_line_indices: Vec<Option<usize>>,
-    cur_eval: EvaluatedCandidate,
-    prev_score: f64,
-}
-
-fn check_corridor_mode_routable(
-    world: &CityWorld,
-    corr: &CandidateCorridor,
-    mode: TransitMode,
-) -> bool {
-    if !corridor_supports_mode(corr, mode) {
-        return false;
-    }
-    let waypoints = corr.build_waypoints_for_mode(mode);
-    if waypoints.len() < 2 {
-        return false;
-    }
-    if !mode.spec().uses_road_network {
-        return true;
-    }
-    let snap_mask = AccessMask::BUS | AccessMask::CAR | AccessMask::TRAM;
-    let stop_nodes: Vec<NodeId> = waypoints
-        .iter()
-        .map(|&xy| snap_to_road_node(world, xy, snap_mask))
-        .collect();
-    let mut rev_nodes = stop_nodes.clone();
-    rev_nodes.reverse();
-    route_surface_edges(world, mode, &stop_nodes).is_some()
-        && route_surface_edges(world, mode, &rev_nodes).is_some()
 }
 
 impl TransitDesignEnv<'static> {
     pub fn new(
         world: CityWorld,
         demand: &DemandModel,
-        base_network: &TransitNetwork,
-        sim_config: SimConfig,
-        measured_period_tt: Option<&[Vec<f32>]>,
-        config: OptimizerConfig,
+        network: &TransitNetwork,
+        sim_config: &SimConfig,
+        road_times: Option<&[Vec<f32>]>,
+        config: &OptimizerConfig,
         max_steps: u32,
     ) -> Result<Self, OptError> {
-        if config.allowed_modes.is_empty() {
-            return Err(OptError::InvalidConfig(
-                "at least one allowed mode is required".into(),
-            ));
-        }
-        base_network
-            .check_consistency(&world)
-            .map_err(|e| OptError::InvalidConfig(format!("inconsistent base network: {e}")))?;
-
-        let fare = if config.econ.include_farebox_revenue {
-            config.econ.fare_per_boarding_usd
-        } else {
-            0.0
-        };
-        let fast_ctx = Arc::new(
-            FastEvalContext::build_with_options(
-                &world,
-                demand,
-                sim_config,
-                measured_period_tt,
-                fare,
-                None,
-            )
-            .ok_or(OptError::Cancelled)?,
-        );
-
-        let corridors: Vec<CandidateCorridor> =
-            discover_candidate_corridors(&world, demand, RL_TOP_CORRIDORS.max(8))
-                .into_iter()
-                .filter(|c| c.role == crate::corridors::CorridorRole::Trunk)
-                .collect();
-        if corridors.is_empty() {
-            return Err(OptError::NoCorridors);
-        }
-        let depot_sites = precompute_depot_sites(&world, demand);
-        let retained_base = extract_retained_base(base_network);
-        Self::from_world_ref(
-            WorldRef::Owned(Arc::new(world)),
-            retained_base,
-            corridors,
-            depot_sites,
-            fast_ctx,
-            config,
-            max_steps,
-        )
+        let space = DesignSpace::prepare(
+            &world, demand, network, sim_config, road_times, config, None,
+        )?;
+        Self::build(Cow::Owned(world), Cow::Owned(space), max_steps)
     }
 }
 
 impl<'a> TransitDesignEnv<'a> {
-    /// Zero-copy constructor borrowing `world` and reusing an already-built `Arc<FastEvalContext>`,
-    /// corridors, and depot sites inside Hybrid RL + ALNS optimization.
-    pub(crate) fn from_precomputed_borrowed(
+    pub(crate) fn for_space(
         world: &'a CityWorld,
-        retained_base: TransitNetwork,
-        corridors: Vec<CandidateCorridor>,
-        depot_sites: Vec<(f32, MetersXY)>,
-        fast_ctx: Arc<FastEvalContext>,
-        config: OptimizerConfig,
+        space: &'a DesignSpace,
         max_steps: u32,
     ) -> Result<Self, OptError> {
-        Self::from_world_ref(
-            WorldRef::Borrowed(world),
-            retained_base,
-            corridors,
-            depot_sites,
-            fast_ctx,
-            config,
-            max_steps,
-        )
+        Self::build(Cow::Borrowed(world), Cow::Borrowed(space), max_steps)
     }
 
-    fn from_world_ref(
-        world: WorldRef<'a>,
-        retained_base: TransitNetwork,
-        corridors: Vec<CandidateCorridor>,
-        depot_sites: Vec<(f32, MetersXY)>,
-        fast_ctx: Arc<FastEvalContext>,
-        config: OptimizerConfig,
+    fn build(
+        world: Cow<'a, CityWorld>,
+        space: Cow<'a, DesignSpace>,
         max_steps: u32,
     ) -> Result<Self, OptError> {
-        let w = world.as_world();
-        let modes = [
-            TransitMode::Bus,
-            TransitMode::Brt,
-            TransitMode::Tram,
-            TransitMode::Metro,
-        ];
-        let corridor_mode_routable: Vec<[bool; 4]> = corridors
-            .iter()
-            .take(RL_TOP_CORRIDORS)
-            .map(|c| {
-                [
-                    check_corridor_mode_routable(w, c, modes[0]),
-                    check_corridor_mode_routable(w, c, modes[1]),
-                    check_corridor_mode_routable(w, c, modes[2]),
-                    check_corridor_mode_routable(w, c, modes[3]),
-                ]
-            })
+        let empty = space
+            .evaluate(&world, Genome::new(), Precision::Search)
+            .ok_or_else(|| OptError::InvalidConfig("the present network is broken".into()))?;
+        // Trunks come first in the list of corridors.
+        let first = space.corridors.iter().take(RL_TOP_CORRIDORS).enumerate();
+        let trips: Vec<f32> = first
+            .take_while(|(_, corridor)| corridor.role == CorridorRole::Trunk)
+            .map(|(c, _)| space.routes.demand_in_reach(c, &space.zone_trips))
             .collect();
-
-        let (init_net, _) =
-            materialize_network_mapped(w, &fast_ctx, &retained_base, &corridors, &depot_sites, &[]);
-        let base_eval = eval_network(w, &fast_ctx, &config, init_net);
-        let init_score = base_eval.score;
-
+        if trips.is_empty() {
+            return Err(OptError::NoCorridors);
+        }
+        let most = trips.iter().copied().fold(1.0, f32::max);
         Ok(Self {
             world,
-            retained_base,
-            corridors,
-            corridor_mode_routable,
-            depot_sites,
-            fast_ctx,
-            config,
+            space,
+            importance: trips.into_iter().map(|t| t / most).collect(),
+            present: empty.clone(),
+            empty,
             max_steps: max_steps.clamp(1, 32),
             gamma: 1.0,
-            cur_eval: base_eval.clone(),
-            base_eval,
-            step_idx: 0,
-            done: false,
+            steps: 0,
             terminated: false,
             truncated: false,
-            genome: Vec::new(),
-            spec_line_indices: Vec::new(),
-            prev_score: init_score,
         })
     }
 
@@ -268,413 +147,214 @@ impl<'a> TransitDesignEnv<'a> {
     }
 
     pub fn set_gamma(&mut self, gamma: f64) {
-        if gamma.is_finite() && gamma > 0.0 && gamma <= 1.0 {
+        if gamma > 0.0 && gamma <= 1.0 {
             self.gamma = gamma;
         }
     }
 
-    /// Resets the environment to the cached locked/retained baseline network in O(1).
     pub fn reset(&mut self) -> RlResetResponse {
-        self.step_idx = 0;
-        self.done = false;
+        self.steps = 0;
         self.terminated = false;
         self.truncated = false;
-        self.genome.clear();
-        self.spec_line_indices.clear();
-        self.cur_eval = self.base_eval.clone();
-        self.prev_score = self.base_eval.score;
+        self.present = self.empty.clone();
         RlResetResponse {
             obs: self.encode_observation(),
             action_mask: self.action_mask(),
             obs_dim: RL_OBS_DIM,
             action_dim: RL_ACTION_DIM,
-            baseline_score: self.prev_score,
-        }
-    }
-
-    fn line_load_factor(&self, gi: usize, default: f32) -> f32 {
-        self.spec_line_indices
-            .get(gi)
-            .copied()
-            .flatten()
-            .and_then(|li| self.cur_eval.fast_metrics.line_ridership.get(li))
-            .map(|r| r.peak_load_factor)
-            .unwrap_or(default)
-    }
-
-    fn line_boardings(&self, gi: usize) -> f64 {
-        self.spec_line_indices
-            .get(gi)
-            .copied()
-            .flatten()
-            .and_then(|li| self.cur_eval.fast_metrics.line_ridership.get(li))
-            .map(|r| r.daily_boardings as f64)
-            .unwrap_or(0.0)
-    }
-
-    fn line_capex_m(&self, gi: usize) -> f64 {
-        self.spec_line_indices
-            .get(gi)
-            .copied()
-            .flatten()
-            .and_then(|li| self.cur_eval.economics.lines.get(li))
-            .map(|l| l.total_capex_m)
-            .unwrap_or(0.0)
-    }
-
-    fn line_annualized_cost_m(&self, gi: usize) -> f64 {
-        self.spec_line_indices
-            .get(gi)
-            .copied()
-            .flatten()
-            .and_then(|li| self.cur_eval.economics.lines.get(li))
-            .map(|l| l.annual_opex_m + 0.05 * l.total_capex_m)
-            .unwrap_or(1.0)
-            .max(0.1)
-    }
-
-    // Shared deterministic action target selectors (identical between `action_mask` and `step`!)
-
-    fn select_tighten_target(&self) -> Option<usize> {
-        self.genome
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| l.peak_headway_s > l.mode.spec().min_headway_s)
-            .max_by(|&(a, la_spec), &(b, lb_spec)| {
-                let la = self.line_load_factor(a, 0.0);
-                let lb = self.line_load_factor(b, 0.0);
-                la.total_cmp(&lb)
-                    .then_with(|| lb_spec.corridor_idx.cmp(&la_spec.corridor_idx))
-            })
-            .map(|(idx, _)| idx)
-    }
-
-    fn select_relax_target(&self) -> Option<usize> {
-        self.genome
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| l.peak_headway_s < 1200)
-            .min_by(|&(a, la_spec), &(b, lb_spec)| {
-                let la = self.line_load_factor(a, 1.0);
-                let lb = self.line_load_factor(b, 1.0);
-                la.total_cmp(&lb)
-                    .then_with(|| la_spec.corridor_idx.cmp(&lb_spec.corridor_idx))
-            })
-            .map(|(idx, _)| idx)
-    }
-
-    fn select_toggle_ded_target(&self) -> Option<usize> {
-        self.genome
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| l.mode == TransitMode::Tram)
-            .max_by(|&(a, la_spec), &(b, lb_spec)| {
-                let la = self.line_load_factor(a, 0.0);
-                let lb = self.line_load_factor(b, 0.0);
-                la.total_cmp(&lb)
-                    .then_with(|| lb_spec.corridor_idx.cmp(&la_spec.corridor_idx))
-            })
-            .map(|(idx, _)| idx)
-    }
-
-    fn select_prune_target(&self) -> Option<usize> {
-        if self.genome.is_empty() {
-            return None;
-        }
-        if !self.cur_eval.within_budget {
-            (0..self.genome.len()).max_by(|&a, &b| {
-                self.line_capex_m(a)
-                    .total_cmp(&self.line_capex_m(b))
-                    .then_with(|| {
-                        self.genome[b]
-                            .corridor_idx
-                            .cmp(&self.genome[a].corridor_idx)
-                    })
-            })
-        } else {
-            (0..self.genome.len()).min_by(|&a, &b| {
-                let roi_a = self.line_boardings(a) / self.line_annualized_cost_m(a);
-                let roi_b = self.line_boardings(b) / self.line_annualized_cost_m(b);
-                roi_a.total_cmp(&roi_b).then_with(|| {
-                    self.genome[a]
-                        .corridor_idx
-                        .cmp(&self.genome[b].corridor_idx)
-                })
-            })
-        }
-    }
-
-    /// Returns the valid-action boolean mask (`len == RL_ACTION_DIM`) enforcing allowed modes,
-    /// bidirectional road reachability, terrain feasibility, headway limits, max new lines,
-    /// and locked-line integrity.
-    pub fn action_mask(&self) -> Vec<bool> {
-        let mut mask = vec![false; RL_ACTION_DIM];
-        if self.done {
-            return mask;
-        }
-
-        let modes = [
-            TransitMode::Bus,
-            TransitMode::Brt,
-            TransitMode::Tram,
-            TransitMode::Metro,
-        ];
-        let max_new = self.config.max_new_lines.min(12);
-        let top_c = self.corridor_mode_routable.len().min(RL_TOP_CORRIDORS);
-
-        for c in 0..top_c {
-            let existing = self.genome.iter().find(|l| l.corridor_idx == c);
-            let can_add_new = self.genome.len() < max_new;
-            for (mi, &m) in modes.iter().enumerate() {
-                let a = 1 + c * 4 + mi;
-                if !self.config.allowed_modes.contains(&m) {
-                    continue;
-                }
-                if !self.corridor_mode_routable[c][mi] {
-                    continue;
-                }
-                match existing {
-                    Some(line) if line.mode == m => {
-                        // Already this exact mode on this corridor: mask as no-op
-                        mask[a] = false;
-                    }
-                    Some(_) => {
-                        mask[a] = true;
-                    }
-                    None => {
-                        mask[a] = can_add_new;
-                    }
-                }
-            }
-        }
-
-        mask[25] = self.select_tighten_target().is_some();
-        mask[26] = self.select_relax_target().is_some();
-        mask[27] = self.select_toggle_ded_target().is_some();
-        mask[28] = self.select_prune_target().is_some();
-
-        // Allow Finalize/Stop when current state is valid & within budget,
-        // or as fallback if no edit/repair action is available.
-        let any_edit = mask[1..].iter().any(|&ok| ok);
-        mask[0] = (self.cur_eval.is_feasible && self.cur_eval.within_budget) || !any_edit;
-
-        mask
-    }
-
-    /// Encodes the stationary normalized 48-dim observation vector for neural policies.
-    pub fn encode_observation(&self) -> Vec<f32> {
-        let mut obs = vec![0.0f32; RL_OBS_DIM];
-        let base_t = self.fast_ctx.baseline().avg_travel_time_min.max(5.0);
-        let m = &self.cur_eval.fast_metrics;
-        let e = &self.cur_eval.economics;
-
-        obs[0] = (base_t / 60.0).clamp(0.0, 2.0);
-        obs[1] = (m.avg_travel_time_min / base_t).clamp(0.0, 2.0);
-        obs[2] = (m.p90_travel_time_min / (base_t * 2.0)).clamp(0.0, 2.0);
-        obs[3] = (m.transit_share_pct / 100.0).clamp(0.0, 1.0);
-        obs[4] = (m.car_share_pct / 100.0).clamp(0.0, 1.0);
-        obs[5] = (e.capex_utilization_pct as f32 / 100.0).clamp(0.0, 2.0);
-        obs[6] = (e.opex_utilization_pct as f32 / 100.0).clamp(0.0, 2.0);
-        obs[7] = m.peak_crowding_ratio.clamp(0.0, 2.5) / 2.5;
-        obs[8] = ((e.annual_co2_saved_tons as f32) / 50_000.0).clamp(-1.0, 2.0);
-        // Fixed constant denominator so observation scale is invariant across train & deploy
-        obs[9] = (self.genome.len() as f32 / MAX_NEW_LINES_NORM).clamp(0.0, 1.0);
-        obs[10] = (self.step_idx as f32 / self.max_steps.max(1) as f32).clamp(0.0, 1.0);
-        obs[11] = if self.cur_eval.is_feasible && self.cur_eval.within_budget {
-            1.0
-        } else {
-            -1.0
-        };
-
-        let max_dem = self
-            .corridors
-            .first()
-            .map(|c| c.daily_demand_score)
-            .unwrap_or(1.0)
-            .max(1.0);
-
-        for c in 0..self.corridors.len().min(RL_TOP_CORRIDORS) {
-            let off = 12 + c * 6;
-            let corr = &self.corridors[c];
-            obs[off] = (corr.daily_demand_score / max_dem).clamp(0.0, 1.0);
-            obs[off + 1] = (corr.length_m / 10_000.0).clamp(0.0, 2.0);
-            obs[off + 2] = (corr.approx_max_grade_pct / 10.0).clamp(0.0, 2.0);
-            if let Some((gi, line)) = self
-                .genome
-                .iter()
-                .enumerate()
-                .find(|(_, l)| l.corridor_idx == c)
-            {
-                obs[off + 3] = match line.mode {
-                    TransitMode::Bus => 0.25,
-                    TransitMode::Brt => 0.50,
-                    TransitMode::Tram if !line.dedicated_lane => 0.65,
-                    TransitMode::Tram => 0.80,
-                    TransitMode::Metro => 1.00,
-                };
-                obs[off + 4] = (line.peak_headway_s as f32 / 1200.0).clamp(0.0, 1.5);
-                let load = self.line_load_factor(gi, 0.0);
-                obs[off + 5] = (load / 1.5).clamp(0.0, 2.0);
-            }
-        }
-        obs
-    }
-
-    #[inline]
-    fn potential(&self, score: f64) -> f64 {
-        (score - self.base_eval.score) / 100.0
-    }
-
-    /// Executes one discrete action `0..RL_ACTION_DIM`, re-evaluates via Fast BPR+RAPTOR + Econ,
-    /// and returns exact telescoping potential-difference reward (impossible to farm via loops!).
-    pub fn step(&mut self, action: usize) -> RlStepResponse {
-        if self.done {
-            return RlStepResponse {
-                obs: self.encode_observation(),
-                action_mask: vec![false; RL_ACTION_DIM],
-                reward: 0.0,
-                terminated: self.terminated,
-                truncated: self.truncated,
-                score: self.cur_eval.score,
-                is_feasible: self.cur_eval.is_feasible,
-                within_budget: self.cur_eval.within_budget,
-                step_index: self.step_idx,
-                metrics: self.cur_eval.fast_metrics.clone(),
-                economics: self.cur_eval.economics.clone(),
-                validation: self.cur_eval.validation.clone(),
-            };
-        }
-
-        let mask = self.action_mask();
-        let valid = action < RL_ACTION_DIM && mask[action];
-        self.step_idx += 1;
-
-        if !valid {
-            // Invalid action penalty without mutating design state
-            let truncated = self.step_idx >= self.max_steps;
-            if truncated {
-                self.done = true;
-                self.truncated = true;
-            }
-            return RlStepResponse {
-                obs: self.encode_observation(),
-                action_mask: self.action_mask(),
-                reward: -0.5,
-                terminated: false,
-                truncated,
-                score: self.cur_eval.score,
-                is_feasible: self.cur_eval.is_feasible,
-                within_budget: self.cur_eval.within_budget,
-                step_index: self.step_idx,
-                metrics: self.cur_eval.fast_metrics.clone(),
-                economics: self.cur_eval.economics.clone(),
-                validation: self.cur_eval.validation.clone(),
-            };
-        }
-
-        let mut terminated = false;
-        let prev_genome = self.genome.clone();
-
-        if action == 0 {
-            terminated = true;
-        } else if (1..=RL_TOP_CORRIDORS * 4).contains(&action) {
-            let rel = action - 1;
-            let c_idx = rel / 4;
-            let mode = match rel % 4 {
-                0 => TransitMode::Bus,
-                1 => TransitMode::Brt,
-                2 => TransitMode::Tram,
-                _ => TransitMode::Metro,
-            };
-            if let Some(existing) = self.genome.iter_mut().find(|l| l.corridor_idx == c_idx) {
-                existing.mode = mode;
-                existing.dedicated_lane = matches!(mode, TransitMode::Brt | TransitMode::Tram);
-                existing.tsp_enabled = matches!(mode, TransitMode::Brt | TransitMode::Tram);
-                existing.peak_headway_s = ServiceProfile::default_for(mode).peak_headway_s;
-            } else {
-                self.genome.push(UnlockedLineSpec {
-                    corridor_idx: c_idx,
-                    mode,
-                    dedicated_lane: matches!(mode, TransitMode::Brt | TransitMode::Tram),
-                    tsp_enabled: matches!(mode, TransitMode::Brt | TransitMode::Tram),
-                    peak_headway_s: ServiceProfile::default_for(mode).peak_headway_s,
-                });
-            }
-        } else if action == 25 {
-            if let Some(target) = self.select_tighten_target() {
-                let min_hw = self.genome[target].mode.spec().min_headway_s;
-                self.genome[target].peak_headway_s = self.genome[target]
-                    .peak_headway_s
-                    .saturating_sub(60)
-                    .max(min_hw);
-            }
-        } else if action == 26 {
-            if let Some(target) = self.select_relax_target() {
-                self.genome[target].peak_headway_s =
-                    (self.genome[target].peak_headway_s + 60).min(1200);
-            }
-        } else if action == 27 {
-            if let Some(target) = self.select_toggle_ded_target() {
-                self.genome[target].dedicated_lane = !self.genome[target].dedicated_lane;
-            }
-        } else if action == 28 {
-            if let Some(drop_idx) = self.select_prune_target() {
-                self.genome.remove(drop_idx);
-            }
-        }
-
-        if !terminated {
-            let w = self.world.as_world();
-            let (net, spec_map) = materialize_network_mapped(
-                w,
-                &self.fast_ctx,
-                &self.retained_base,
-                &self.corridors,
-                &self.depot_sites,
-                &self.genome,
-            );
-            // Never retain phantom unbuildable specs if materialization failed
-            if spec_map.iter().any(|m| m.is_none()) {
-                self.genome = prev_genome;
-            } else {
-                self.spec_line_indices = spec_map;
-                self.cur_eval = eval_network(w, &self.fast_ctx, &self.config, net);
-            }
-        }
-
-        let new_score = self.cur_eval.score;
-        // Exact discount-consistent potential difference: sum_{t=0}^{T-1} gamma^t r_t = gamma^T phi(s_T).
-        // Any cycle A -> B -> A yields 0.0 net return (or strictly negative if suboptimal), eliminating reward farming!
-        let reward = self.gamma * self.potential(new_score) - self.potential(self.prev_score);
-        self.prev_score = new_score;
-        let truncated = !terminated && self.step_idx >= self.max_steps;
-        if terminated || truncated {
-            self.done = true;
-            self.terminated = terminated;
-            self.truncated = truncated;
-        }
-
-        RlStepResponse {
-            obs: self.encode_observation(),
-            action_mask: self.action_mask(),
-            reward,
-            terminated,
-            truncated,
-            score: new_score,
-            is_feasible: self.cur_eval.is_feasible,
-            within_budget: self.cur_eval.within_budget,
-            step_index: self.step_idx,
-            metrics: self.cur_eval.fast_metrics.clone(),
-            economics: self.cur_eval.economics.clone(),
-            validation: self.cur_eval.validation.clone(),
+            baseline_score: self.score(&self.empty),
         }
     }
 
     pub fn current_network(&self) -> &TransitNetwork {
-        &self.cur_eval.network
+        &self.present.network
     }
 
-    pub(crate) fn current_genome(&self) -> Vec<UnlockedLineSpec> {
-        self.genome.clone()
+    pub(crate) fn current_genome(&self) -> &Genome {
+        &self.present.genome
+    }
+
+    fn score(&self, candidate: &Candidate) -> f64 {
+        candidate.score(&self.space.config.weights)
+    }
+
+    /// Gain over the empty network. Rewards are its differences, so they add up to the gain of
+    /// the final network and no detour pays off (Ng et al. 1999).
+    fn potential(&self) -> f64 {
+        let gain = self.score(&self.present) - self.score(&self.empty);
+        gain.clamp(-MAX_GAIN, MAX_GAIN)
+    }
+
+    /// Line of the present network with the largest value among those that pass the filter.
+    fn line_with_most(
+        &self,
+        filter: impl Fn(&LineSpec) -> bool,
+        value: impl Fn(usize) -> f64,
+    ) -> Option<usize> {
+        let lines = self.present.genome.iter().enumerate();
+        lines
+            .filter(|(_, line)| filter(line))
+            .map(|(i, _)| i)
+            .max_by(|&a, &b| value(a).total_cmp(&value(b)).then(b.cmp(&a)))
+    }
+
+    /// The line that an edit changes, `None` if it does not apply.
+    fn target(&self, edit: usize) -> Option<usize> {
+        let load = |i: usize| self.present.peak_load(&self.space, i) as f64;
+        match edit {
+            MORE_SERVICE => {
+                let slower = |l: &LineSpec| l.peak_headway_s > l.mode.spec().min_headway_s;
+                self.line_with_most(slower, load)
+            }
+            LESS_SERVICE => {
+                self.line_with_most(|l| l.peak_headway_s < MAX_PEAK_HEADWAY_S, |i| -load(i))
+            }
+            TOGGLE_LANE => self.line_with_most(|l| l.mode == Tram, load),
+            REMOVE if self.present.economics.within_budget => self.line_with_most(
+                |_| true,
+                |i| {
+                    let riders = self.present.riders(&self.space, i) as f64;
+                    -riders / self.present.annual_cost_m(&self.space, i)
+                },
+            ),
+            REMOVE => self.line_with_most(|_| true, |i| self.present.annual_cost_m(&self.space, i)),
+            _ => None,
+        }
+    }
+
+    /// The network after an action, `None` if the action is not possible.
+    fn change(&self, action: usize) -> Option<Genome> {
+        let mut genome = self.present.genome.clone();
+        if action >= FIRST_EDIT {
+            let line = self.target(action)?;
+            let spec = &mut genome[line];
+            let headway = spec.peak_headway_s;
+            match action {
+                MORE_SERVICE => {
+                    let shortest = spec.mode.spec().min_headway_s;
+                    spec.peak_headway_s = headway.saturating_sub(HEADWAY_STEP_S).max(shortest);
+                }
+                LESS_SERVICE => {
+                    spec.peak_headway_s = (headway + HEADWAY_STEP_S).min(MAX_PEAK_HEADWAY_S);
+                }
+                TOGGLE_LANE => spec.own_lane = !spec.own_lane,
+                _ => {
+                    genome.remove(line);
+                }
+            }
+            return Some(genome);
+        }
+        let build = action.checked_sub(1)?;
+        let (corridor, mode) = (build / MODES.len(), MODES[build % MODES.len()]);
+        let known = corridor < self.importance.len();
+        if !known || !self.space.allows(mode) || !self.space.routes.supports(corridor, mode) {
+            return None;
+        }
+        let new = LineSpec::new(corridor, mode);
+        match genome.iter().position(|line| line.corridor == corridor) {
+            Some(i) if genome[i].mode == mode => return None,
+            Some(i) => genome[i] = new,
+            None if genome.len() < self.space.config.max_new_lines => genome.push(new),
+            None => return None,
+        }
+        Some(genome)
+    }
+
+    /// Actions that are possible. An episode can only end with a network that can be built, or if
+    /// nothing else is left.
+    pub fn action_mask(&self) -> Vec<bool> {
+        if self.terminated || self.truncated {
+            return vec![false; RL_ACTION_DIM];
+        }
+        let mut mask: Vec<bool> = (0..RL_ACTION_DIM)
+            .map(|action| self.change(action).is_some())
+            .collect();
+        mask[FINISH] = self.present.is_valid() || !mask.contains(&true);
+        mask
+    }
+
+    pub fn encode_observation(&self) -> Vec<f32> {
+        let (metrics, economics) = (&self.present.metrics, &self.present.economics);
+        let genome = &self.present.genome;
+        let usual_min = self.empty.metrics.avg_travel_time_min.max(5.0);
+        let share = |pct: f64| (pct as f32 / 100.0).clamp(0.0, 2.0);
+        let mut obs = vec![
+            (usual_min / 60.0).min(2.0),
+            (metrics.avg_travel_time_min / usual_min).min(2.0),
+            (metrics.p90_travel_time_min / (2.0 * usual_min)).min(2.0),
+            metrics.transit_share_pct / 100.0,
+            metrics.car_share_pct / 100.0,
+            share(economics.capex_utilization_pct),
+            share(economics.opex_utilization_pct),
+            metrics.peak_crowding_ratio.min(2.5) / 2.5,
+            (economics.annual_co2_saved_tons as f32 / 50_000.0).clamp(-1.0, 2.0),
+            (genome.len() as f32 / 12.0).min(1.0),
+            self.steps as f32 / self.max_steps as f32,
+            if self.present.is_valid() { 1.0 } else { -1.0 },
+        ];
+        for (c, &importance) in self.importance.iter().enumerate() {
+            let corridor = &self.space.corridors[c];
+            obs.extend([
+                importance,
+                (corridor.length_m / 10_000.0).min(2.0),
+                (corridor.max_grade_pct / 10.0).min(2.0),
+            ]);
+            let line = genome.iter().position(|line| line.corridor == c);
+            obs.extend(line.map_or([0.0; 3], |i| {
+                let mode = match genome[i].mode {
+                    Bus => 0.25,
+                    Brt => 0.5,
+                    Tram if !genome[i].own_lane => 0.65,
+                    Tram => 0.8,
+                    Metro => 1.0,
+                };
+                let load = self.present.peak_load(&self.space, i);
+                [
+                    mode,
+                    genome[i].peak_headway_s as f32 / 1200.0,
+                    (load / 1.5).min(2.0),
+                ]
+            }));
+        }
+        obs.resize(RL_OBS_DIM, 0.0);
+        obs
+    }
+
+    pub fn step(&mut self, action: usize) -> RlStepResponse {
+        if self.terminated || self.truncated {
+            return self.respond(0.0);
+        }
+        let possible = self.action_mask().get(action) == Some(&true);
+        let before = self.potential();
+        self.steps += 1;
+        self.terminated = possible && action == FINISH;
+        self.truncated = !self.terminated && self.steps >= self.max_steps;
+        if !possible {
+            return self.respond(INVALID_ACTION_REWARD);
+        }
+        if let Some(genome) = self.change(action) {
+            // Lines that cannot be built leave the network as it is.
+            if let Some(next) = self.space.evaluate(&self.world, genome, Precision::Search) {
+                self.present = next;
+            }
+        }
+        self.respond(self.gamma * self.potential() - before)
+    }
+
+    fn respond(&self, reward: f64) -> RlStepResponse {
+        RlStepResponse {
+            obs: self.encode_observation(),
+            action_mask: self.action_mask(),
+            reward,
+            terminated: self.terminated,
+            truncated: self.truncated,
+            score: self.score(&self.present),
+            is_feasible: self.present.validation.error_count == 0,
+            within_budget: self.present.economics.within_budget,
+            step_index: self.steps,
+            metrics: self.present.metrics.clone(),
+            economics: self.present.economics.clone(),
+            validation: self.present.validation.clone(),
+        }
     }
 }

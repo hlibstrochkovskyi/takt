@@ -383,12 +383,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None,
                 );
                 let flows = fast_ctx.car_desire_flows();
-                let (corrs, hubs) = transit_opt::corridors::discover_candidate_corridors_with_flows(
-                    &world,
-                    &dem,
-                    Some(&flows),
-                    128,
-                );
+                let (corrs, hubs) =
+                    transit_opt::discover_corridors(&world, &dem, Some(&flows), 128);
                 println!("Discovered hubs ({}):", hubs.len());
                 for (hi, h) in hubs.iter().enumerate() {
                     let ll = world.meta.proj.to_lon_lat(*h);
@@ -414,7 +410,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ) = (0u32, 0u32, 0u32, 0u32, 0u32);
                     let mut min_rs = Vec::new();
                     for c in &corrs {
-                        if !transit_opt::corridors::corridor_role_allows_mode(c.role, mode) {
+                        if !c.role.allows(mode) {
                             role_skip += 1;
                             continue;
                         }
@@ -617,12 +613,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if point_queues {"point queues"} else {"spillback"},r.metrics.completed_trips(),
                     r.metrics.total_trips,r.metrics.active_at_midnight,r.metrics.deferred_trips,r.metrics.unreachable_trips);
             }
-            let res = transit_opt::optimize_transit_network_with_policy(
-                &world,
-                &demand,
-                &base,
-                sim_cfg.clone(),
-                reference.as_ref().map(|r| r.period_road_tt.as_slice()),
+            let res = transit_opt::optimize_transit_network(
+                &transit_opt::Problem {
+                    world: &world,
+                    demand: &demand,
+                    network: &base,
+                    sim_config: &sim_cfg,
+                    road_times: reference.as_ref().map(|r| r.period_road_tt.as_slice()),
+                },
                 &opt_cfg,
                 loaded_policy.as_ref(),
                 None,
@@ -889,12 +887,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let empty_net = transit_model::TransitNetwork::default();
             let t_opt = Instant::now();
-            let opt_res = transit_opt::optimize_transit_network_with_policy(
-                &world,
-                &demand,
-                &empty_net,
-                sim_cfg.clone(),
-                Some(&base_sim.period_road_tt),
+            let opt_res = transit_opt::optimize_transit_network(
+                &transit_opt::Problem {
+                    world: &world,
+                    demand: &demand,
+                    network: &empty_net,
+                    sim_config: &sim_cfg,
+                    road_times: Some(&base_sim.period_road_tt),
+                },
                 &opt_cfg,
                 None,
                 None,
@@ -1077,9 +1077,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 world,
                 &demand,
                 &base,
-                sim_engine::SimConfig::default(),
+                &sim_engine::SimConfig::default(),
                 None,
-                opt_cfg,
+                &opt_cfg,
                 max_steps,
             )?;
             env.set_gamma(gamma);

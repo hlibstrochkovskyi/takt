@@ -11,26 +11,26 @@ pub enum OptError {
     Cancelled,
     #[error("invalid optimizer configuration: {0}")]
     InvalidConfig(String),
-    #[error("no candidate demand corridors found in active city")]
+    #[error("no corridor for a line was found in this city")]
     NoCorridors,
-    #[error("no feasible within-budget solution found: {0}")]
+    #[error("no network keeps the rules and the budget: {0}")]
     NoFeasibleSolution(String),
-    #[error("lock integrity violation: {0}")]
-    LockIntegrityViolation(String),
+    #[error("simulation failed: {0}")]
+    Simulation(String),
 }
 
-/// Customizable user objective weights (`>= 0.0`, normalized internally).
+/// Importance of the goals, scaled to a sum of one. All goals are measured in percent of the
+/// city without transit.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ObjectiveWeights {
-    /// Minimize citywide average travel time.
+    /// Time, comfort and money that travellers save.
     pub travel_time: f64,
-    /// Maximize public transit mode share (%).
+    /// Share of trips by transit.
     pub transit_share: f64,
-    /// Minimize total 20–30 year Net NPV cost (CAPEX + net OPEX).
+    /// Low net cost of investment and operation.
     pub npv_cost: f64,
-    /// Minimize P90 travel time (spatial equity for outer neighborhoods).
+    /// Savings of the worst-off tenth.
     pub equity_p90: f64,
-    /// Maximize annual CO2 savings vs car baseline.
     pub co2_reduction: f64,
 }
 
@@ -71,13 +71,13 @@ impl ObjectiveWeights {
 pub struct OptimizerConfig {
     pub econ: EconConfig,
     pub weights: ObjectiveWeights,
-    /// Modes the optimizer is allowed to propose for NEW unlocked lines.
+    /// Modes of the new lines.
     pub allowed_modes: Vec<TransitMode>,
-    /// Maximum number of NEW unlocked lines to add on top of locked lines.
+    /// Largest number of lines to add to the retained ones.
     pub max_new_lines: usize,
-    /// Number of ALNS search iterations after hierarchical seed synthesis.
+    /// Iterations of the search. Each evaluates up to four networks.
     pub max_iterations: u32,
-    /// Target number of diverse Pareto alternatives to return (typically 3–5).
+    /// Number of alternatives to return, fewer if they would hardly differ.
     pub pareto_count: usize,
     pub seed: u64,
 }
@@ -101,7 +101,7 @@ impl Default for OptimizerConfig {
     }
 }
 
-/// Lightweight read-only line geometry streamed during optimization for Live Evolution preview.
+/// Line of the best network so far, for a preview during the search.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewLine {
     pub name: String,
@@ -119,14 +119,14 @@ pub struct OptimizerProgress {
     pub best_score: f64,
     pub fraction: f32,
     pub message: String,
-    /// Optional throttled snapshot of the current best network for Live Evolution map rendering.
+    /// The best network so far.
     #[serde(default)]
     pub preview_lines: Option<Vec<PreviewLine>>,
 }
 
 pub type OptProgressSink = Arc<dyn Fn(OptimizerProgress) + Send + Sync>;
 
-/// One Pareto-optimal transit network alternative presented to the user.
+/// One of the proposed networks. No other one beats it in every respect.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParetoAlternative {
     pub id: u32,
@@ -139,6 +139,26 @@ pub struct ParetoAlternative {
     pub fast_metrics: FastEvalMetrics,
     pub economics: EconomicsSummary,
     pub validation: ValidationReport,
+    /// Result of the full simulation, if it was requested.
+    #[serde(default)]
+    pub simulated: Option<SimulatedOutcome>,
+}
+
+/// Outcome of a full simulation compared with one without transit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimulatedOutcome {
+    pub transit_share_pct: f32,
+    pub car_share_pct: f32,
+    /// Change for trips that were completed in both simulations.
+    pub avg_time_change_min: f32,
+    pub p90_time_change_min: f32,
+    pub car_vkt_change_km: f64,
+    pub avg_car_speed_kmh: f32,
+    pub peak_crowding_ratio: f32,
+    pub denied_boardings: u32,
+    /// Distance of the simulation from a user equilibrium.
+    pub relative_gap: f32,
+    pub economics: EconomicsSummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,7 +171,7 @@ pub struct OptimizationResult {
     pub alternatives: Vec<ParetoAlternative>,
 }
 
-/// Quantitative A/B comparison between Scenario B (candidate) and Scenario A (pinned baseline).
+/// Comparison of a scenario with the pinned one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScenarioDiff {
     pub baseline_name: String,
@@ -168,7 +188,7 @@ pub struct ScenarioDiff {
     pub delta_annual_opex_m: f64,
     pub delta_npv_net_m: f64,
     pub delta_annual_co2_saved_tons: f64,
-    /// True if population or demand brushes changed between Scenario A and Scenario B.
+    /// True if the population or its distribution differs between the scenarios.
     #[serde(default)]
     pub demand_changed: bool,
 }

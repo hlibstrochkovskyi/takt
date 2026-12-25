@@ -22,8 +22,8 @@ use transit_model::{
     TunnelRegime, ValidationReport,
 };
 use transit_opt::{
-    optimize_transit_network_with_policy, MlpPolicy, ObjectiveWeights, OptimizerConfig,
-    OptimizerProgress, PolicySummary, ScenarioDiff,
+    optimize_transit_network, MlpPolicy, ObjectiveWeights, OptimizerConfig, OptimizerProgress,
+    PolicySummary, Problem, ScenarioDiff,
 };
 use uuid::Uuid;
 
@@ -2062,12 +2062,14 @@ pub async fn run_optimizer_cmd(
             opt_sim_cfg.cordon_toll_usd = req.cordon_toll_usd.clamp(0.0, 40.0);
         }
 
-        optimize_transit_network_with_policy(
-            &world_bg,
-            &demand,
-            &base_net,
-            opt_sim_cfg,
-            tt_opt,
+        optimize_transit_network(
+            &Problem {
+                world: &world_bg,
+                demand: &demand,
+                network: &base_net,
+                sim_config: &opt_sim_cfg,
+                road_times: tt_opt,
+            },
             &opt_cfg,
             active_policy.as_deref(),
             Some(&cancel),
@@ -3144,12 +3146,14 @@ mod e2e_tests {
 
         let preview_emits = Arc::new(AtomicUsize::new(0));
         let preview_counter = Arc::clone(&preview_emits);
-        let opt_res = optimize_transit_network_with_policy(
-            &world,
-            &base_demand,
-            &net,
-            cordon_sim_cfg.clone(),
-            Some(&sim_base.period_road_tt),
+        let opt_res = optimize_transit_network(
+            &Problem {
+                world: &world,
+                demand: &base_demand,
+                network: &net,
+                sim_config: &cordon_sim_cfg,
+                road_times: Some(&sim_base.period_road_tt),
+            },
             &OptimizerConfig {
                 max_new_lines: 4,
                 max_iterations: 16,
