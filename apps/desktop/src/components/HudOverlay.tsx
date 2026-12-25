@@ -23,7 +23,7 @@ import { useShallow } from "zustand/react/shallow";
 import type { DemandBrushKind, EditorTool, TransitMode } from "../ipc/types";
 import { useAppStore } from "../store/appStore";
 import { formatUsdM } from "../utils/format";
-import { CityCatalogContent, CitySwitcher } from "./CitySwitcher";
+import { CityCatalog, CitySwitcher } from "./CitySwitcher";
 import { PlaceSearch } from "./PlaceSearch";
 import { CrossSectionPanel } from "./CrossSectionPanel";
 import { OptimizerDock } from "./OptimizerDock";
@@ -997,7 +997,7 @@ export function HudOverlay() {
               <div className="mb-2.5 border-b border-white/[0.07] pb-2">
                 <div className="text-[12px] font-semibold text-[var(--takt-text)]">Open City</div>
               </div>
-              <CityCatalogContent />
+              <CityCatalog />
             </div>
           ) : (
             <aside className="takt-panel pointer-events-auto flex max-h-full w-[268px] flex-col gap-3 overflow-y-auto rounded-[8px] p-3">
