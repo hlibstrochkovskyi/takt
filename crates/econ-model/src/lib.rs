@@ -73,6 +73,9 @@ pub struct LineEconBreakdown {
     pub total_capex_m: f64,
     pub annual_veh_km: f64,
     pub annual_opex_m: f64,
+    /// Part of the operating cost that grows with the number of departures.
+    #[serde(default)]
+    pub annual_running_m: f64,
     pub annual_co2_tons: f64,
 }
 
@@ -117,6 +120,13 @@ pub fn pv_annuity_factor(years: u32, discount_rate: f64) -> f64 {
     } else {
         (1.0 - (1.0 + r).powf(-n)) / r
     }
+}
+
+/// Annual cost of the vehicles and their operation in million USD, which is proportional to the
+/// frequency of the line.
+pub fn annual_service_cost_m(line: &LineEconBreakdown, discount_rate: f64) -> f64 {
+    let life_years = UnitCosts::of(line.mode).vehicle_life_years;
+    line.annual_running_m + line.fleet_capex_m / pv_annuity_factor(life_years, discount_rate)
 }
 
 /// Present value of buying an asset now and again whenever it is worn out, less the value left at
@@ -262,6 +272,7 @@ fn price_line(
         total_capex_m: infra + stations + fleet,
         annual_veh_km,
         annual_opex_m: (running_m + upkeep_m) * price_level,
+        annual_running_m: running_m * price_level,
         annual_co2_tons: annual_veh_km * costs.co2_kg_per_km / 1_000.0,
     }
 }
