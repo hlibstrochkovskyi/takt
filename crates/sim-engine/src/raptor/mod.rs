@@ -88,7 +88,7 @@ impl RaptorNetwork {
         let stop_vertical_egress_s: Vec<f32> = net
             .stops
             .iter()
-            .map(|s| station_vertical_egress_s(s.mode, s.depth_m()))
+            .map(|s| station_vertical_egress_s(s.depth_m()))
             .collect();
         let stop_is_pnr: Vec<bool> = net.stops.iter().map(|s| s.is_park_and_ride).collect();
 

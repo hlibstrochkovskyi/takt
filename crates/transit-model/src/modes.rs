@@ -1,3 +1,5 @@
+//! The modes of public transport and what vehicles, tracks and stations of each can do.
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -9,7 +11,7 @@ pub enum TransitMode {
     Metro = 3,
 }
 
-/// Physical, geometric, and operational engineering specification for a transit mode.
+/// Properties of vehicles, tracks and operation of a mode.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ModeSpec {
     pub mode: TransitMode,
@@ -138,64 +140,59 @@ impl TransitMode {
         }
     }
 
-    /// Curated 8-shade perceptual palette within each mode's signature hue family so multiple
-    /// lines of the same mode remain visually distinct on a dark basemap while staying instantly
-    /// recognizable by mode. Index 0 is always `default_color()`.
+    /// Colors for the lines of a mode: shades of one hue, so that the mode stays recognizable.
     pub const fn color_palette(self) -> [[u8; 3]; 8] {
         match self {
-            // Bus: Sky / Royal / Cyan / Cobalt family
             Self::Bus => [
-                [56, 189, 248],  // Sky Blue (default)
-                [59, 130, 246],  // Royal Blue
-                [34, 211, 238],  // Bright Cyan
-                [125, 211, 252], // Ice Sky
-                [45, 112, 245],  // Deep Cobalt
-                [103, 232, 249], // Glacier Aqua
-                [96, 165, 250],  // Cornflower
-                [6, 182, 212],   // Deep Cyan
+                [56, 189, 248],
+                [59, 130, 246],
+                [34, 211, 238],
+                [125, 211, 252],
+                [45, 112, 245],
+                [103, 232, 249],
+                [96, 165, 250],
+                [6, 182, 212],
             ],
-            // BRT: Orange / Amber / Gold / Tangerine family
             Self::Brt => [
-                [249, 115, 22],  // Vivid Orange (default)
-                [251, 191, 36],  // Warm Gold
-                [234, 88, 12],   // Burnt Tangerine
-                [253, 186, 116], // Soft Apricot
-                [245, 158, 11],  // Rich Amber
-                [252, 211, 77],  // Sunbeam Gold
-                [251, 146, 60],  // Bright Mandarin
-                [217, 119, 6],   // Copper Ochre
+                [249, 115, 22],
+                [251, 191, 36],
+                [234, 88, 12],
+                [253, 186, 116],
+                [245, 158, 11],
+                [252, 211, 77],
+                [251, 146, 60],
+                [217, 119, 6],
             ],
-            // Tram: Emerald / Jade / Mint / Seafoam family
             Self::Tram => [
-                [52, 211, 153],  // Emerald (default)
-                [134, 239, 172], // Light Mint Leaf
-                [16, 185, 129],  // Deep Jade
-                [45, 212, 191],  // Seafoam Teal
-                [74, 222, 128],  // Spring Green
-                [110, 231, 183], // Pale Mint
-                [22, 163, 74],   // Forest Emerald
-                [94, 234, 212],  // Bright Aqua-Mint
+                [52, 211, 153],
+                [134, 239, 172],
+                [16, 185, 129],
+                [45, 212, 191],
+                [74, 222, 128],
+                [110, 231, 183],
+                [22, 163, 74],
+                [94, 234, 212],
             ],
-            // Metro: Crimson / Violet / Magenta / Coral family
             Self::Metro => [
-                [244, 63, 94],   // Crimson Rose (default)
-                [168, 85, 247],  // Electric Purple
-                [236, 72, 153],  // Hot Magenta
-                [251, 113, 133], // Bright Coral
-                [192, 132, 252], // Lavender Violet
-                [232, 121, 249], // Vivid Fuchsia
-                [225, 29, 72],   // Deep Ruby
-                [244, 114, 182], // Flamingo Pink
+                [244, 63, 94],
+                [168, 85, 247],
+                [236, 72, 153],
+                [251, 113, 133],
+                [192, 132, 252],
+                [232, 121, 249],
+                [225, 29, 72],
+                [244, 114, 182],
             ],
         }
     }
 
+    /// The first color of the palette.
     pub const fn default_color(self) -> [u8; 3] {
         self.color_palette()[0]
     }
 }
 
-/// Computes realistic trapezoidal-velocity run time in seconds between two stops separated by `dist_m`.
+/// Running time between two stops: accelerate, cruise and brake.
 pub fn kinematic_segment_time_s(dist_m: f32, spec: &ModeSpec, speed_cap_mps: Option<f32>) -> f32 {
     if dist_m <= 1.0 {
         return 0.0;
@@ -209,7 +206,7 @@ pub fn kinematic_segment_time_s(dist_m: f32, spec: &ModeSpec, speed_cap_mps: Opt
     let d_accel = 0.5 * v_max * v_max / a;
     let d_decel = 0.5 * v_max * v_max / d;
     if d_accel + d_decel >= dist_m {
-        // Triangular velocity profile (short hop never reaches cruise speed)
+        // The stops are too close to reach the cruising speed.
         let v_peak = (2.0 * dist_m * (a * d) / (a + d)).sqrt();
         v_peak / a + v_peak / d
     } else {
@@ -218,20 +215,15 @@ pub fn kinematic_segment_time_s(dist_m: f32, spec: &ModeSpec, speed_cap_mps: Opt
     }
 }
 
-/// Standard urban escalator vertical rise speed (m/s): 0.65 m/s along 30° incline ≈ 0.33 m/s vertical.
+/// Escalators move at 0.65 m/s on an incline of 30 degrees.
 pub const ESCALATOR_VERTICAL_SPEED_MPS: f32 = 0.33;
 
-/// Vertical station access time in seconds (entry/turnstiles + escalator travel for deep stations).
-#[inline]
+/// Time from the entrance of a station to the platform.
 pub fn station_vertical_access_s(mode: TransitMode, depth_below_surface_m: f32) -> f32 {
-    let base = mode.spec().base_access_s;
-    let depth = depth_below_surface_m.max(0.0);
-    base + depth / ESCALATOR_VERTICAL_SPEED_MPS
+    mode.spec().base_access_s + station_vertical_egress_s(depth_below_surface_m)
 }
 
-/// Vertical station exit time in seconds (escalator ascent out of deep stations, no entry turnstile overhead).
-#[inline]
-pub fn station_vertical_egress_s(mode: TransitMode, depth_below_surface_m: f32) -> f32 {
-    let _ = mode;
+/// Time from the platform to the street.
+pub fn station_vertical_egress_s(depth_below_surface_m: f32) -> f32 {
     depth_below_surface_m.max(0.0) / ESCALATOR_VERTICAL_SPEED_MPS
 }

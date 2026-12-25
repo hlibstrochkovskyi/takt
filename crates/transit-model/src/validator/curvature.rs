@@ -1,14 +1,14 @@
 //! How tightly a line turns.
 
 use crate::modes::TransitMode;
-use core_types::MetersXY;
+use core_types::{CityWorld, EdgeId, MetersXY};
 
 /// Deflections with a cosine above this (less than 2.3 degrees) count as straight.
 const STRAIGHT_COS: f32 = 0.9992;
 
 /// Turns on the streets are measured over this distance before and after the corner, so that
 /// digitization noise of a few metres does not look like a tight curve.
-pub(crate) const STREET_CHORD_M: f32 = 30.0;
+const STREET_CHORD_M: f32 = 30.0;
 
 /// The smallest radius of a line and where it is. The radius is infinite if the line is straight.
 pub(crate) type TightestCurve = (f32, Option<MetersXY>);
@@ -118,8 +118,22 @@ impl<'a> Path<'a> {
     }
 }
 
-/// Tightest turn of a route on the streets, measured with chords of `chord_m`.
-pub(crate) fn min_surface_chord_radius_m(pts: &[MetersXY], chord_m: f32) -> TightestCurve {
+/// Tightest turn of a route on the streets. Edges that the city does not have are left out.
+pub(crate) fn tightest_street_curve(world: &CityWorld, route: &[EdgeId]) -> TightestCurve {
+    let mut course: Vec<MetersXY> = Vec::new();
+    for &edge in route
+        .iter()
+        .filter(|e| e.as_usize() < world.graph.num_edges())
+    {
+        // The first point of an edge is the last one of the edge before.
+        let shared = usize::from(!course.is_empty());
+        course.extend(world.geometry.edge_points(edge).iter().skip(shared));
+    }
+    tightest_turn(&course, STREET_CHORD_M)
+}
+
+/// Tightest turn of a polyline, measured with chords of `chord_m`.
+fn tightest_turn(pts: &[MetersXY], chord_m: f32) -> TightestCurve {
     let mut tightest = (f32::INFINITY, None);
     if pts.len() < 3 {
         return tightest;
@@ -152,7 +166,7 @@ mod tests {
 
     fn radius(points: &[(f32, f32)]) -> f32 {
         let pts: Vec<MetersXY> = points.iter().map(|&(x, y)| MetersXY::new(x, y)).collect();
-        min_surface_chord_radius_m(&pts, STREET_CHORD_M).0
+        tightest_turn(&pts, STREET_CHORD_M).0
     }
 
     #[test]

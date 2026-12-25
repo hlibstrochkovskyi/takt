@@ -1,8 +1,7 @@
 //! Checks of a single line.
 
 use super::curvature::{
-    min_surface_chord_radius_m, min_vertex_deflection_radius_m, surface_hard_curve_error_radius_m,
-    STREET_CHORD_M,
+    min_vertex_deflection_radius_m, surface_hard_curve_error_radius_m, tightest_street_curve,
 };
 use super::{IssueSeverity, Issues};
 use crate::line::{LockState, TransitLine};
@@ -315,7 +314,7 @@ impl<'a> LineCheck<'a> {
         }
         let mut tightest = (f32::INFINITY, None);
         for edges in [&line.forward_edges, &line.reverse_edges] {
-            let curve = min_surface_chord_radius_m(&self.street_course(edges), STREET_CHORD_M);
+            let curve = tightest_street_curve(self.world, edges);
             if curve.0 < tightest.0 {
                 tightest = curve;
             }
@@ -334,20 +333,5 @@ impl<'a> LineCheck<'a> {
             );
             self.report(issues, severity, "SURFACE_SHARP_CURVE", xy, message);
         }
-    }
-
-    fn street_course(&self, edges: &[EdgeId]) -> Vec<MetersXY> {
-        let geometry = &self.world.geometry;
-        let mut course: Vec<MetersXY> = Vec::new();
-        for e in edges.iter().map(|e| e.as_usize()) {
-            if e >= self.world.graph.num_edges() {
-                continue;
-            }
-            let points = geometry.point_offsets[e] as usize..geometry.point_offsets[e + 1] as usize;
-            // The first point of an edge is the last one of the edge before.
-            let shared = usize::from(!course.is_empty());
-            course.extend(geometry.points_xy[points].iter().skip(shared));
-        }
-        course
     }
 }

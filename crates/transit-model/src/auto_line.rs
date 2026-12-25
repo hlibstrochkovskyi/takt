@@ -4,7 +4,7 @@ use crate::modes::{ModeSpec, TransitMode};
 use crate::street_routing::{
     access_of, main_component, route_surface_edges, route_with_preference, snap, surface_access,
 };
-use crate::validator::{min_surface_chord_radius_m, surface_hard_curve_error_radius_m};
+use crate::validator::{surface_hard_curve_error_radius_m, tightest_street_curve};
 use core_types::{CityWorld, EdgeId, MetersXY, NodeId, RoadGraph};
 use std::collections::HashSet;
 
@@ -229,7 +229,7 @@ fn surface_line(
         .map(|e| graph.edge_max_grade_pct[e])
         .fold(0.0, f32::max);
     let min_curve_radius_m = [&forward, &reverse]
-        .map(|edges| tightest_curve_m(world, edges))
+        .map(|edges| tightest_street_curve(world, edges).0)
         .into_iter()
         .fold(f32::INFINITY, f32::min);
     let narrow = |edge: &&EdgeId| graph.edge_width_m[edge.as_usize()] < spec.min_road_width_m;
@@ -415,14 +415,4 @@ fn opposite_stops(
     }
     let mean_m = total_m / stops_out.len() as f32;
     (stops.len() >= 2 && farthest_m <= 380.0 && mean_m <= 190.0).then_some(stops)
-}
-
-fn tightest_curve_m(world: &CityWorld, route: &[EdgeId]) -> f32 {
-    let mut line: Vec<MetersXY> = Vec::new();
-    for &edge in route {
-        // The first point of an edge is the last one of the edge before.
-        let known = usize::from(!line.is_empty());
-        line.extend(world.geometry.edge_points(edge).iter().skip(known));
-    }
-    min_surface_chord_radius_m(&line, 30.0).0
 }

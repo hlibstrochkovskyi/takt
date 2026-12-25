@@ -3,9 +3,7 @@
 mod curvature;
 mod line_checks;
 
-pub(crate) use curvature::{
-    min_surface_chord_radius_m, surface_hard_curve_error_radius_m, STREET_CHORD_M,
-};
+pub(crate) use curvature::{surface_hard_curve_error_radius_m, tightest_street_curve};
 
 use crate::line::TransitLine;
 use crate::metro_profile::{segment_intersection_2d, MetroVerticalProfile, ProfileSample};
