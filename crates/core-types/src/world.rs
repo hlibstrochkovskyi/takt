@@ -150,6 +150,8 @@ pub enum BuildingUse {
     Civic = 7,
     Mixed = 8,
     Unknown = 9,
+    /// Garages, sheds and roofs, where nobody lives or works.
+    Outbuilding = 10,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

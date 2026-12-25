@@ -252,6 +252,7 @@ pub fn compute_node_weights_for_population(
                 work_weight[idx] += gfa.min(50_000.0) * 0.80;
                 errand_weight[idx] += gfa.min(50_000.0) * 0.65;
             }
+            BuildingUse::Outbuilding => {}
             BuildingUse::Unknown => {
                 home_weight[idx] += gfa.min(50_000.0) * 0.50;
                 work_weight[idx] += gfa.min(35_000.0) * 0.25;
