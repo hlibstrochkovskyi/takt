@@ -1,7 +1,8 @@
 import { BoxSelect, ChevronDown, Crosshair, Download, FileUp, Trash2, X } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { estimateBboxAreaKm2, useAppStore } from "../store/appStore";
+import { useAppStore } from "../store/appStore";
+import { areaKm2 } from "../utils/bbox";
 import { ConfirmButton, SectionHeader, ToggleSwitch } from "./ui";
 
 const QUICK_CITIES = [
@@ -72,7 +73,7 @@ export function CityCatalogContent({
   );
 
   const activeBox = draftBbox ?? selectedBbox;
-  const selectedAreaKm2 = activeBox ? estimateBboxAreaKm2(activeBox) : 0;
+  const selectedAreaKm2 = activeBox ? areaKm2(activeBox) : 0;
 
   return (
     <div className="space-y-3">

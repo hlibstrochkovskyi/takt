@@ -105,20 +105,16 @@ export async function getRoadsBinary(): Promise<DecodedRoadBuffers> {
   return decodeRoadsBinary(raw);
 }
 
-/** Zone that cars pay to enter. It lies around the city centre unless a point is given. */
+/** Zone around the city centre that cars pay to enter. */
 interface CordonParams {
   cordonEnabled: boolean;
   cordonRadiusM: number;
   cordonTollUsd: number;
-  cordonLon?: number | null;
-  cordonLat?: number | null;
 }
 
 function cordonRequest(cordon: CordonParams) {
   return {
     cordon_enabled: cordon.cordonEnabled,
-    cordon_lon: cordon.cordonLon ?? null,
-    cordon_lat: cordon.cordonLat ?? null,
     cordon_radius_m: cordon.cordonRadiusM,
     cordon_toll_usd: cordon.cordonTollUsd,
   };
@@ -151,13 +147,13 @@ export async function cancelSimulation(): Promise<void> {
   return invoke<void>("cancel_simulation");
 }
 
-export async function getEdgeLoadsBinary(runId?: number): Promise<DecodedEdgeLoads> {
-  const raw = await invoke<ArrayBuffer>("get_edge_loads_bin", { runId: runId ?? null });
+export async function getEdgeLoadsBinary(runId: number): Promise<DecodedEdgeLoads> {
+  const raw = await invoke<ArrayBuffer>("get_edge_loads_bin", { runId });
   return decodeEdgeLoadsBinary(raw);
 }
 
-export async function getTrajectoriesBinary(runId?: number): Promise<DecodedTrajectories> {
-  const raw = await invoke<ArrayBuffer>("get_trajectories_bin", { runId: runId ?? null });
+export async function getTrajectoriesBinary(runId: number): Promise<DecodedTrajectories> {
+  const raw = await invoke<ArrayBuffer>("get_trajectories_bin", { runId });
   return decodeTrajectoriesBinary(raw);
 }
 
@@ -421,10 +417,6 @@ export async function getRlPolicyStatus(): Promise<PolicySummary | null> {
   return invoke<PolicySummary | null>("get_rl_policy_status");
 }
 
-export async function listDemandBrushes(): Promise<DemandBrushEntry[]> {
-  return invoke<DemandBrushEntry[]>("list_demand_brushes");
-}
-
 export async function addDemandBrush(params: {
   lon: number;
   lat: number;
@@ -443,8 +435,8 @@ export async function addDemandBrush(params: {
   });
 }
 
-export async function clearDemandBrushes(): Promise<void> {
-  return invoke<void>("clear_demand_brushes");
+export async function clearDemandBrushes(): Promise<DemandBrushEntry[]> {
+  return invoke<DemandBrushEntry[]>("clear_demand_brushes");
 }
 
 export async function selectLinkAnalysis(
@@ -458,22 +450,13 @@ export async function inspectAgent(tripId: number): Promise<AgentTourDto | null>
   return invoke<AgentTourDto | null>("inspect_agent", { tripId });
 }
 
-export async function saveHtmlReportDialog(
-  defaultFilename: string,
-  html: string,
-): Promise<boolean> {
-  let defaultPath = defaultFilename;
-  try {
-    const dl = await downloadDir();
-    if (dl) {
-      defaultPath = await join(dl, defaultFilename);
-    }
-  } catch {
-    // Fallback to bare filename if downloadDir is unavailable on this platform
-  }
+/** Asks where to save the report. Returns false if the user cancels. */
+export async function saveHtmlReportDialog(filename: string, html: string): Promise<boolean> {
+  const inDownloads = async () => join(await downloadDir(), filename);
   const path = await save({
-    defaultPath,
-    title: "Save Takt Case Study Report",
+    // Not every system has a folder for downloads.
+    defaultPath: await inDownloads().catch(() => filename),
+    title: "Save report",
     filters: [{ name: "HTML Report", extensions: ["html"] }],
   });
   if (!path) return false;

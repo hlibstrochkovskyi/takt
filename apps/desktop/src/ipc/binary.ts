@@ -1,5 +1,8 @@
 import type { RoadColorMode } from "./types";
 
+/** Marks a missing trip. */
+export const NO_TRIP = 0xffffffff;
+
 export interface DecodedRoadBuffers {
   numEdges: number;
   numVertices: number;
