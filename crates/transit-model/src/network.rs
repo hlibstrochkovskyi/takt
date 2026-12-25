@@ -29,6 +29,11 @@ impl LockState {
     pub const fn is_locked(self) -> bool {
         matches!(self, Self::ExistingLocked | Self::ManualLocked)
     }
+
+    /// Built already, so it needs no investment.
+    pub const fn is_existing(self) -> bool {
+        matches!(self, Self::ExistingLocked | Self::ExistingEditable)
+    }
 }
 
 /// 3-period daily service headway profile so CAPEX reflects peak fleet while OPEX integrates 24h.
