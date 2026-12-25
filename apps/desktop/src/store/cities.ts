@@ -21,7 +21,7 @@ export interface CitySlice {
   runOverpassIngest: () => Promise<void>;
   runPbfIngest: () => Promise<void>;
   cancelCurrentIngest: () => Promise<void>;
-  setIngestProgress: (p: IngestProgress | null) => void;
+  setIngestProgress: (p: IngestProgress) => void;
   setCityNameInput: (name: string) => void;
   setFetchDem: (v: boolean) => void;
   setIncludeBuildings: (v: boolean) => void;

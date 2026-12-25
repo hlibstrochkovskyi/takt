@@ -106,7 +106,11 @@ function DiffSection({ diff }: { diff: ScenarioDiff }) {
           {vkt >= 0 ? "+" : ""}
           {vkt.toLocaleString()} km
         </Metric>
-        <Metric label="Net Cost (NPV)" tone={diff.delta_npv_net_m <= 0 ? GOOD : PLAIN}>
+        <Metric
+          label="Net Cost (NPV)"
+          title="Change of the discounted costs less the fares. Negative if the fares outweigh the costs."
+          tone={diff.delta_npv_net_m <= 0 ? GOOD : PLAIN}
+        >
           {formatUsdM(diff.delta_npv_net_m, 0, true)}
         </Metric>
       </div>

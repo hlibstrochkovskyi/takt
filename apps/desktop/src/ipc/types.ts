@@ -366,7 +366,6 @@ export interface DemandBrushEntry {
   brush: DemandBrushSpec;
 }
 
-// Stage 4: Economics, Lock & Optimize Pareto Front, A/B Scenario Diff
 export interface EconParamsRequest {
   realistic_budget: boolean;
   max_capex_m: number;
@@ -527,7 +526,7 @@ export interface ScenarioDiff {
   demand_changed?: boolean;
 }
 
-// Stage 5: RL Neural Policy Plug-in (.onnx / .json)
+/** A trained policy that the optimizer can start from. */
 export interface PolicySummary {
   name: string;
   format: string;
@@ -537,7 +536,6 @@ export interface PolicySummary {
   total_params: number;
 }
 
-// Phase 3: City X-Ray — Select-Link Analysis & Agent Tour Inspector
 export interface SelectLinkEdgeDto {
   x0: number;
   y0: number;

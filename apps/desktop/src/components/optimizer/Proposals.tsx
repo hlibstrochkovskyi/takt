@@ -60,7 +60,7 @@ export function Proposals({ result }: { result: OptimizationPayloadDto }) {
       {s.appliedParetoId !== null && (
         <button
           type="button"
-          disabled={isBlocked}
+          disabled={s.isOptimizing}
           onClick={() => void s.restorePreOptimizerNetwork()}
           className="takt-btn-secondary flex w-full items-center justify-center gap-1.5 rounded-[6px] py-1 text-[11px] font-medium disabled:opacity-40"
         >

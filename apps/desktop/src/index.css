@@ -9,17 +9,15 @@
 :root {
   color-scheme: dark;
   --takt-bg: #0b0c0e;
-  --takt-surface: #111215;
   --takt-surface-alpha: rgba(17, 18, 21, 0.96);
   --takt-popover: rgba(21, 23, 28, 0.97);
   --takt-well: #0d0e11;
-  --takt-elevated: #1c1f26;
   --takt-active: #252932;
   --takt-hover: rgba(255, 255, 255, 0.06);
   --takt-border: rgba(255, 255, 255, 0.09);
   --takt-border-strong: rgba(255, 255, 255, 0.17);
   --takt-divider: rgba(255, 255, 255, 0.065);
-  /* Three WCAG-AA (>= 4.8:1 on #111215) text levels + disabled */
+  /* All but the disabled text have a contrast of at least 4.8:1 on the surface */
   --takt-text: #eef0f4;
   --takt-text-2: #a5abb8;
   --takt-text-3: #808796;
@@ -55,14 +53,14 @@ body,
 }
 
 @layer components {
-  /* Docked workbench chrome — crisp solid graphite, zero full-panel GPU blur */
+  /* Panels at the edges. They have no blur because it is slow above a moving map. */
   .takt-panel {
     background: var(--takt-surface-alpha);
     border: 1px solid var(--takt-border);
     box-shadow: 0 2px 12px rgba(0, 0, 0, 0.48);
   }
 
-  /* Transient floating overlays (popovers, tooltips, toasts) — clearly elevated above chrome */
+  /* Menus, tooltips and messages */
   .takt-popover {
     background: var(--takt-popover);
     border: 1px solid var(--takt-border-strong);
@@ -131,7 +129,7 @@ input:not([type="range"]):focus-visible {
   outline-offset: 1px;
 }
 
-/* Machined precision range input */
+/* Sliders */
 input[type="range"].takt-range {
   -webkit-appearance: none;
   appearance: none;
@@ -178,14 +176,14 @@ input[type="range"].takt-range:active::-webkit-slider-thumb {
   box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.2);
 }
 
-/* Standalone compact range (with visible rail) for contextual tool strips */
+/* Slider that draws its own rail, for the strip of the active tool */
 input[type="range"].takt-range-rail::-webkit-slider-runnable-track {
   height: 2px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.2);
 }
 
-/* Dark graphite override for MapLibre NavigationControl (+ / - / compass) */
+/* Zoom and compass buttons of MapLibre */
 .maplibregl-ctrl-group {
   background: var(--takt-surface-alpha) !important;
   border: 1px solid var(--takt-border) !important;
@@ -232,7 +230,7 @@ input[type="range"].takt-range-rail::-webkit-slider-runnable-track {
   color: var(--takt-text-2) !important;
 }
 
-/* Minimal dark scrollbars */
+/* Scrollbars */
 ::-webkit-scrollbar {
   width: 5px;
   height: 5px;

@@ -16,7 +16,7 @@ export interface SimulationSlice {
   setSimIters: (iterations: number) => void;
   setPointQueues: (enabled: boolean) => void;
   setMaxVisualTrips: (n: number) => void;
-  setSimProgress: (p: SimProgress | null) => void;
+  setSimProgress: (p: SimProgress) => void;
 }
 
 /** Commuters from outside the city, as a share of its residents. */

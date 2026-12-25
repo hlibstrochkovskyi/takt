@@ -32,7 +32,7 @@ export interface OptimizerSlice {
   setOptIterations: (n: number) => void;
   setOptVerify: (on: boolean) => void;
   setOptWeight: (key: keyof ObjectiveWeights, value: number) => void;
-  setOptProgress: (p: OptimizerProgress | null) => void;
+  setOptProgress: (p: OptimizerProgress) => void;
   setCordonEnabled: (v: boolean) => void;
   setCordonRadiusM: (radius: number) => void;
   setCordonTollUsd: (toll: number) => void;
@@ -112,7 +112,7 @@ export const optimizerSlice: Slice<OptimizerSlice> = (set, get) => {
       set((s) => {
         if (!s.isOptimizing) return s;
         // Without new preview lines, those on the map stay.
-        return { optProgress, optPreviewLines: optProgress?.preview_lines ?? s.optPreviewLines };
+        return { optProgress, optPreviewLines: optProgress.preview_lines ?? s.optPreviewLines };
       }),
     setCordonEnabled: (cordonEnabled) => set((s) => ({ cordonEnabled, ...inputsChanged(s) })),
     setCordonRadiusM: (cordonRadiusM) => changeCordon({ cordonRadiusM }),

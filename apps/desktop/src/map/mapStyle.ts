@@ -1,13 +1,13 @@
 import type { StyleSpecification } from "maplibre-gl";
 
 /**
- * Custom dark urban-analytics vector map style backed by free OpenFreeMap planet tiles.
- * Includes crisp district, river, and street labels plus translucent X-Ray surface mode.
+ * Dark map style with the free vector tiles of OpenFreeMap. `useBasemap` changes the opacity of
+ * some of these layers.
  */
 export function buildDarkUrbanStyle(): StyleSpecification {
   return {
     version: 8,
-    name: "UrbanSim Dark",
+    name: "Takt Dark",
     glyphs: "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
     sources: {
       openmaptiles: {

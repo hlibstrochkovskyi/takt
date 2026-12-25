@@ -126,13 +126,15 @@ export function Metric({
   label,
   children,
   tone = "text-[var(--takt-text)]",
+  title,
 }: {
   label: string;
   children: ReactNode;
   tone?: string;
+  title?: string;
 }) {
   return (
-    <div>
+    <div title={title}>
       <div className="font-sans text-[10px] text-[var(--takt-text-3)]">{label}</div>
       <div className={`truncate text-[12.5px] font-semibold ${tone}`}>{children}</div>
     </div>

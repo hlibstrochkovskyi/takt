@@ -21,6 +21,7 @@ type CostKind = "capex" | "npv";
 
 interface Point {
   id: number;
+  label: string;
   cost: number;
   share: number;
   text: string;
@@ -35,6 +36,7 @@ function pointOf(
   const { capex_total_m: capex, npv_net_cost_m: npv } = economics;
   return {
     id: alternative.id,
+    label: alternative.label,
     cost: kind === "capex" ? Math.max(0, capex) : npv,
     share: transitShare,
     text: [
@@ -196,7 +198,7 @@ function ProposalDot({
     <g
       role="button"
       tabIndex={0}
-      aria-label={`Apply option #${point.id}`}
+      aria-label={`Apply option #${point.id} ${point.label}`}
       onClick={onSelect}
       onKeyDown={(e) => {
         if (e.key !== "Enter" && e.key !== " ") return;
