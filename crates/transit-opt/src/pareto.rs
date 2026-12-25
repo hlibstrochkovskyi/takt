@@ -2,6 +2,7 @@
 
 use crate::config::{ObjectiveWeights, ParetoAlternative};
 use crate::design::Candidate;
+use crate::score::THRIFTY;
 use econ_model::{pv_annuity_factor, ANNUAL_EQUIVALENT_DAYS};
 use transit_model::TransitMode;
 
@@ -45,12 +46,12 @@ pub(crate) fn select_alternatives(
             })
     };
     let best_with_lines = of(&|c| with_lines(c, c.score(weights)));
-    let cheapest = of(&|c| with_lines(c, -net_cost(c)));
+    let thrifty = of(&|c| with_lines(c, c.score(&THRIFTY)));
     let most_riders = of(&|c| with_lines(c, c.gains.transit_share));
 
     let space = Space::new(&pool);
     let mut chosen: Vec<usize> = Vec::new();
-    for anchor in [Some(best), best_with_lines, most_riders, cheapest]
+    for anchor in [Some(best), best_with_lines, most_riders, thrifty]
         .into_iter()
         .flatten()
     {
@@ -76,7 +77,7 @@ pub(crate) fn select_alternatives(
         _ if pool[i].network.lines.is_empty() => "Status Quo",
         i if i == best_with_lines => "Search pick",
         i if i == most_riders => "Max Ridership",
-        i if i == cheapest => "Low cost",
+        i if i == thrifty => "Low cost",
         _ => "Balanced",
     };
     let tiers: Vec<&str> = chosen.iter().map(|&i| tier(i)).collect();

@@ -47,19 +47,54 @@ const STRATEGIES: [&[Stage]; 5] = [
     ],
 ];
 
-/// The retained network alone, then every strategy as a small, a medium and a full network.
+/// The retained network alone, every strategy as a medium and a full network, and single lines on
+/// the most important corridors, which show what each corridor is worth.
 pub(crate) fn starting_genomes(space: &DesignSpace) -> Vec<Genome> {
+    /// Corridors tried with the cheapest mode, and those tried with all others but a metro.
+    const CORRIDORS: usize = 24;
+    const WITH_ALL_MODES: usize = 8;
     let most = space.config.max_new_lines;
     let mut genomes = vec![Genome::new()];
-    for lines in [1, most.div_ceil(2), most] {
-        for strategy in STRATEGIES {
-            let genome = compose(space, strategy, lines.min(most));
-            if !genomes.contains(&genome) {
-                genomes.push(genome);
-            }
-        }
+    if most == 0 {
+        return genomes;
+    }
+    for lines in [most.div_ceil(2), most] {
+        genomes.extend(STRATEGIES.map(|strategy| compose(space, strategy, lines)));
+    }
+    let modes = space
+        .config
+        .allowed_modes
+        .iter()
+        .filter(|&&mode| mode != Metro || !space.allows(Bus));
+    for (k, &mode) in modes.enumerate() {
+        let corridors = if k == 0 { CORRIDORS } else { WITH_ALL_MODES };
+        let possible = (0..space.corridors.len()).filter(|&c| space.routes.supports(c, mode));
+        genomes.extend(
+            possible
+                .take(corridors)
+                .map(|c| vec![LineSpec::new(c, mode)]),
+        );
     }
     genomes
+}
+
+/// Medium and full networks of the lines that have the highest score on their own.
+pub(crate) fn combine_lines(space: &DesignSpace, mut lines: Vec<(f64, LineSpec)>) -> Vec<Genome> {
+    lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let most = space.config.max_new_lines;
+    let combine = |size: usize| {
+        let mut genome = Genome::new();
+        for (_, line) in &lines {
+            let fits = space.overlap(&genome, line.corridor, line.mode) <= MAX_OVERLAP;
+            if genome.len() < size && fits {
+                genome.push(line.clone());
+            }
+        }
+        genome
+    };
+    [most.div_ceil(3), most.div_ceil(2), most]
+        .map(combine)
+        .to_vec()
 }
 
 fn compose(space: &DesignSpace, strategy: &[Stage], lines: usize) -> Genome {

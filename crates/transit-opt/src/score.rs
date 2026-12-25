@@ -22,6 +22,15 @@ pub(crate) struct Gains {
     pub co2: f64,
 }
 
+/// Benefits for travellers alone, with costs counting three times as much.
+pub(crate) const THRIFTY: ObjectiveWeights = ObjectiveWeights {
+    travel_time: 1.0,
+    transit_share: 0.0,
+    npv_cost: 3.0,
+    equity_p90: 0.0,
+    co2_reduction: 0.0,
+};
+
 impl Gains {
     pub fn of(
         metrics: &FastEvalMetrics,

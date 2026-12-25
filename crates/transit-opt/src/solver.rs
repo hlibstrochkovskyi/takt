@@ -16,7 +16,8 @@ use crate::moves::MOVES;
 use crate::pareto::select_alternatives;
 use crate::policy::MlpPolicy;
 use crate::rl_env::TransitDesignEnv;
-use crate::seeds::starting_genomes;
+use crate::score::THRIFTY;
+use crate::seeds::{combine_lines, starting_genomes};
 use core_types::CityWorld;
 use demand_gen::{DemandModel, SplitMix64};
 use rayon::prelude::*;
@@ -225,12 +226,7 @@ impl<'a> Search<'a> {
             co2_reduction: 0.0,
         };
         let user = self.space.config.weights;
-        [
-            user,
-            goal(1.0, 0.0, 1.0),
-            goal(1.0, 1.0, 0.2),
-            goal(1.0, 0.0, 3.0),
-        ]
+        [user, goal(1.0, 0.0, 1.0), goal(1.0, 1.0, 0.2), THRIFTY]
     }
 
     /// Evaluates genomes that are new and returns their indices in the pool.
@@ -276,6 +272,7 @@ impl<'a> Search<'a> {
                 "the present network cannot be evaluated".into(),
             ));
         }
+        self.combine_best_lines()?;
         self.tracks = self
             .goals()
             .into_iter()
@@ -298,6 +295,25 @@ impl<'a> Search<'a> {
             })
             .collect();
         Ok(())
+    }
+
+    /// Tries networks of the lines that are better than nothing on their own, for every goal.
+    fn combine_best_lines(&mut self) -> Result<(), OptError> {
+        let mut genomes = Vec::new();
+        for goal in self.goals() {
+            let nothing = self.pool.iter().find(|c| c.genome.is_empty());
+            let nothing = nothing.map_or(0.0, |c| c.score(&goal));
+            let useful = |c: &Candidate| {
+                let line = (c.genome.len() == 1).then(|| c.genome[0].clone())?;
+                let gain = c.score(&goal) - nothing;
+                (gain > 0.0).then_some((gain, line))
+            };
+            genomes.extend(combine_lines(
+                &self.space,
+                self.pool.iter().filter_map(useful).collect(),
+            ));
+        }
+        self.evaluate(genomes).map(drop)
     }
 
     fn best_for(&self, goal: &ObjectiveWeights) -> usize {
